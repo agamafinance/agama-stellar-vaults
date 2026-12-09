@@ -56,8 +56,21 @@ Every adapter implements `StrategyAdapter`: `asset`, `total_value`, `available`,
 ### Private credit (Tenka)
 
 Tenka's tkUSD is an ERC-4626 fund share on Ethereum, subscribed and redeemed through Tenka's KYC'd Matching
-Engine, with a weekly fund NAV from the Tenka Oracle. The Agama operator bridges USDC (Circle CCTP) and holds
-the tkUSD position for the vault.
+Engine, with a weekly fund NAV from the Tenka Oracle.
+
+With a bridge set (`set_bridge`, owner), `dispatch` approves Circle's TokenMessengerMinter for exactly the amount
+and calls `deposit_for_burn`: the USDC is burned on Stellar and minted on Ethereum to the configured account
+(`mint_recipient`, the Agama account that subscribes tkUSD at Tenka). It never passes through a Stellar account,
+so the operator can start a dispatch but cannot choose where it goes. CCTP carries 6-decimal USDC, so a bridged
+dispatch must be a multiple of 10 stroops (`NotBridgeable`); Circle may keep up to `max_fee_bps` (capped at 1%)
+as the fast-transfer fee. The way back is a CCTP transfer from Ethereum to the operator, who pays it into the
+adapter in the same call that books it (`settle_redemption`, or `cancel_transit` for USDC never subscribed).
+Without a bridge, `dispatch` sends the USDC to the operator as before.
+
+**Current allocation: 100% Tenka.** The testnet app deployment runs one adapter, Tenka, with a 100% cap and a 0%
+reserve floor (`scripts/migrate-tenka-only.py`). The curator allocates all the vault's cash and the adapter burns
+it to Ethereum. Instant exits are then limited to cash deposited since the last allocation; every other exit goes
+through the redeem queue (paid when Tenka redemptions come back through CCTP) or the Soroswap pool.
 
 ```
 idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶ units

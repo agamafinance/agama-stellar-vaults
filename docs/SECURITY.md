@@ -18,7 +18,11 @@
 - **Curator** decides allocations, bounded by caps and the reserve floor.
 - **Etherfuse operator** executes Stablebond orders through the Etherfuse API; bonds are held on the adapter, so
   only in-transit amounts depend on the operator.
-- **Private credit operator** holds the off-chain tkUSD position and reports unit counts. Fills are bounded by
+- **Bridge route** (`set_bridge`, owner): decides the Ethereum account bridged USDC is minted to. With the owner
+  compromised it can be pointed elsewhere; production puts it behind the owner multisig, and the recipient must
+  be the Agama Safe that holds the tkUSD, not an EOA (testnet uses the Agama Sepolia account).
+- **Private credit operator** triggers dispatches (it cannot redirect them when a bridge is set), holds the
+  off-chain tkUSD position and reports unit counts. Fills are bounded by
   the oracle price (`max_slippage_bps`); the position itself must be reconciled against Ethereum from events.
 - **Reporters** set prices within the deviation bound per `resolution` window; larger moves need the owner.
 - **Owner write-offs**: `write_off_transit` (both adapters) and `write_off_sale` (Etherfuse) recognise a loss on
@@ -50,7 +54,8 @@ no exit fee, and one stale adapter price freezes valuation for the whole vault.
 - Etherfuse: KYB of the operator account, API order flow (quote, order, webhooks), and whether to read Etherfuse's
   SEP-40 aggregator directly instead of relaying it through the Agama oracle.
 - Tenka integration (see `docs/TENKA_VERIFICATION.md`): official Sepolia address book and source commit, KYC of the
-  Agama operator, USDC↔AUSD swap and CCTP route, spread fee vs `max_slippage_bps`, and a production reporter relaying
+  Agama account on Sepolia (Tenka's KYC desk role is unassigned there, only Tenka can grant it), USDC↔AUSD swap
+  or USDC acceptance (the CCTP route Stellar → Sepolia is live and tested), spread fee vs `max_slippage_bps`, and a production reporter relaying
   `MasterVault.convertToAssets(1e6)` (not `getLatestFundNav`) into the `TKUSD` feed.
 - Monitoring: reconciliation job between adapter events and the Ethereum position.
 
