@@ -236,14 +236,15 @@ impl World<'_> {
             self.net_in + self.pnl,
             "conservation"
         );
-        // synchronous exits are closed while a queue exists
-        if v.pending_shares() > 0 {
-            for u in &self.users {
-                assert_eq!(v.max_withdraw(u), 0, "queue closes sync exits");
-            }
-        }
+        // synchronous exits never draw on what the queue is owed: after any
+        // one holder leaves, every pending request is still fully covered
+        let owed = v.preview_mint(&v.pending_shares());
         for u in &self.users {
             assert!(v.max_withdraw(u) <= liquid, "max_withdraw <= liquid");
+            assert!(
+                v.max_withdraw(u) <= (liquid - owed).max(0),
+                "sync exits leave the queue covered"
+            );
         }
     }
 }

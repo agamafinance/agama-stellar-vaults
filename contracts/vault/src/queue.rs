@@ -5,7 +5,8 @@
 //!
 //! 1. `request` moves the shares into the vault's custody. They stay in the
 //!    supply and keep earning (or losing) like any other share.
-//! 2. `process` walks the queue from the head. A request is priced at that
+//! 2. `process` walks the queue from the head, at most `max` entries per
+//!    call (cancelled ones included). A request is priced at that
 //!    moment, its shares are burned and its USDC is set aside
 //!    (`reserved_assets`) and credited to the owner. Processing stops at the
 //!    first request the liquidity cannot cover, so order is strict.
@@ -112,10 +113,13 @@ pub fn process(e: &Env, max: u32) -> u32 {
     let mut head = storage::queue_head(e);
     let mut done = 0u32;
 
+    // Every entry, cancelled or not, is one step against `max`, and the head
+    // is saved whatever stops the loop: a run of cancelled requests can never
+    // make a call exceed its budget or pin the head.
     while head < tail && done < max {
         let Some(r) = storage::request(e, head) else {
-            // cancelled: skip
             head += 1;
+            done += 1;
             continue;
         };
         let assets = AgamaVault::convert_to_assets_floor(e, r.shares);

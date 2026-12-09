@@ -326,7 +326,7 @@ impl AllocationEngine {
             panic_with_error!(e, EngineError::JurisdictionCapExceeded);
         }
 
-        vault_client.release(&amount, &adapter);
+        vault_client.release(&amount, &adapter, &deployed);
         StrategyAdapterClient::new(e, &adapter).deposit(&amount);
         Allocated { adapter, amount }.publish(e);
     }
