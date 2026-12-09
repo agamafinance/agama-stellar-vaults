@@ -259,3 +259,21 @@ fn constructor_rejects_bad_config() {
     assert!(r.is_err());
     let _ = BOND;
 }
+
+#[test]
+fn owner_writes_off_lost_transit_and_sales() {
+    let s = setup();
+    s.fund(100 * USDC);
+    s.a.dispatch(&(100 * USDC));
+    assert!(s.a.try_write_off_transit(&(101 * USDC)).is_err());
+    s.a.write_off_transit(&(100 * USDC));
+    assert_eq!(s.a.total_value(), 0);
+    assert!(s.a.try_write_off_sale(&1).is_err());
+}
+
+#[test]
+fn slippage_tolerance_is_capped() {
+    let s = setup();
+    assert!(s.a.try_set_limits(&3_600, &501).is_err());
+    s.a.set_limits(&3_600, &500);
+}

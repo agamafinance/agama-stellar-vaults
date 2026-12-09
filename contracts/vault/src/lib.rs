@@ -62,6 +62,7 @@ pub enum VaultError {
     RedemptionsPending = 3003,
     RequestNotFound = 3004,
     NothingToClaim = 3005,
+    NoAssets = 3006,
 }
 
 #[contractevent]
@@ -122,8 +123,9 @@ impl AgamaVaultContract {
         queue::cancel(e, id)
     }
 
-    /// Processes up to `max` requests from the head of the queue, in order,
-    /// while liquidity allows. Permissionless. Returns how many were processed.
+    /// Advances up to `max` entries from the head of the queue, in order,
+    /// while liquidity allows; cancelled entries count as steps. Permissionless.
+    /// Returns how many entries were consumed (processed or skipped).
     #[when_not_paused]
     pub fn process_redeems(e: &Env, max: u32) -> u32 {
         queue::process(e, max)
@@ -166,7 +168,7 @@ impl VaultLiquidity for AgamaVaultContract {
         accounting::liquid_assets(&e)
     }
 
-    fn release(e: Env, amount: i128, to: Address) {
+    fn release(e: Env, amount: i128, to: Address, deployed: i128) {
         pausable::when_not_paused(&e);
         let engine = storage::engine(&e)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&e, VaultError::EngineNotSet));
@@ -174,10 +176,11 @@ impl VaultLiquidity for AgamaVaultContract {
         if amount <= 0 {
             soroban_sdk::panic_with_error!(&e, VaultError::InvalidAmount);
         }
-        if storage::pending_shares(&e) > 0 {
-            soroban_sdk::panic_with_error!(&e, VaultError::RedemptionsPending);
-        }
-        if amount > accounting::liquid_assets(&e) {
+        // Queued requests are served before capital leaves.
+        if amount > accounting::free_liquidity_given(&e, deployed) {
+            if storage::pending_shares(&e) > 0 {
+                soroban_sdk::panic_with_error!(&e, VaultError::RedemptionsPending);
+            }
             soroban_sdk::panic_with_error!(&e, VaultError::InsufficientLiquidity);
         }
         token::Client::new(&e, &Vault::query_asset(&e)).transfer(

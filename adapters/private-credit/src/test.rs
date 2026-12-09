@@ -198,3 +198,21 @@ fn only_engine_withdraws() {
     s.e.set_auths(&[]);
     s.a.withdraw(&USDC, &s.operator);
 }
+
+#[test]
+fn owner_writes_off_lost_transit() {
+    let s = setup();
+    s.fund(100 * USDC);
+    s.a.dispatch(&(100 * USDC));
+    assert!(s.a.try_write_off_transit(&(101 * USDC)).is_err());
+    s.a.write_off_transit(&(40 * USDC));
+    assert_eq!(s.a.in_transit(), 60 * USDC);
+    assert_eq!(s.a.total_value(), 60 * USDC);
+}
+
+#[test]
+fn slippage_tolerance_is_capped() {
+    let s = setup();
+    assert!(s.a.try_set_limits(&3_600, &501).is_err());
+    s.a.set_limits(&3_600, &500);
+}

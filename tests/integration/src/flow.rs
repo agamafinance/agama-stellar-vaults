@@ -42,6 +42,10 @@ fn tkusd() -> Asset {
 
 fn deploy<'a>() -> System<'a> {
     let e = Env::default();
+    // The test env meters every call of a test against one budget; on the
+    // network each transaction gets its own. Per-call limits are exercised
+    // in the vault's unit tests.
+    e.cost_estimate().budget().reset_unlimited();
     e.mock_all_auths();
     e.ledger().set_timestamp(100 * DAY);
     let owner = Address::generate(&e);
@@ -216,7 +220,7 @@ fn deposit_allocate_earn_queue_and_exit() {
     assert!(s.vault.max_redeem(&alice) < s.vault.balance(&alice));
     let shares = s.vault.balance(&alice);
     s.vault.request_redeem(&shares, &alice);
-    assert_eq!(s.vault.max_withdraw(&bob), 0); // queue closes sync exits
+    assert_eq!(s.vault.max_withdraw(&bob), 0); // liquidity is owed to the queue
     assert_eq!(s.vault.process_redeems(&5), 0); // not enough liquidity
 
     // 6. The operator sells the bonds and Tenka redeems part; the curator

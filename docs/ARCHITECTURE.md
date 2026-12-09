@@ -20,17 +20,20 @@ OpenZeppelin `FungibleVault` trait. Agama plugs its accounting into the library'
 
 Private credit cannot be sold back within a block, so exits have two paths:
 
-1. **Synchronous** (`withdraw` / `redeem`): bounded by liquid USDC, and closed for everyone while a
-   redemption queue exists, so a later holder cannot jump the queue.
+1. **Synchronous** (`withdraw` / `redeem`): bounded by *free* liquidity, the liquid USDC minus what the
+   queued shares are worth today (rounded up). The queue is always covered first, so a later holder cannot
+   jump it, and a small request cannot close exits for everyone.
 2. **Queued** (`request_redeem` → `process_redeems` → `claim`), ERC-7540 style:
    - `request_redeem` moves shares into the vault's custody. They stay in the supply and keep earning.
-   - `process_redeems` (permissionless) walks the queue in order. Each request is priced at that moment, its
+   - `process_redeems(max)` (permissionless) walks the queue in order, at most `max` entries per call
+     (cancelled ones count), and returns how many it consumed. Each request is priced at that moment, its
      shares are burned and its USDC is set aside in `reserved_assets`. Processing stops at the first request
      the liquidity cannot cover.
    - `claim` pays the holder. It works while the vault is paused.
    - `cancel_redeem` returns the shares of an unprocessed request.
 
-While redemptions are pending, the vault refuses to `release` capital to the engine.
+`release` to the engine is bounded by the same free liquidity. The engine passes its own `total_value` into
+`release`, since the vault cannot call back into the engine that is calling it.
 
 ## Allocation Engine
 
@@ -86,8 +89,10 @@ feed (Etherfuse publishes one on-chain: base USD, 14 decimals), refused when old
 ## Oracle
 
 SEP-40 read interface (`lastprice`, `price`, `prices`, `decimals`, `resolution`, `base`, `assets`), so
-adapters can read this contract or Reflector through the same client. Reporters push prices; a move beyond
-the feed's `max_deviation_bps` needs the owner's `force_price`. Timestamps strictly increase and cannot be in
+adapters can read this contract or Reflector through the same client. Reporters push prices; the feed's
+`max_deviation_bps` bounds the move against the price at the start of the current `resolution` window (not the
+previous push), so chained small pushes cannot walk the price. A larger move needs the owner's `force_price`,
+which also resets the window's reference. Timestamps strictly increase and cannot be in
 the future. Freshness is checked by each consumer.
 
 ## Roles

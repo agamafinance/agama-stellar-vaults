@@ -42,7 +42,7 @@ impl VaultLiquidity for MockVault {
         let asset: Address = e.storage().instance().get(&K::Asset).unwrap();
         TokenClient::new(&e, &asset).balance(&e.current_contract_address())
     }
-    fn release(e: Env, amount: i128, to: Address) {
+    fn release(e: Env, amount: i128, to: Address, _deployed: i128) {
         let engine: Address = e.storage().instance().get(&K::Engine).unwrap();
         engine.require_auth();
         let asset: Address = e.storage().instance().get(&K::Asset).unwrap();

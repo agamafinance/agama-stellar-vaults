@@ -90,6 +90,12 @@ enum DataKey {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WrittenOff {
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dispatched {
     pub amount: i128,
 }
@@ -140,8 +146,11 @@ fn idle(e: &Env, c: &Config) -> i128 {
     token::Client::new(e, &c.asset).balance(&e.current_contract_address())
 }
 
+/// Hard ceiling on the fill tolerance the owner can configure.
+pub const MAX_SLIPPAGE_BPS: u32 = 500;
+
 fn validate(e: &Env, c: &Config) {
-    if c.max_age == 0 || c.max_slippage_bps as i128 > BPS {
+    if c.max_age == 0 || c.max_slippage_bps > MAX_SLIPPAGE_BPS {
         panic_with_error!(e, AdapterError::InvalidConfig);
     }
 }
@@ -208,6 +217,20 @@ impl PrivateCreditAdapter {
         c.max_slippage_bps = max_slippage_bps;
         validate(e, &c);
         e.storage().instance().set(&DataKey::Config, &c);
+    }
+
+    /// Recognises a loss on USDC sent to the operator that will not come
+    /// back (failed bridge, lost order): removes it from `total_value` so the
+    /// loss is shared by every holder now instead of the last ones out.
+    #[only_owner]
+    pub fn write_off_transit(e: &Env, amount: i128) {
+        positive(e, amount);
+        let in_transit = get(e, &DataKey::InTransit);
+        if amount > in_transit {
+            panic_with_error!(e, AdapterError::ExceedsInTransit);
+        }
+        put(e, &DataKey::InTransit, in_transit - amount);
+        WrittenOff { amount }.publish(e);
     }
 
     // ------------------------------------------------------------ operator

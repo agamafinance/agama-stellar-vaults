@@ -5,8 +5,9 @@
 1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value()`
 2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
 3. `pending_shares` equals the agUSD held by the vault and the sum of shares in open requests.
-4. No capital leaves the vault while `pending_shares > 0`.
-5. Synchronous exits never exceed liquid USDC, and are zero while `pending_shares > 0` or paused.
+4. No capital leaves the vault beyond free liquidity (liquid USDC minus the current value of `pending_shares`).
+5. Synchronous exits never exceed free liquidity, and are zero while paused.
+6. A `process_redeems(max)` call reads at most `max` queue entries, cancelled or not, and always saves the head.
 6. After every `allocate`: liquid USDC ≥ floor, and each adapter / originator / jurisdiction is within its cap.
 7. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
 
@@ -19,7 +20,9 @@
   only in-transit amounts depend on the operator.
 - **Private credit operator** holds the off-chain tkUSD position and reports unit counts. Fills are bounded by
   the oracle price (`max_slippage_bps`); the position itself must be reconciled against Ethereum from events.
-- **Reporters** set prices within the deviation bound; larger moves need the owner.
+- **Reporters** set prices within the deviation bound per `resolution` window; larger moves need the owner.
+- **Owner write-offs**: `write_off_transit` (both adapters) and `write_off_sale` (Etherfuse) recognise a loss on
+  amounts handed to the operator that will not come back. `max_slippage_bps` is capped at 500.
 
 ## Design choices
 
@@ -31,6 +34,16 @@
 - Queued redemptions are priced when processed, not when requested (the holder keeps the yield and the risk
   until then).
 - No fees in this version.
+- Deposits are refused when shares exist but `total_assets` is zero (a full write-down).
+
+## Review fixes (Dec 2026)
+
+An independent pre-audit review found, and this version fixes: a run of cancelled requests could exhaust the
+`process_redeems` budget and pin the queue head (critical); any pending request, however small, closed
+synchronous exits and allocation for everyone; chained oracle pushes could walk a price past its bound; amounts
+in transit could never be written down; slippage could be set to 100%; deposits after a total write-down were
+mispriced. Each has a regression test. Still open by design: no upgrade path, no timelock on owner setters,
+no exit fee, and one stale adapter price freezes valuation for the whole vault.
 
 ## Open points before mainnet
 

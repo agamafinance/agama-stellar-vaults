@@ -73,6 +73,10 @@ enum DataKey {
     Record(Asset, u32),
     /// Number of records ever written for the asset.
     Count(Asset),
+    /// Reference for the deviation bound: the last price as of the start of
+    /// the current window (`price`) and when that window opened (`timestamp`,
+    /// ledger time).
+    Anchor(Asset),
 }
 
 #[contractevent]
@@ -131,6 +135,46 @@ fn last(e: &Env, asset: &Asset) -> Option<PriceData> {
     }
 }
 
+fn resolution(e: &Env) -> u64 {
+    e.storage()
+        .instance()
+        .get::<_, u32>(&DataKey::Resolution)
+        .unwrap_or(0) as u64
+}
+
+fn set_anchor(e: &Env, asset: &Asset, price: i128) {
+    let key = DataKey::Anchor(asset.clone());
+    let p = e.storage().persistent();
+    p.set(
+        &key,
+        &PriceData {
+            price,
+            timestamp: e.ledger().timestamp(),
+        },
+    );
+    p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// The window's reference price, opening a new window from `prev` when the
+/// current one is older than `resolution`.
+fn anchor(e: &Env, asset: &Asset, prev: &PriceData) -> PriceData {
+    let now = e.ledger().timestamp();
+    let current: Option<PriceData> = e
+        .storage()
+        .persistent()
+        .get(&DataKey::Anchor(asset.clone()));
+    match current {
+        Some(a) if now < a.timestamp.saturating_add(resolution(e)) => a,
+        _ => {
+            set_anchor(e, asset, prev.price);
+            PriceData {
+                price: prev.price,
+                timestamp: now,
+            }
+        }
+    }
+}
+
 fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
     if price <= 0 {
         panic_with_error!(e, OracleError::InvalidPrice);
@@ -144,11 +188,18 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
             panic_with_error!(e, OracleError::StaleTimestamp);
         }
         if !forced && cfg.max_deviation_bps > 0 {
-            let diff = (price - prev.price).abs();
-            if diff * BPS > prev.price * cfg.max_deviation_bps as i128 {
+            // Measured against the price at the start of the window, not the
+            // previous push: a reporter cannot walk the price by chaining
+            // small steps, the whole move per `resolution` is bounded.
+            let anchor = anchor(e, asset, &prev);
+            let diff = (price - anchor.price).abs();
+            if diff * BPS > anchor.price * cfg.max_deviation_bps as i128 {
                 panic_with_error!(e, OracleError::DeviationTooLarge);
             }
         }
+    }
+    if forced {
+        set_anchor(e, asset, price);
     }
     let n = count(e, asset);
     let rec_key = DataKey::Record(asset.clone(), n % HISTORY);
@@ -172,7 +223,8 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
 #[contractimpl]
 impl AgamaOracle {
     /// `base` is the quote asset (USDC); `decimals` the price precision;
-    /// `resolution` the expected update period in seconds (informational).
+    /// `resolution` the window, in seconds, over which a feed's
+    /// `max_deviation_bps` bounds the cumulative move (outside `force_price`).
     pub fn __constructor(e: &Env, owner: Address, base: Asset, decimals: u32, resolution: u32) {
         ownable::set_owner(e, &owner);
         let i = e.storage().instance();

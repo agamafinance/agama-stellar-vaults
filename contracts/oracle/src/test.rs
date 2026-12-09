@@ -127,3 +127,20 @@ fn only_owner_adds_feeds() {
     e.set_auths(&[]);
     c.add_feed(&Asset::Other(symbol_short!("X")), &0);
 }
+
+#[test]
+fn chained_pushes_cannot_walk_past_the_bound_within_a_window() {
+    let (e, _, rep, c) = setup();
+    c.set_price(&rep, &tkusd(), &ONE, &999_000);
+    // +1.5% then another +1.5%: each step is inside 2%, the sum is not
+    c.set_price(&rep, &tkusd(), &(ONE * 1015 / 1000), &999_001);
+    assert!(c
+        .try_set_price(&rep, &tkusd(), &(ONE * 1030 / 1000), &999_002)
+        .is_err());
+    // a new window measures from the price it opens on
+    e.ledger().set_timestamp(1_000_000 + 86_400);
+    c.set_price(&rep, &tkusd(), &(ONE * 1030 / 1000), &1_000_100);
+    // a forced price is the new reference
+    c.force_price(&tkusd(), &(ONE * 90 / 100), &1_000_200);
+    c.set_price(&rep, &tkusd(), &(ONE * 91 / 100), &1_000_300);
+}

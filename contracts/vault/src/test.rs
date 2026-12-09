@@ -36,8 +36,8 @@ impl MockEngine {
     /// Pulls `amount` from the vault and books it as deployed value.
     pub fn pull(e: Env, amount: i128) {
         let vault: Address = e.storage().instance().get(&MockKey::Vault).unwrap();
-        VaultLiquidityClient::new(&e, &vault).release(&amount, &e.current_contract_address());
         let v: i128 = e.storage().instance().get(&MockKey::Value).unwrap_or(0);
+        VaultLiquidityClient::new(&e, &vault).release(&amount, &e.current_contract_address(), &v);
         e.storage().instance().set(&MockKey::Value, &(v + amount));
     }
 }
@@ -278,10 +278,10 @@ fn cancel_returns_the_shares() {
     assert_eq!(s.vault.pending_shares(), 0);
     assert!(s.vault.redeem_request(&id).is_none());
     assert!(s.vault.try_cancel_redeem(&id).is_err());
-    // cancelled ids are skipped by processing
+    // cancelled ids are skipped by processing, and count as a step
     s.vault.request_redeem(&(10 * USDC), &alice);
     s.return_capital(10 * USDC);
-    assert_eq!(s.vault.process_redeems(&5), 1);
+    assert_eq!(s.vault.process_redeems(&5), 2);
     assert_eq!(s.vault.queue_bounds(), (2, 2));
 }
 
@@ -327,7 +327,7 @@ fn release_requires_the_engine() {
     s.deposit(&alice, 100 * USDC);
     s.e.set_auths(&[]);
     // a direct call is not authorized by the engine
-    s.vault.release(&(10 * USDC), &alice);
+    s.vault.release(&(10 * USDC), &alice, &0);
 }
 
 #[test]
@@ -388,4 +388,69 @@ fn donation_attack_is_unprofitable_after_seed_deposit() {
     );
     let victim_out = s.vault.preview_redeem(&s.vault.balance(&victim));
     assert!(victim_out > 499 * USDC);
+}
+
+#[test]
+fn a_dust_request_does_not_close_exits_or_allocation() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(10 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 10 * USDC);
+    s.engine.pull(&(50 * USDC));
+    s.vault.request_redeem(&1, &bob);
+    // liquidity is 60 USDC, one stroop of it is owed to the queue
+    assert_eq!(s.vault.max_withdraw(&alice), 60 * USDC - 1);
+    s.vault.withdraw(&(50 * USDC), &alice, &alice, &alice);
+    s.engine.pull(&(5 * USDC));
+    // the queue is still fully covered and is paid first
+    assert_eq!(s.vault.process_redeems(&1), 1);
+    assert_eq!(s.vault.claimable(&bob), 1);
+}
+
+#[test]
+fn a_large_request_keeps_its_place() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(150 * USDC));
+    s.vault.request_redeem(&(80 * USDC), &bob);
+    // 50 liquid, 80 owed: nothing may leave ahead of bob
+    assert_eq!(s.vault.max_withdraw(&alice), 0);
+    assert_eq!(s.vault.max_redeem(&alice), 0);
+    assert!(s.engine.try_pull(&USDC).is_err());
+}
+
+#[test]
+fn a_run_of_cancelled_requests_cannot_pin_the_head() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    for _ in 0..300 {
+        let id = s.vault.request_redeem(&1, &alice);
+        s.vault.cancel_redeem(&id);
+    }
+    let live = s.vault.request_redeem(&(10 * USDC), &alice);
+    let mut calls = 0;
+    while s.vault.queue_bounds().0 <= live {
+        s.e.cost_estimate().budget().reset_default();
+        assert!(s.vault.process_redeems(&50) > 0);
+        calls += 1;
+    }
+    assert_eq!(calls, 7);
+    assert_eq!(s.vault.claimable(&alice), 10 * USDC);
+}
+
+#[test]
+fn deposits_close_after_a_total_write_down() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.engine.pull(&(100 * USDC));
+    s.engine.set_value(&0);
+    assert!(s.vault.try_deposit(&USDC, &bob, &bob, &bob).is_err());
+    assert!(s.vault.try_mint(&USDC, &bob, &bob, &bob).is_err());
 }

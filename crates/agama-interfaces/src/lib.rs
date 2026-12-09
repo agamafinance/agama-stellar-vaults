@@ -83,8 +83,11 @@ pub trait VaultLiquidity {
     /// Vault asset held by the vault and not reserved for processed
     /// redemptions.
     fn liquid_assets(e: Env) -> i128;
-    /// Moves `amount` of liquid assets to `to`. Engine only.
-    fn release(e: Env, amount: i128, to: Address);
+    /// Moves `amount` of liquid assets to `to`. Engine only. `deployed` is
+    /// the engine's `total_value()` as it just computed it: the vault needs it
+    /// to price queued shares and cannot call back into the engine (Soroban
+    /// forbids re-entry).
+    fn release(e: Env, amount: i128, to: Address, deployed: i128);
 }
 
 /// Basis points denominator.

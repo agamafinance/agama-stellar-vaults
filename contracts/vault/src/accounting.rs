@@ -21,7 +21,7 @@ use stellar_tokens::{
     vault::{emit_deposit, emit_withdraw, Vault, VaultOverrides, VaultTokenError},
 };
 
-use crate::storage;
+use crate::{storage, VaultError};
 
 pub struct AgamaVault;
 
@@ -72,10 +72,38 @@ fn to_assets(e: &Env, shares: i128, rounding: Rounding) -> i128 {
     mul_div_with_rounding(e, shares, assets_total, supply, rounding)
 }
 
-/// Shares a holder can exit synchronously: zero while paused or while a
-/// redemption queue exists (exits are first come, first served).
-fn exit_open(e: &Env) -> bool {
-    !pausable::paused(e) && storage::pending_shares(e) == 0
+/// Liquid USDC not already spoken for by queued requests, valued at today's
+/// price and rounded up. Synchronous exits and releases to the engine draw
+/// only on this, so the queue is always served first, while a small request
+/// cannot close the door on everyone else.
+pub fn free_liquidity(e: &Env) -> i128 {
+    free_liquidity_given(e, deployed_assets(e))
+}
+
+/// Same, with the engine's value supplied by the caller (the engine itself,
+/// which the vault cannot call back while it is the one calling).
+pub fn free_liquidity_given(e: &Env, deployed: i128) -> i128 {
+    let pending = storage::pending_shares(e);
+    let liquid = liquid_assets(e);
+    if pending == 0 {
+        return liquid;
+    }
+    let owed = mul_div_with_rounding(
+        e,
+        pending,
+        liquid + deployed + 1,
+        total_supply(e) + 1,
+        Rounding::Ceil,
+    );
+    (liquid - owed).max(0)
+}
+
+/// Deposits close if every asset has been written off while shares are still
+/// out: a new deposit would be priced at nothing and capture any recovery.
+fn check_deposit(e: &Env) {
+    if total_supply(e) > 0 && AgamaVault::total_assets(e) <= 0 {
+        panic_with_error!(e, VaultError::NoAssets);
+    }
 }
 
 impl AgamaVault {
@@ -115,6 +143,7 @@ impl VaultOverrides for AgamaVault {
         if assets <= 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
         }
+        check_deposit(e);
         let shares = to_shares(e, assets, Rounding::Floor);
         if shares == 0 {
             panic_with_error!(e, VaultTokenError::VaultZeroShares);
@@ -142,6 +171,7 @@ impl VaultOverrides for AgamaVault {
         if shares <= 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
         }
+        check_deposit(e);
         let assets = to_assets(e, shares, Rounding::Ceil);
         Vault::deposit_internal(e, &receiver, assets, shares, &from, &operator);
         emit_deposit(e, &operator, &from, &receiver, assets, shares);
@@ -149,11 +179,11 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_withdraw(e: &Env, owner: Address) -> i128 {
-        if !exit_open(e) {
+        if pausable::paused(e) {
             return 0;
         }
         let owned = to_assets(e, Vault::balance(e, &owner), Rounding::Floor);
-        owned.min(liquid_assets(e))
+        owned.min(free_liquidity(e))
     }
 
     fn preview_withdraw(e: &Env, assets: i128) -> i128 {
@@ -181,11 +211,11 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_redeem(e: &Env, owner: Address) -> i128 {
-        if !exit_open(e) {
+        if pausable::paused(e) {
             return 0;
         }
         let balance = Vault::balance(e, &owner);
-        let liquid_shares = to_shares(e, liquid_assets(e), Rounding::Floor);
+        let liquid_shares = to_shares(e, free_liquidity(e), Rounding::Floor);
         let shares = balance.min(liquid_shares);
         if to_assets(e, shares, Rounding::Floor) == 0 {
             return 0;

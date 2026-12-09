@@ -84,6 +84,13 @@ enum DataKey {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WrittenOff {
+    pub usdc: i128,
+    pub bonds: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dispatched {
     pub usdc: i128,
 }
@@ -146,8 +153,11 @@ fn balance(e: &Env, token_id: &Address) -> i128 {
     token::Client::new(e, token_id).balance(&e.current_contract_address())
 }
 
+/// Hard ceiling on the fill tolerance the owner can configure.
+pub const MAX_SLIPPAGE_BPS: u32 = 500;
+
 fn validate(e: &Env, c: &Config) {
-    if c.max_age == 0 || c.max_slippage_bps as i128 > BPS || c.bond == c.asset {
+    if c.max_age == 0 || c.max_slippage_bps > MAX_SLIPPAGE_BPS || c.bond == c.asset {
         panic_with_error!(e, AdapterError::InvalidConfig);
     }
 }
@@ -214,6 +224,32 @@ impl EtherfuseAdapter {
         c.max_slippage_bps = max_slippage_bps;
         validate(e, &c);
         e.storage().instance().set(&DataKey::Config, &c);
+    }
+
+    /// Recognises a loss on USDC sent to the operator for a purchase that
+    /// will not settle: removes it from `total_value` so every holder shares
+    /// the loss now instead of the last ones out.
+    #[only_owner]
+    pub fn write_off_transit(e: &Env, usdc: i128) {
+        positive(e, usdc);
+        let t = get(e, &DataKey::UsdcInTransit);
+        if usdc > t {
+            panic_with_error!(e, AdapterError::ExceedsInTransit);
+        }
+        put(e, &DataKey::UsdcInTransit, t - usdc);
+        WrittenOff { usdc, bonds: 0 }.publish(e);
+    }
+
+    /// Same for bonds handed to the operator for a sale that will not settle.
+    #[only_owner]
+    pub fn write_off_sale(e: &Env, bonds: i128) {
+        positive(e, bonds);
+        let t = get(e, &DataKey::BondsInTransit);
+        if bonds > t {
+            panic_with_error!(e, AdapterError::ExceedsInTransit);
+        }
+        put(e, &DataKey::BondsInTransit, t - bonds);
+        WrittenOff { usdc: 0, bonds }.publish(e);
     }
 
     // ------------------------------------------------------------ buy
