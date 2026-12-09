@@ -319,9 +319,9 @@ def main():
         rid = num(invoke(u, VAULT, "request_redeem", "--shares", sh_, "--owner", addr(u)))
         queued.append((u, rid, sh_))
     log(f"   queued {[(q[0], q[1]) for q in queued]}")
-    check(num(view(VAULT, "max_withdraw", "--owner", addr(users[-1]))) == 0, "queue closes sync exits")
+    check(num(view(VAULT, "max_withdraw", "--owner", addr(users[-1]))) == 0, "queue owed more than liquidity: sync exits closed")
     check(fails("agv-curator", ENGINE, "allocate", "--adapter", BONDS, "--amount", USDC),
-          "no allocation while redemptions are pending")
+          "no allocation while the queue is not covered")
     # cancel the last one and requeue it
     cu, cid, csh = queued.pop()
     check(fails(users[0] if users[0] != cu else users[1], VAULT, "cancel_redeem", "--id", cid),
