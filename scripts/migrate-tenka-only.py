@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Move a live deployment to 100% Tenka through CCTP.
 
+TESTNET ONLY as written: the old positions are closed by the operator paying
+their oracle value from its own USDC. On mainnet a redemption is booked only
+after Tenka redeemed and the USDC came back through CCTP.
+
   python3 scripts/migrate-tenka-only.py [deployments/testnet-app.json]
 
 1. Deploy a new private-credit adapter (CCTP dispatch) and point its bridge at
@@ -74,8 +78,10 @@ NEW = sh(["stellar", "contract", "deploy", "--quiet", "--network", NET, "--sourc
           "--wasm", f"{W}/agama_private_credit_adapter.wasm", "--", "--owner", OWNER, "--config", new_cfg])
 log(f"new Tenka adapter {NEW}")
 recipient = "0" * 24 + AGAMA_SEPOLIA[2:].lower()
+# Circle attests every Stellar burn at standard finality (2000) and charges no
+# fee on it, so in_transit is exactly what arrives.
 bridge = {"token_messenger": CCTP_MESSENGER, "domain": SEPOLIA_DOMAIN, "mint_recipient": recipient,
-          "max_fee_bps": 10, "min_finality": 1000}
+          "max_fee_bps": 0, "min_finality": 2000}
 invoke("agama", NEW, "set_bridge", "--bridge", json.dumps(bridge))
 log(f"bridge: {view(NEW, 'bridge')}")
 
@@ -97,12 +103,18 @@ if OLD_TENKA in adapters:
     log("old Tenka adapter removed")
 
 if BONDS and BONDS in adapters:
-    bonds = num(view(BONDS, "bonds"))
-    if bonds:
-        value = num(view(BONDS, "total_value"))
-        invoke("agv-operator", BONDS, "dispatch_bonds", "--bonds", bonds)
-        invoke("agv-operator", BONDS, "settle_sale", "--bonds", bonds, "--usdc", value)
-        log(f"Etherfuse: sold {bonds / ONE:.2f} CETES for {value / ONE:.2f} USDC")
+    # Only the bonds' own value: total_value also counts idle USDC and USDC in
+    # transit, which are settled separately below.
+    held = num(view(BONDS, "bonds"))
+    if held:
+        invoke("agv-operator", BONDS, "dispatch_bonds", "--bonds", held)
+    selling = num(view(BONDS, "bonds_in_transit"))
+    if selling:
+        bcfg = view(BONDS, "config")
+        price = int(view(ORACLE, "lastprice", "--asset", json.dumps(bcfg["feed"]))["price"])
+        value = selling * price // ONE
+        invoke("agv-operator", BONDS, "settle_sale", "--bonds", selling, "--usdc", value)
+        log(f"Etherfuse: sold {selling / ONE:.2f} CETES for {value / ONE:.2f} USDC")
     t = num(view(BONDS, "usdc_in_transit"))
     if t:
         invoke("agv-operator", BONDS, "cancel_transit", "--usdc", t)

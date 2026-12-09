@@ -64,6 +64,8 @@ pub enum AdapterError {
     InvalidConfig = 6008,
     /// CCTP moves 6-decimal USDC: a burn must be a whole number of 10 stroops.
     NotBridgeable = 6009,
+    /// Redemptions are queued: idle USDC goes back to the vault first.
+    QueueWaiting = 6010,
 }
 
 #[contracttype]
@@ -116,6 +118,18 @@ pub trait TokenMessenger {
         max_fee: i128,
         min_finality_threshold: u32,
     );
+}
+
+/// The two views `dispatch` reads to see whether the vault's redeem queue is
+/// waiting: the engine names its vault, the vault reports its pending shares.
+#[contractclient(name = "EngineViewClient")]
+pub trait EngineView {
+    fn vault(env: Env) -> Address;
+}
+
+#[contractclient(name = "VaultQueueClient")]
+pub trait VaultQueue {
+    fn pending_shares(env: Env) -> i128;
 }
 
 /// Ceiling on the CCTP fee the owner can allow, in bps of the amount burned.
@@ -321,6 +335,13 @@ impl PrivateCreditAdapter {
         if amount > idle(e, &c) {
             panic_with_error!(e, AdapterError::InsufficientIdle);
         }
+        // With the whole vault allocated, idle USDC on the adapter is what pays
+        // queued exits. Sending it back out would keep the queue waiting for
+        // another round trip, so it waits for the curator to deallocate first.
+        let vault = EngineViewClient::new(e, &c.engine).vault();
+        if VaultQueueClient::new(e, &vault).pending_shares() > 0 {
+            panic_with_error!(e, AdapterError::QueueWaiting);
+        }
         let me = e.current_contract_address();
         let token = token::Client::new(e, &c.asset);
         match e.storage().instance().get::<_, Bridge>(&DataKey::Bridge) {
@@ -328,7 +349,8 @@ impl PrivateCreditAdapter {
                 if amount % 10 != 0 {
                     panic_with_error!(e, AdapterError::NotBridgeable);
                 }
-                let max_fee = amount * b.max_fee_bps as i128 / BPS;
+                // In 7 dp units, a whole number of CCTP's 6 dp units.
+                let max_fee = amount * b.max_fee_bps as i128 / BPS / 10 * 10;
                 // The allowance lives for this call only in practice: it is
                 // exactly `amount` and the messenger uses all of it.
                 token.approve(

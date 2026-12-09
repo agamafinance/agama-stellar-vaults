@@ -20,6 +20,7 @@ const DAY: u64 = 86_400;
 struct S<'a> {
     e: Env,
     engine: Address,
+    vault: MockVaultClient<'a>,
     operator: Address,
     usdc: TokenClient<'a>,
     mint: StellarAssetClient<'a>,
@@ -27,6 +28,37 @@ struct S<'a> {
     reporter: Address,
     a: PrivateCreditAdapterClient<'a>,
 }
+
+mod mocks {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    /// The engine as `dispatch` sees it: it names its vault.
+    #[contract]
+    pub struct MockEngine;
+    #[contractimpl]
+    impl MockEngine {
+        pub fn __constructor(e: Env, vault: Address) {
+            e.storage().instance().set(&0u32, &vault);
+        }
+        pub fn vault(e: Env) -> Address {
+            e.storage().instance().get(&0u32).unwrap()
+        }
+    }
+
+    /// The vault as `dispatch` sees it: shares waiting in the redeem queue.
+    #[contract]
+    pub struct MockVault;
+    #[contractimpl]
+    impl MockVault {
+        pub fn set_pending(e: Env, shares: i128) {
+            e.storage().instance().set(&0u32, &shares);
+        }
+        pub fn pending_shares(e: Env) -> i128 {
+            e.storage().instance().get(&0u32).unwrap_or(0)
+        }
+    }
+}
+use mocks::{MockEngine, MockVault, MockVaultClient};
 
 fn feed() -> Asset {
     Asset::Other(symbol_short!("TKUSD"))
@@ -37,7 +69,8 @@ fn setup<'a>() -> S<'a> {
     e.mock_all_auths();
     e.ledger().set_timestamp(100 * DAY);
     let owner = Address::generate(&e);
-    let engine = Address::generate(&e);
+    let vault = e.register(MockVault, ());
+    let engine = e.register(MockEngine, (vault.clone(),));
     let operator = Address::generate(&e);
     let sac = e
         .register_stellar_asset_contract_v2(owner.clone())
@@ -63,6 +96,7 @@ fn setup<'a>() -> S<'a> {
     };
     let id = e.register(PrivateCreditAdapter, (owner, cfg));
     S {
+        vault: MockVaultClient::new(&e, &vault),
         engine,
         operator,
         usdc: TokenClient::new(&e, &sac),
@@ -396,4 +430,35 @@ fn only_owner_sets_the_bridge() {
         max_fee_bps: 10,
         min_finality: 1000,
     }));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6010)")]
+fn no_dispatch_while_redemptions_wait() {
+    let s = setup();
+    s.fund(100 * USDC);
+    s.vault.set_pending(&1);
+    s.a.dispatch(&(100 * USDC));
+}
+
+#[test]
+fn dispatch_resumes_once_the_queue_is_paid() {
+    let s = setup();
+    s.fund(100 * USDC);
+    s.vault.set_pending(&1);
+    assert!(s.a.try_dispatch(&(100 * USDC)).is_err());
+    s.vault.set_pending(&0);
+    s.a.dispatch(&(100 * USDC));
+    assert_eq!(s.a.in_transit(), 100 * USDC);
+}
+
+#[test]
+fn bridge_fee_is_whole_micro_usdc() {
+    let s = setup();
+    let m = with_bridge(&s);
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(123_456_780));
+    let b = m.last().unwrap();
+    assert_eq!(b.max_fee % 10, 0);
+    assert_eq!(b.max_fee, 123_456_780 * 10 / 10_000 / 10 * 10);
 }
