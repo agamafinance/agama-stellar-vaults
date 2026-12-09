@@ -16,8 +16,10 @@
 //!      └────────────────────────────────────────┘ (USDC back, units burned)
 //! ```
 //!
-//! - `dispatch` (operator): sends idle USDC to the operator, who bridges it
-//!   (Circle CCTP) and subscribes tkUSD on Ethereum.
+//! - `dispatch` (operator): with a bridge configured, burns idle USDC through
+//!   Circle CCTP straight to the Agama account on Ethereum, which subscribes
+//!   tkUSD there; the USDC never passes through a Stellar account. Without a
+//!   bridge it sends the USDC to the operator, who bridges it.
 //! - `confirm_subscription` (operator): books the units received.
 //! - `settle_redemption` (operator): pays the USDC back into the adapter and
 //!   removes the units redeemed, in the same call.
@@ -37,8 +39,8 @@ mod test;
 
 use agama_interfaces::{value_of, Asset, Sep40OracleClient, StrategyAdapter, BPS};
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
-    Address, Env,
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
+    panic_with_error, token, Address, BytesN, Env,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_macros::only_owner;
@@ -60,6 +62,8 @@ pub enum AdapterError {
     SlippageTooHigh = 6006,
     Overflow = 6007,
     InvalidConfig = 6008,
+    /// CCTP moves 6-decimal USDC: a burn must be a whole number of 10 stroops.
+    NotBridgeable = 6009,
 }
 
 #[contracttype]
@@ -80,9 +84,47 @@ pub struct Config {
     pub max_slippage_bps: u32,
 }
 
+/// Where `dispatch` sends USDC: Circle CCTP V2 to an account on another chain.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Bridge {
+    /// Circle's TokenMessengerMinter on Stellar.
+    pub token_messenger: Address,
+    /// CCTP domain of the destination chain (Ethereum: 0).
+    pub domain: u32,
+    /// The account that receives the USDC there (the Agama Tenka account), left-padded to 32 bytes.
+    pub mint_recipient: BytesN<32>,
+    /// Most of each burn Circle may keep as a fast-transfer fee.
+    pub max_fee_bps: u32,
+    /// 1000 = fast transfer, 2000 = standard.
+    pub min_finality: u32,
+}
+
+/// The part of Circle's TokenMessengerMinter the adapter calls. It pulls the
+/// USDC with `transfer_from`, so `dispatch` approves it first.
+#[contractclient(name = "TokenMessengerClient")]
+pub trait TokenMessenger {
+    #[allow(clippy::too_many_arguments)]
+    fn deposit_for_burn(
+        env: Env,
+        caller: Address,
+        amount: i128,
+        destination_domain: u32,
+        mint_recipient: BytesN<32>,
+        burn_token: Address,
+        destination_caller: BytesN<32>,
+        max_fee: i128,
+        min_finality_threshold: u32,
+    );
+}
+
+/// Ceiling on the CCTP fee the owner can allow, in bps of the amount burned.
+pub const MAX_BRIDGE_FEE_BPS: u32 = 100;
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
+    Bridge,
     Config,
     InTransit,
     Units,
@@ -98,6 +140,21 @@ pub struct WrittenOff {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dispatched {
     pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Bridged {
+    pub amount: i128,
+    pub domain: u32,
+    pub mint_recipient: BytesN<32>,
+    pub max_fee: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BridgeSet {
+    pub bridge: Option<Bridge>,
 }
 
 #[contractevent]
@@ -219,6 +276,25 @@ impl PrivateCreditAdapter {
         e.storage().instance().set(&DataKey::Config, &c);
     }
 
+    /// Sets or clears the CCTP route `dispatch` burns to. Owner only: the
+    /// recipient decides where the vault's capital goes, so production puts
+    /// this behind the owner multisig.
+    #[only_owner]
+    pub fn set_bridge(e: &Env, bridge: Option<Bridge>) {
+        if let Some(b) = &bridge {
+            if b.max_fee_bps > MAX_BRIDGE_FEE_BPS
+                || b.mint_recipient == BytesN::from_array(e, &[0; 32])
+            {
+                panic_with_error!(e, AdapterError::InvalidConfig);
+            }
+            e.storage().instance().set(&DataKey::Bridge, b);
+        } else {
+            e.storage().instance().remove(&DataKey::Bridge);
+        }
+        bump(e);
+        BridgeSet { bridge }.publish(e);
+    }
+
     /// Recognises a loss on USDC sent to the operator that will not come
     /// back (failed bridge, lost order): removes it from `total_value` so the
     /// loss is shared by every holder now instead of the last ones out.
@@ -235,7 +311,9 @@ impl PrivateCreditAdapter {
 
     // ------------------------------------------------------------ operator
 
-    /// Sends idle USDC to the operator for bridging and subscription.
+    /// Sends idle USDC on its way to the fund: burned through CCTP to the
+    /// configured account when a bridge is set, else to the operator. Either
+    /// way it is in transit until `confirm_subscription` books the units.
     pub fn dispatch(e: &Env, amount: i128) {
         let c = config(e);
         c.operator.require_auth();
@@ -243,11 +321,42 @@ impl PrivateCreditAdapter {
         if amount > idle(e, &c) {
             panic_with_error!(e, AdapterError::InsufficientIdle);
         }
-        token::Client::new(e, &c.asset).transfer(
-            &e.current_contract_address(),
-            &c.operator,
-            &amount,
-        );
+        let me = e.current_contract_address();
+        let token = token::Client::new(e, &c.asset);
+        match e.storage().instance().get::<_, Bridge>(&DataKey::Bridge) {
+            Some(b) => {
+                if amount % 10 != 0 {
+                    panic_with_error!(e, AdapterError::NotBridgeable);
+                }
+                let max_fee = amount * b.max_fee_bps as i128 / BPS;
+                // The allowance lives for this call only in practice: it is
+                // exactly `amount` and the messenger uses all of it.
+                token.approve(
+                    &me,
+                    &b.token_messenger,
+                    &amount,
+                    &(e.ledger().sequence() + 100),
+                );
+                TokenMessengerClient::new(e, &b.token_messenger).deposit_for_burn(
+                    &me,
+                    &amount,
+                    &b.domain,
+                    &b.mint_recipient,
+                    &c.asset,
+                    &BytesN::from_array(e, &[0; 32]),
+                    &max_fee,
+                    &b.min_finality,
+                );
+                Bridged {
+                    amount,
+                    domain: b.domain,
+                    mint_recipient: b.mint_recipient,
+                    max_fee,
+                }
+                .publish(e);
+            }
+            None => token.transfer(&me, &c.operator, &amount),
+        }
         put(e, &DataKey::InTransit, get(e, &DataKey::InTransit) + amount);
         Dispatched { amount }.publish(e);
     }
@@ -307,6 +416,10 @@ impl PrivateCreditAdapter {
 
     pub fn config(e: &Env) -> Config {
         config(e)
+    }
+
+    pub fn bridge(e: &Env) -> Option<Bridge> {
+        e.storage().instance().get(&DataKey::Bridge)
     }
 
     pub fn in_transit(e: &Env) -> i128 {

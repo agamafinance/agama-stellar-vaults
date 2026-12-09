@@ -216,3 +216,184 @@ fn slippage_tolerance_is_capped() {
     assert!(s.a.try_set_limits(&3_600, &501).is_err());
     s.a.set_limits(&3_600, &500);
 }
+
+// ---------------------------------------------------------------- CCTP bridge
+
+mod messenger {
+    use soroban_sdk::{contract, contractimpl, contracttype, token, Address, BytesN, Env};
+
+    #[contracttype]
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct Burn {
+        pub caller: Address,
+        pub amount: i128,
+        pub domain: u32,
+        pub recipient: BytesN<32>,
+        pub max_fee: i128,
+        pub finality: u32,
+    }
+
+    /// Stands in for Circle's TokenMessengerMinter: pulls the USDC with
+    /// transfer_from, as the real one does, and records the burn.
+    #[contract]
+    pub struct MockMessenger;
+
+    #[contractimpl]
+    impl MockMessenger {
+        #[allow(clippy::too_many_arguments)]
+        pub fn deposit_for_burn(
+            e: Env,
+            caller: Address,
+            amount: i128,
+            destination_domain: u32,
+            mint_recipient: BytesN<32>,
+            burn_token: Address,
+            _destination_caller: BytesN<32>,
+            max_fee: i128,
+            min_finality_threshold: u32,
+        ) {
+            caller.require_auth();
+            let me = e.current_contract_address();
+            token::Client::new(&e, &burn_token).transfer_from(&me, &caller, &me, &amount);
+            e.storage().instance().set(
+                &0u32,
+                &Burn {
+                    caller,
+                    amount,
+                    domain: destination_domain,
+                    recipient: mint_recipient,
+                    max_fee,
+                    finality: min_finality_threshold,
+                },
+            );
+        }
+
+        pub fn last(e: Env) -> Option<Burn> {
+            e.storage().instance().get(&0u32)
+        }
+    }
+}
+
+use crate::Bridge;
+use messenger::{MockMessenger, MockMessengerClient};
+use soroban_sdk::BytesN;
+
+fn with_bridge(s: &S) -> MockMessengerClient<'static> {
+    let id = s.e.register(MockMessenger, ());
+    s.a.set_bridge(&Some(Bridge {
+        token_messenger: id.clone(),
+        domain: 0,
+        mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
+        max_fee_bps: 10,
+        min_finality: 1000,
+    }));
+    MockMessengerClient::new(&s.e, &id)
+}
+
+#[test]
+fn bridged_dispatch_burns_to_the_configured_account() {
+    let s = setup();
+    let m = with_bridge(&s);
+    s.fund(1_000 * USDC);
+    let op0 = s.usdc.balance(&s.operator);
+    s.a.dispatch(&(600 * USDC));
+    let b = m.last().unwrap();
+    assert_eq!(b.caller, s.a.address);
+    assert_eq!(b.amount, 600 * USDC);
+    assert_eq!(b.domain, 0);
+    assert_eq!(b.recipient, BytesN::from_array(&s.e, &[7; 32]));
+    assert_eq!(b.max_fee, 600 * USDC * 10 / 10_000);
+    assert_eq!(b.finality, 1000);
+    assert_eq!(
+        s.usdc.balance(&m.address),
+        600 * USDC,
+        "messenger took the USDC"
+    );
+    assert_eq!(
+        s.usdc.balance(&s.operator),
+        op0,
+        "nothing passes through the operator"
+    );
+    assert_eq!(
+        s.usdc.allowance(&s.a.address, &m.address),
+        0,
+        "no allowance left behind"
+    );
+    assert_eq!(s.a.in_transit(), 600 * USDC);
+    assert_eq!(
+        s.a.total_value(),
+        1_000 * USDC,
+        "value continuous across the burn"
+    );
+
+    // Subscribed on Ethereum, redeemed later through the operator.
+    s.a.confirm_subscription(&(600 * USDC), &(600 * TK));
+    assert_eq!(s.a.total_value(), 1_000 * USDC);
+    s.mint.mint(&s.operator, &(600 * USDC));
+    s.a.settle_redemption(&(600 * TK), &(600 * USDC));
+    assert_eq!(s.a.total_value(), 1_000 * USDC);
+    assert_eq!(s.a.available(), 1_000 * USDC);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6009)")]
+fn bridged_dispatch_needs_whole_micro_usdc() {
+    let s = setup();
+    with_bridge(&s);
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(100 * USDC + 5));
+}
+
+#[test]
+fn clearing_the_bridge_goes_back_to_the_operator() {
+    let s = setup();
+    with_bridge(&s);
+    s.a.set_bridge(&None);
+    assert_eq!(s.a.bridge(), None);
+    s.fund(100 * USDC);
+    s.a.dispatch(&(100 * USDC));
+    assert_eq!(s.usdc.balance(&s.operator), 100 * USDC);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6008)")]
+fn bridge_fee_is_capped() {
+    let s = setup();
+    let id = s.e.register(MockMessenger, ());
+    s.a.set_bridge(&Some(Bridge {
+        token_messenger: id,
+        domain: 0,
+        mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
+        max_fee_bps: 101,
+        min_finality: 1000,
+    }));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6008)")]
+fn bridge_needs_a_recipient() {
+    let s = setup();
+    let id = s.e.register(MockMessenger, ());
+    s.a.set_bridge(&Some(Bridge {
+        token_messenger: id,
+        domain: 0,
+        mint_recipient: BytesN::from_array(&s.e, &[0; 32]),
+        max_fee_bps: 10,
+        min_finality: 1000,
+    }));
+}
+
+#[test]
+#[should_panic]
+fn only_owner_sets_the_bridge() {
+    let s = setup();
+    let id = s.e.register(MockMessenger, ());
+    s.e.set_auths(&[]);
+    s.a.set_bridge(&Some(Bridge {
+        token_messenger: id,
+        domain: 0,
+        mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
+        max_fee_bps: 10,
+        min_finality: 1000,
+    }));
+}
