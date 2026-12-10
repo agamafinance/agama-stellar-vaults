@@ -87,6 +87,22 @@ fuzzing harness. Fixed, each with a regression test:
 - **Ownership** (info): `renounce_ownership` is disabled on every contract. Transfer and burn events are emitted for
   queue escrow, cancellation and processing; adapters emit `OperatorSet` / `LimitsSet`.
 
+Third pass (economics):
+
+- **Loss past the oracle bound** (medium): the reporter's push was refused and the vault kept the old price for up to
+  `max_age`, so holders could exit at par and new deposits paid for the loss. A push past the bound now **halts the
+  feed**: `lastprice` reads `None`, `total_assets` panics, deposits / exits / processing stop, claims still pay. Only
+  the owner's `force_price` resumes it. Runbook: pause the vault, book write-offs, `force_price`, unpause. A
+  compromised reporter can now freeze the vault (safe failure) instead of moving the price.
+- **Write-offs** require the vault to be paused (both adapters), so nobody trades across a step down.
+- **SEP-41 trail**: deposit / mint emit `mint`, withdraw / redeem emit `burn`, next to the SEP-56 events.
+
+Open decision: **no exit fee.** A depositor can park cash across a price step and leave right after, taking
+`D / (T + D)` of the step from existing holders (measured: 1M parked across a +0.2% tkUSD step on a 1M vault takes
+~1,000 USDC). Mitigations, from strongest: an exit fee paid to the vault at least the size of a step; frequent
+small price pushes (hourly tkUSD accrual is ~0.001%, which makes the trade not worth its fees); asynchronous
+deposits priced at the next update.
+
 Acknowledged, not changed: request-then-cancel is free (no fees by design) and lets a large holder reserve liquidity
 temporarily; caps are allocation-time (see invariant 7).
 

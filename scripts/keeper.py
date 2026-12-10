@@ -99,11 +99,6 @@ class Keeper:
                 return
             if lp == price and time.time() - lt < self.refresh:
                 return
-            dev = self.max_dev(feed)
-            if dev and abs(price - lp) * BPS > lp * dev:
-                log("ALERT", f"{name}: {lp / ONE:.7f} -> {price / ONE:.7f} exceeds {dev} bps; "
-                             "needs owner force_price")
-                return
         else:
             log("ALERT", f"{name}: feed has no price yet; the owner opens it with force_price")
             return
@@ -111,13 +106,17 @@ class Keeper:
             self.call(self.reporter_key, self.c["oracle"], "set_price", "--reporter", self.reporter,
                       "--asset", feed, "--price", price, "--timestamp", ts)
         except Exception as err:
-            # The contract bounds a push against the current and previous window
-            # anchors, which the last price alone does not show.
-            if "#4005" in str(err):
-                log("ALERT", f"{name}: {price / ONE:.7f} is outside the window bound; "
-                             "needs owner force_price")
+            if "#4009" in str(err):
+                log("ALERT", f"{name}: feed is halted; the vault is frozen until the owner "
+                             "confirms a price with force_price")
                 return
             raise
+        # A move past the window bound halts the feed (the vault freezes) instead
+        # of being refused, so the push succeeds either way: check.
+        if self.view(self.c["oracle"], "is_halted", "--asset", feed):
+            log("ALERT", f"{name}: {price / ONE:.7f} moved past the bound; feed halted, vault "
+                         "frozen; owner must pause, book any write-off, force_price, unpause")
+            return
         log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts}")
 
     def tenka(self):
