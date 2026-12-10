@@ -93,9 +93,7 @@ Accepted or still open after the eighth pass (`docs/SECURITY.md` residual paragr
    write-off of booked `units`. A loss on tkUSD reaches holders only through the oracle (a reporter push within
    the bound, else a halt and `force_price`). Units that come back after a write-off cannot be re-booked
    (`confirm_subscription` needs `in_transit`): they are redeemed and returned as USDC, which counts as idle.
-3. **`remove_adapter` does not see unbooked USDC.** It sweeps idle USDC and checks `total_value`, both of which
-   exclude `Unbooked`: unbooked USDC must be released (`release_unbooked`, vault paused) or booked before the
-   adapter is removed, or it is stranded on a retired adapter.
+3. **~~`remove_adapter` does not see unbooked USDC.~~** Fixed: after sweeping idle USDC, the engine refuses the removal (`AdapterNotEmpty` 5005) while the adapter still holds any USDC (`an_adapter_holding_unbooked_usdc_cannot_be_removed`).
 4. **Bridge fee ceiling 0.** `MAX_BRIDGE_FEE_BPS = 0`: if Circle requires a fee on Stellar burns, every
    `dispatch` reverts. The fallback is `set_bridge(None)`, which puts dispatched USDC in operator custody, or a
    new adapter (item 1).

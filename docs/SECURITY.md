@@ -237,7 +237,7 @@ updated. Fixed:
   outside the slippage band or the budget holds the USDC unbooked instead of reverting (the message would
   expire).
 - **Stranded unbooked USDC** (low): `release_unbooked` (owner, vault paused) turns it back into idle USDC.
-  Release it before `remove_adapter`, which does not see it.
+  `remove_adapter` refuses while the adapter still holds any USDC after its idle balance is swept (ninth pass).
 - **Retroactive cancel delay** (info): the delay is fixed per request (`unlock_ledger`).
 - **Closing deposits without locking exits**: `set_deposits_closed` (owner, error 3012); migrations retire the
   old vault with it instead of pausing.
@@ -252,7 +252,7 @@ updated. Fixed:
   strand a user's USDC), can resume a burn, validates amounts, and checks what the wallet signs.
 
 Residual: a fill during an unlock still moves the share price by at most the locked part of the step on that
-fill; `remove_adapter` does not see unbooked USDC (release it first); Sunbeam's prover needs a Certora key to
+fill; Sunbeam's prover needs a Certora key to
 run (the specs and the z3 proofs run locally).
 
 ## Ninth pass (stateful fuzz, review of the eighth-pass code)

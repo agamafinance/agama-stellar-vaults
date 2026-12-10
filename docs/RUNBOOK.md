@@ -457,7 +457,8 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
    the script's `settle_redemption` at the oracle price is testnet only), `cancel_transit` for USDC with the
    operator, curator `deallocate` of `available`. USDC burned but not yet subscribed must first be subscribed and
    redeemed, or written off.
-3. Owner `remove_adapter --adapter <OLD>` (`AdapterNotEmpty` 5005 while it holds value; idle dust is swept first).
+3. Owner `remove_adapter --adapter <OLD>` (`AdapterNotEmpty` 5005 while it holds value or any USDC after the idle sweep, e.g. unbooked receipts: book or
+   `release_unbooked` them first; idle dust is swept first).
 4. Owner `register_adapter --adapter <NEW> --originator TENKA --jurisdiction LU --cap_bps 10000`, caps
    (`set_originator_cap`, `set_jurisdiction_cap`), `set_reserve_floor`.
 5. Curator `allocate`, operator `dispatch` (multiple of 10 stroops, `NotBridgeable` 6009).
@@ -527,7 +528,7 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 | 5002 | AdapterExists | `register_adapter` twice |
 | 5003 | TooManyAdapters | more than 10 |
 | 5004 | AssetMismatch | adapter asset is not the vault asset |
-| 5005 | AdapterNotEmpty | `remove_adapter` while it holds value |
+| 5005 | AdapterNotEmpty | `remove_adapter` while it holds value, or USDC after the idle sweep (unbooked) |
 | 5006 | InvalidBps | a bps setting above 10,000 |
 | 5007 | ReserveFloorBreached | `allocate` would leave free liquidity under the floor |
 | 5008 | AdapterCapExceeded | adapter above its cap after the move |
