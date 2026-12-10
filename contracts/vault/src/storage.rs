@@ -21,6 +21,7 @@ pub enum DataKey {
     PendingShares,
     CancelDelay,
     DepositsClosed,
+    QueueSurplus,
     /// USDC owed to processed requests.
     ReservedAssets,
     Request(u64),
@@ -49,6 +50,15 @@ pub fn engine(e: &Env) -> Option<Address> {
 pub fn set_engine(e: &Env, engine: &Address) {
     e.storage().instance().set(&DataKey::Engine, engine);
     bump_instance(e);
+}
+
+/// (amount, start, end) of the queue surplus being released.
+pub fn queue_surplus(e: &Env) -> Option<(i128, u64, u64)> {
+    e.storage().instance().get(&DataKey::QueueSurplus)
+}
+
+pub fn set_queue_surplus(e: &Env, s: (i128, u64, u64)) {
+    e.storage().instance().set(&DataKey::QueueSurplus, &s);
 }
 
 /// Deposits closed by the owner while exits stay open (wind-down, migration).

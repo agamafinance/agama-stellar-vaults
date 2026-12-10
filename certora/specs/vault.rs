@@ -42,6 +42,7 @@ fn snapshot() -> Snapshot {
         liquid: amount(),
         deployed: amount(),
         supply: amount(),
+        held: 0,
     }
 }
 
@@ -104,6 +105,7 @@ pub fn deposit_then_redeem_never_profits(e: Env) {
         liquid: s.liquid + a,
         deployed: s.deployed,
         supply: s.supply + shares,
+        held: s.held,
     };
     let out = after.to_assets(&e, shares, Rounding::Floor);
     cvlr_assert!(out <= a);
@@ -122,6 +124,7 @@ pub fn mint_then_redeem_never_profits(e: Env) {
         liquid: s.liquid + paid,
         deployed: s.deployed,
         supply: s.supply + shares,
+        held: s.held,
     };
     let out = after.to_assets(&e, shares, Rounding::Floor);
     cvlr_assert!(out <= paid);

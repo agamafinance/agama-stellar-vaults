@@ -587,8 +587,8 @@ fn replacing_the_engine_needs_a_pause() {
 fn processing_a_capped_request_does_not_move_the_share_price() {
     // Audit case: a holder parked at the head of the queue kept earning while
     // blocking every other exit. Payment is the lower of the value when
-    // requested and the value when processed; the shares not needed for it
-    // go back to the owner, so processing never moves the share price.
+    // requested and the value when processed; the gap goes to the remaining
+    // holders over a week, so processing never steps the share price.
     let s = setup();
     let alice = s.user(100 * USDC);
     let bob = s.user(100 * USDC);
@@ -609,10 +609,15 @@ fn processing_a_capped_request_does_not_move_the_share_price() {
         after >= before && after - before <= before / 100_000_000,
         "{before} -> {after}"
     );
-    // the shares not burned are back with Alice, worth the 10% she was not paid
-    let rest = s.vault.preview_redeem(&s.vault.balance(&alice));
-    assert!((rest - 10 * USDC).abs() <= 2, "{rest}");
+    // Alice keeps nothing more; the 10 USDC gap reaches Bob over a week
+    assert_eq!(s.vault.balance(&alice), 0);
     assert_eq!(s.vault.pending_shares(), 0);
+    assert!((s.vault.held_surplus() - 10 * USDC).abs() <= 2);
+    s.e.ledger()
+        .with_mut(|l| l.timestamp += crate::accounting::SURPLUS_RELEASE_SECS);
+    assert_eq!(s.vault.held_surplus(), 0);
+    let bob_value = s.vault.preview_redeem(&s.vault.balance(&bob));
+    assert!((bob_value - 120 * USDC).abs() <= 2, "{bob_value}");
 }
 
 #[test]

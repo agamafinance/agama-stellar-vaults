@@ -57,6 +57,36 @@ pub struct Snapshot {
     pub liquid: i128,
     pub deployed: i128,
     pub supply: i128,
+    /// Queue surplus not released yet (`held_surplus`).
+    pub held: i128,
+}
+
+/// Over how long the gap between a capped queue payment and the shares'
+/// value is released to the remaining holders.
+pub const SURPLUS_RELEASE_SECS: u64 = 7 * 86_400;
+
+/// What is left of the queue surplus, released linearly.
+pub fn held_surplus(e: &Env) -> i128 {
+    let Some((amount, start, end)) = storage::queue_surplus(e) else {
+        return 0;
+    };
+    let now = e.ledger().timestamp();
+    if now >= end || end <= start {
+        return 0;
+    }
+    amount
+        .checked_mul((end - now) as i128)
+        .map_or(amount, |v| v / (end - start) as i128)
+}
+
+/// Adds `amount` to the held surplus; the whole remainder is released over a
+/// fresh `SURPLUS_RELEASE_SECS`.
+pub fn hold_surplus(e: &Env, amount: i128) {
+    let now = e.ledger().timestamp();
+    storage::set_queue_surplus(
+        e,
+        (held_surplus(e) + amount, now, now + SURPLUS_RELEASE_SECS),
+    );
 }
 
 impl Snapshot {
@@ -84,11 +114,12 @@ impl Snapshot {
             liquid: liquid_assets(e),
             deployed,
             supply: total_supply(e),
+            held: held_surplus(e),
         }
     }
 
     pub fn total(&self) -> i128 {
-        self.liquid + self.deployed
+        (self.liquid + self.deployed - self.held).max(0)
     }
 
     pub fn to_shares(&self, e: &Env, assets: i128, rounding: Rounding) -> i128 {
@@ -189,7 +220,7 @@ impl AgamaVault {
 
 impl VaultOverrides for AgamaVault {
     fn total_assets(e: &Env) -> i128 {
-        liquid_assets(e) + deployed_assets(e)
+        (liquid_assets(e) + deployed_assets(e) - held_surplus(e)).max(0)
     }
 
     fn convert_to_shares(e: &Env, assets: i128) -> i128 {

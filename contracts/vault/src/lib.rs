@@ -149,6 +149,11 @@ impl AgamaVaultContract {
         DepositsClosedSet { closed }.publish(e);
     }
 
+    /// Queue surplus still being released to the holders.
+    pub fn held_surplus(e: &Env) -> i128 {
+        accounting::held_surplus(e)
+    }
+
     pub fn deposits_closed(e: &Env) -> bool {
         storage::deposits_closed(e)
     }

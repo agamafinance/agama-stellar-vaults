@@ -32,6 +32,7 @@ fn snap(liquid: i128, deployed: i128, supply: i128) -> Snapshot {
         liquid,
         deployed,
         supply,
+        held: 0,
     }
 }
 
