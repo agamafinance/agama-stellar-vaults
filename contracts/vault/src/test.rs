@@ -252,18 +252,26 @@ fn queue_is_first_in_first_out() {
 }
 
 #[test]
-fn queued_shares_are_priced_when_processed() {
+fn queued_shares_take_a_loss_but_not_a_gain() {
     let s = setup();
     let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
     s.deposit(&alice, 100 * USDC);
-    s.engine.pull(&(100 * USDC));
-    s.vault.request_redeem(&(100 * USDC), &alice);
-    // the book earns 5% while alice waits
-    s.engine.set_value(&(105 * USDC));
-    s.return_capital(105 * USDC);
-    s.vault.process_redeems(&1);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(50 * USDC), &alice);
+    s.vault.request_redeem(&(50 * USDC), &bob);
+    // the book loses 10% while they wait: the loss reaches the queue
+    s.engine.set_value(&(180 * USDC));
+    s.return_capital(45 * USDC);
+    assert_eq!(s.vault.process_redeems(&1), 1);
     let claim = s.vault.claimable(&alice);
-    assert!(claim > 104 * USDC && claim <= 105 * USDC);
+    assert!((45 * USDC - 1..=45 * USDC).contains(&claim));
+    // then gains 20%: bob is still paid what he asked for, no more
+    s.engine.set_value(&(162 * USDC));
+    s.return_capital(60 * USDC);
+    assert_eq!(s.vault.process_redeems(&1), 1);
+    assert_eq!(s.vault.claimable(&bob), 50 * USDC);
 }
 
 #[test]
@@ -572,4 +580,24 @@ fn replacing_the_engine_needs_a_pause() {
     s.vault.pause(&s.owner);
     s.vault.set_engine(&other);
     assert_eq!(s.vault.engine(), Some(other));
+}
+
+#[test]
+fn a_queued_request_does_not_earn_while_it_waits() {
+    // Audit case: a holder parked at the head of the queue kept earning while
+    // blocking every other exit. Payment is the lower of the value when
+    // requested and the value when processed.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &alice);
+    s.engine.set_value(&(220 * USDC)); // +10% while she waits
+    s.return_capital(150 * USDC);
+    assert_eq!(s.vault.process_redeems(&5), 1);
+    assert_eq!(s.vault.claimable(&alice), 100 * USDC);
+    // the yield stays with Bob
+    assert!(s.vault.preview_redeem(&(100 * USDC)) >= 119 * USDC);
 }

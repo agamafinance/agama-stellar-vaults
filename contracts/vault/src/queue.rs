@@ -35,6 +35,11 @@ pub struct RedeemRequest {
     /// Ledger of the request; it cannot be cancelled before
     /// `ledger + CANCEL_DELAY_LEDGERS`.
     pub ledger: u32,
+    /// Value of the shares when requested (floor). Processing pays the lower
+    /// of this and their value then: queued shares stop earning, so waiting
+    /// at the head of the queue is not free yield, while a loss still
+    /// reaches them.
+    pub assets: i128,
 }
 
 #[contractevent]
@@ -94,7 +99,8 @@ pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
     if shares <= 0 {
         panic_with_error!(e, VaultError::InvalidAmount);
     }
-    if AgamaVault::convert_to_assets_floor(e, shares) < MIN_REQUEST_ASSETS {
+    let quoted = AgamaVault::convert_to_assets_floor(e, shares);
+    if quoted < MIN_REQUEST_ASSETS {
         panic_with_error!(e, VaultError::RequestTooSmall);
     }
     let vault = e.current_contract_address();
@@ -109,6 +115,7 @@ pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
             owner: owner.clone(),
             shares,
             ledger: e.ledger().sequence(),
+            assets: quoted,
         },
     );
     storage::set_queue_tail(e, id + 1);
@@ -170,7 +177,8 @@ pub fn process(e: &Env, max: u32) -> u32 {
             done += 1;
             continue;
         };
-        let assets = mul_div_with_rounding(e, r.shares, total + 1, supply + 1, Rounding::Floor);
+        let assets = mul_div_with_rounding(e, r.shares, total + 1, supply + 1, Rounding::Floor)
+            .min(r.assets);
         if assets > liquid {
             break;
         }
