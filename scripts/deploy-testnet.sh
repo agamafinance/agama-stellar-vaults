@@ -5,7 +5,7 @@
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
-#   [RESERVE_BPS=0] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] [TKUSD_UNLOCK_SECS=604800] \
+#   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=0] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] [TKUSD_UNLOCK_SECS=604800] \
 #   [CANCEL_DELAY=<ledgers, default 720>] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
 #    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
@@ -38,6 +38,8 @@ W=target/wasm32v1-none/release
 DAY=86400
 OUT=${OUT:-deployments/testnet.json}
 RESERVE_BPS=${RESERVE_BPS:-0}
+# Fills settle at the NAV: no loss tolerated by default (a fill below it is refused / held).
+LOSS_BUDGET_BPS=${LOSS_BUDGET_BPS:-0}
 TKUSD_MAX_AGE=${TKUSD_MAX_AGE:-$((14*DAY))}
 # tkUSD moves about 0.1% a week; a tight bound limits what a stolen reporter
 # key can do before the feed halts (each window is one day).
@@ -161,6 +163,7 @@ fi
 step "view $ENGINE adapter_info --adapter $TENKA" \
   invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 10000
 step "" invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
+step "" invoke "$TENKA" set_loss_budget --loss_budget_bps "$LOSS_BUDGET_BPS"
 
 save complete
 cat "$OUT"
