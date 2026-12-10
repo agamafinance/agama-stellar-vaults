@@ -7,6 +7,7 @@
 //!
 //! - [`Sep40Oracle`]: the SEP-40 price feed interface (the one Reflector
 //!   implements). The Agama oracle implements it and the adapters consume it.
+//! - [`UnlockedPrice`]: the Agama oracle's smoothed read, used for valuation.
 //! - [`StrategyAdapter`]: the single interface every pool adapter exposes to
 //!   the Allocation Engine.
 //! - [`AllocationEngineView`]: what the vault reads from the engine.
@@ -42,6 +43,19 @@ pub trait Sep40Oracle {
     fn price(e: Env, asset: Asset, timestamp: u64) -> Option<PriceData>;
     fn prices(e: Env, asset: Asset, records: u32) -> Option<Vec<PriceData>>;
     fn lastprice(e: Env, asset: Asset) -> Option<PriceData>;
+}
+
+/// Agama oracle extension: the last price with its rises released linearly
+/// over the feed's `unlock_secs` (falls apply at once). For valuations that
+/// must not jump on a known NAV step. `None` exactly when `lastprice` is.
+#[contractclient(name = "UnlockedPriceClient")]
+pub trait UnlockedPrice {
+    fn unlocked_price(e: Env, asset: Asset) -> Option<PriceData>;
+    /// Ledger time at which the running release ends (`unlocked_price`
+    /// reaches `lastprice`); at or before now when none is running.
+    fn unlock_end(e: Env, asset: Asset) -> u64;
+    /// Ledger time the feed's target last dropped (0 if never).
+    fn last_fall(e: Env, asset: Asset) -> u64;
 }
 
 // ---------------------------------------------------------------- Adapters
@@ -83,6 +97,9 @@ pub trait VaultLiquidity {
     /// Vault asset held by the vault and not reserved for processed
     /// redemptions.
     fn liquid_assets(e: Env) -> i128;
+    /// Liquid assets minus what the pending redemption queue is owed, given
+    /// the engine's `deployed` value (same re-entry reason as `release`).
+    fn free_liquidity_given(e: Env, deployed: i128) -> i128;
     /// Moves `amount` of liquid assets to `to`. Engine only. `deployed` is
     /// the engine's `total_value()` as it just computed it: the vault needs it
     /// to price queued shares and cannot call back into the engine (Soroban
@@ -115,6 +132,9 @@ pub fn value_of(
         .checked_mul(10i128.checked_pow(price_decimals)?)?;
     Some(num / den)
 }
+
+#[cfg(test)]
+mod spec_props;
 
 #[cfg(test)]
 mod tests {

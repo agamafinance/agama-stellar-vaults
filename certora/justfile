@@ -1,0 +1,41 @@
+# Certora Sunbeam (`just -f certora/justfile <recipe>`, or `just <recipe>` from
+# this directory). Soroban SDK 28 refuses `wasm32-unknown-unknown` on
+# Rust >= 1.82 and refuses plain `cargo build` for wasm (spec shaking), so the
+# rules are built with `stellar contract build` for `wasm32v1-none`,
+# unoptimized and with symbols kept (the prover maps rules by export name),
+# into `target/certora` so the deployable Wasm in `target/` is untouched.
+
+set working-directory := ".."
+
+export CARGO_TARGET_DIR := "target/certora"
+export CARGO_PROFILE_RELEASE_STRIP := "none"
+export RUSTFLAGS := "-C strip=none"
+
+build: build-vault build-oracle build-adapter build-engine
+
+build-vault:
+    stellar contract build --package agama-vault --features certora --optimize=false
+
+build-oracle:
+    stellar contract build --package agama-oracle --features certora --optimize=false
+
+build-adapter:
+    stellar contract build --package agama-private-credit-adapter --features certora --optimize=false
+
+build-engine:
+    stellar contract build --package agama-allocation-engine --features certora --optimize=false
+
+# Builds every conf through certora-cli without submitting (no key needed).
+check:
+    cd certora/confs && for c in vault oracle adapter engine; do certoraSorobanProver $c.conf --compilation_steps_only || exit 1; done
+
+# Submits every conf to the Certora cloud (needs CERTORAKEY).
+prove:
+    cd certora/confs && for c in vault oracle adapter engine; do certoraSorobanProver $c.conf || exit 1; done
+
+# Unbounded z3 proofs of the arithmetic (needs `pip install z3-solver`).
+smt:
+    python3 certora/smt/prove.py
+
+clean:
+    rm -rf target/certora certora/confs/.certora_internal

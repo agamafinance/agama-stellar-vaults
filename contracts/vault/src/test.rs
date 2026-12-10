@@ -4,7 +4,7 @@ extern crate std;
 use agama_interfaces::{AllocationEngineView, VaultLiquidityClient};
 use soroban_sdk::{
     contract, contractimpl, contracttype,
-    testutils::Address as _,
+    testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     Address, Env, String,
 };
@@ -252,18 +252,26 @@ fn queue_is_first_in_first_out() {
 }
 
 #[test]
-fn queued_shares_are_priced_when_processed() {
+fn queued_shares_take_a_loss_but_not_a_gain() {
     let s = setup();
     let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
     s.deposit(&alice, 100 * USDC);
-    s.engine.pull(&(100 * USDC));
-    s.vault.request_redeem(&(100 * USDC), &alice);
-    // the book earns 5% while alice waits
-    s.engine.set_value(&(105 * USDC));
-    s.return_capital(105 * USDC);
-    s.vault.process_redeems(&1);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(50 * USDC), &alice);
+    s.vault.request_redeem(&(50 * USDC), &bob);
+    // the book loses 10% while they wait: the loss reaches the queue
+    s.engine.set_value(&(180 * USDC));
+    s.return_capital(45 * USDC);
+    assert_eq!(s.vault.process_redeems(&1), 1);
     let claim = s.vault.claimable(&alice);
-    assert!(claim > 104 * USDC && claim <= 105 * USDC);
+    assert!((45 * USDC - 1..=45 * USDC).contains(&claim));
+    // then gains 20%: bob is still paid what he asked for, no more
+    s.engine.set_value(&(162 * USDC));
+    s.return_capital(60 * USDC);
+    assert_eq!(s.vault.process_redeems(&1), 1);
+    assert_eq!(s.vault.claimable(&bob), 50 * USDC);
 }
 
 #[test]
@@ -273,6 +281,11 @@ fn cancel_returns_the_shares() {
     s.deposit(&alice, 100 * USDC);
     s.engine.pull(&(100 * USDC));
     let id = s.vault.request_redeem(&(40 * USDC), &alice);
+    // Audit case: an immediate cancel let a request/cancel loop fill the
+    // queue with dead slots for free.
+    assert!(s.vault.try_cancel_redeem(&id).is_err());
+    s.e.ledger()
+        .with_mut(|l| l.sequence_number += crate::queue::CANCEL_DELAY_LEDGERS);
     s.vault.cancel_redeem(&id);
     assert_eq!(s.vault.balance(&alice), 100 * USDC);
     assert_eq!(s.vault.pending_shares(), 0);
@@ -398,14 +411,14 @@ fn a_dust_request_does_not_close_exits_or_allocation() {
     s.deposit(&alice, 100 * USDC);
     s.deposit(&bob, 10 * USDC);
     s.engine.pull(&(50 * USDC));
-    s.vault.request_redeem(&1, &bob);
-    // liquidity is 60 USDC, one stroop of it is owed to the queue
-    assert_eq!(s.vault.max_withdraw(&alice), 60 * USDC - 1);
+    s.vault.request_redeem(&USDC, &bob);
+    // liquidity is 60 USDC, one of it is owed to the queue
+    assert_eq!(s.vault.max_withdraw(&alice), 59 * USDC);
     s.vault.withdraw(&(50 * USDC), &alice, &alice, &alice);
     s.engine.pull(&(5 * USDC));
     // the queue is still fully covered and is paid first
     assert_eq!(s.vault.process_redeems(&1), 1);
-    assert_eq!(s.vault.claimable(&bob), 1);
+    assert_eq!(s.vault.claimable(&bob), USDC);
 }
 
 #[test]
@@ -429,7 +442,9 @@ fn a_run_of_cancelled_requests_cannot_pin_the_head() {
     let alice = s.user(100 * USDC);
     s.deposit(&alice, 100 * USDC);
     for _ in 0..300 {
-        let id = s.vault.request_redeem(&1, &alice);
+        let id = s.vault.request_redeem(&USDC, &alice);
+        s.e.ledger()
+            .with_mut(|l| l.sequence_number += crate::queue::CANCEL_DELAY_LEDGERS);
         s.vault.cancel_redeem(&id);
     }
     let live = s.vault.request_redeem(&(10 * USDC), &alice);
@@ -453,4 +468,255 @@ fn deposits_close_after_a_total_write_down() {
     s.engine.set_value(&0);
     assert!(s.vault.try_deposit(&USDC, &bob, &bob, &bob).is_err());
     assert!(s.vault.try_mint(&USDC, &bob, &bob, &bob).is_err());
+}
+
+#[test]
+fn the_queue_refuses_dust_even_as_a_whole_position() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, USDC / 2);
+    // below 1 USDC: refused (every entry costs a full valuation to process)
+    assert!(s.vault.try_request_redeem(&(USDC - 1), &alice).is_err());
+    s.vault.request_redeem(&USDC, &alice);
+    // Audit case: the whole-balance exception let one contract refill a
+    // 1-stroop balance and queue it ~30 times per transaction.
+    assert!(s.vault.try_request_redeem(&(USDC / 2), &bob).is_err());
+    assert!(s.vault.try_request_redeem(&1, &bob).is_err());
+    // a small position still leaves synchronously
+    s.vault.redeem(&(USDC / 2), &bob, &bob, &bob);
+}
+
+#[test]
+fn nothing_is_processed_at_a_zero_nav() {
+    // Audit case: queued shares must not burn for 0 after a total write-down,
+    // leaving the recovery to the other holders.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &bob);
+    s.engine.set_value(&0);
+    assert_eq!(
+        s.vault.max_deposit(&alice),
+        0,
+        "deposits are closed and say so"
+    );
+    assert_eq!(s.vault.max_mint(&alice), 0);
+    assert_eq!(s.vault.process_redeems(&1), 0);
+    assert_eq!(s.vault.pending_shares(), 100 * USDC);
+    // bob is still in line with his shares
+    // value comes back as USDC in the vault
+    s.usdc_admin.mint(&s.vault.address, &(200 * USDC));
+    assert_eq!(s.vault.process_redeems(&1), 1);
+    assert_eq!(s.vault.claimable(&bob), 100 * USDC);
+}
+
+#[test]
+fn the_owner_cannot_renounce() {
+    let s = setup();
+    assert!(s.vault.try_renounce_ownership().is_err());
+}
+
+#[test]
+fn a_one_stroop_donation_does_not_reopen_a_written_off_vault() {
+    // Review case: the zero-NAV guard used to reopen on any donation.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    let mallory = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &bob);
+    s.engine.set_value(&0);
+    s.usdc_admin.mint(&s.vault.address, &1);
+    assert_eq!(s.vault.process_redeems(&1), 0);
+    assert!(s
+        .vault
+        .try_deposit(&(10 * USDC), &mallory, &mallory, &mallory)
+        .is_err());
+    assert_eq!(s.vault.max_deposit(&mallory), 0);
+}
+
+#[test]
+fn deposits_and_exits_leave_a_sep41_trail() {
+    use soroban_sdk::testutils::Events as _;
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    // events of the last invocation, as XDR debug text
+    let last = |s: &Setup| std::format!("{:?}", s.e.events().all().events());
+    s.deposit(&alice, 100 * USDC);
+    assert!(last(&s).contains("StringM(mint)"));
+    s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
+    assert!(last(&s).contains("StringM(burn)"));
+}
+
+#[test]
+fn one_call_pays_at_most_max_paid_requests() {
+    // Mainnet's 16 KiB event limit: each paid request emits up to three events.
+    let s = setup();
+    let mut users = std::vec::Vec::new();
+    for _ in 0..45 {
+        let u = s.user(2 * USDC);
+        s.deposit(&u, 2 * USDC);
+        s.vault.request_redeem(&USDC, &u);
+        users.push(u);
+    }
+    s.e.cost_estimate().budget().reset_unlimited();
+    let max = crate::queue::MAX_PAID_PER_CALL;
+    assert_eq!(s.vault.process_redeems(&100), max);
+    assert_eq!(s.vault.process_redeems(&100), 45 - max);
+}
+
+#[test]
+fn replacing_the_engine_needs_a_pause() {
+    // Audit case: a new engine changes total_assets in one call.
+    let s = setup();
+    let other = Address::generate(&s.e);
+    assert!(s.vault.try_set_engine(&other).is_err());
+    s.vault.pause(&s.owner);
+    s.vault.set_engine(&other);
+    assert_eq!(s.vault.engine(), Some(other));
+}
+
+#[test]
+fn processing_a_capped_request_does_not_move_the_share_price() {
+    // Audit case: a holder parked at the head of the queue kept earning while
+    // blocking every other exit. Payment is the lower of the value when
+    // requested and the value when processed; the gap goes to the remaining
+    // holders over a week, so processing never steps the share price.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &alice);
+    s.engine.set_value(&(220 * USDC)); // +10% while she waits
+    s.return_capital(150 * USDC);
+    let price = |s: &Setup| s.vault.preview_redeem(&(1_000 * USDC));
+    let before = price(&s);
+    assert_eq!(s.vault.process_redeems(&5), 1);
+    assert_eq!(s.vault.claimable(&alice), 100 * USDC);
+    // no jump for anyone to sandwich (full-review F1)
+    let after = price(&s);
+    // (only rounding, in the remaining holders' favour)
+    assert!(
+        after >= before && after - before <= before / 100_000_000,
+        "{before} -> {after}"
+    );
+    // Alice keeps nothing more; the 10 USDC gap reaches Bob over a week
+    assert_eq!(s.vault.balance(&alice), 0);
+    assert_eq!(s.vault.pending_shares(), 0);
+    assert!((s.vault.held_surplus() - 10 * USDC).abs() <= 2);
+    s.e.ledger()
+        .with_mut(|l| l.timestamp += crate::accounting::SURPLUS_RELEASE_SECS);
+    assert_eq!(s.vault.held_surplus(), 0);
+    let bob_value = s.vault.preview_redeem(&s.vault.balance(&bob));
+    assert!((bob_value - 120 * USDC).abs() <= 2, "{bob_value}");
+}
+
+#[test]
+fn the_owner_sets_the_cancel_delay_within_a_day() {
+    let s = setup();
+    assert_eq!(s.vault.cancel_delay(), crate::queue::CANCEL_DELAY_LEDGERS);
+    assert!(s.vault.try_set_cancel_delay(&17_281).is_err());
+    s.vault.set_cancel_delay(&12);
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.engine.pull(&(100 * USDC));
+    let id = s.vault.request_redeem(&(10 * USDC), &alice);
+    s.e.ledger().with_mut(|l| l.sequence_number += 11);
+    assert!(s.vault.try_cancel_redeem(&id).is_err());
+    s.e.ledger().with_mut(|l| l.sequence_number += 1);
+    s.vault.cancel_redeem(&id);
+    // the delay is fixed per request: changing it later neither unlocks nor
+    // locks requests already queued (full review)
+    let id = s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.set_cancel_delay(&0);
+    assert!(s.vault.try_cancel_redeem(&id).is_err());
+    let id2 = s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.cancel_redeem(&id2);
+    s.vault.set_cancel_delay(&100);
+    s.e.ledger().with_mut(|l| l.sequence_number += 12);
+    s.vault.cancel_redeem(&id);
+}
+
+#[test]
+fn closing_deposits_leaves_exits_open() {
+    // Runbook gap: pausing to stop deposits also locked holders in.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 50 * USDC);
+    assert!(s.vault.try_set_deposits_closed(&true).is_ok());
+    assert_eq!(s.vault.max_deposit(&alice), 0);
+    assert_eq!(s.vault.max_mint(&alice), 0);
+    assert!(s.vault.try_deposit(&USDC, &alice, &alice, &alice).is_err());
+    assert!(s.vault.try_mint(&USDC, &alice, &alice, &alice).is_err());
+    s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
+    s.vault.withdraw(&(10 * USDC), &alice, &alice, &alice);
+    s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.set_deposits_closed(&false);
+    s.vault.deposit(&USDC, &alice, &alice, &alice);
+}
+
+#[test]
+fn tiny_capped_requests_cannot_keep_postponing_the_surplus() {
+    // Tenth-pass review: each capped payment restarted the whole 7-day
+    // release, so 1 USDC requests every day kept the surplus held.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(1_000 * USDC);
+    let mallory = s.user(20 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 1_000 * USDC);
+    s.deposit(&mallory, 20 * USDC);
+    s.engine.pull(&(1_120 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &alice);
+    s.engine.set_value(&(1_232 * USDC)); // +10% while she waits
+    s.return_capital(150 * USDC);
+    s.vault.process_redeems(&5);
+    let h0 = s.vault.held_surplus();
+    assert!((h0 - 10 * USDC).abs() <= 2, "{h0}");
+    for _ in 0..8 {
+        let shares = s.vault.convert_to_shares(&USDC) + 2;
+        s.vault.request_redeem(&shares, &mallory);
+        s.e.ledger().with_mut(|l| l.timestamp += 86_400);
+        let v = s.engine.total_value();
+        s.engine.set_value(&(v + v * 5 / 100 / 365));
+        assert_eq!(s.vault.process_redeems(&1), 1);
+    }
+    // eight days on, the original surplus is out (only the tiny additions,
+    // each on its own week, remain)
+    assert!(
+        s.vault.held_surplus() < h0 / 100,
+        "{}",
+        s.vault.held_surplus()
+    );
+}
+
+#[test]
+fn a_held_surplus_does_not_make_a_solvent_vault_look_written_off() {
+    // Tenth-pass review: after a large capped exit and a loss, the held
+    // surplus floored total_assets at 0 and closed the vault.
+    let s = setup();
+    let alice = s.user(990 * USDC);
+    let bob = s.user(10 * USDC);
+    s.deposit(&alice, 990 * USDC);
+    s.deposit(&bob, 10 * USDC);
+    s.engine.pull(&(1_000 * USDC));
+    s.vault.request_redeem(&(990 * USDC), &alice);
+    s.engine.set_value(&(1_100 * USDC)); // +10% while she waits
+    s.return_capital(1_000 * USDC);
+    s.vault.process_redeems(&5);
+    s.engine.set_value(&(85 * USDC)); // a 15% loss on what is deployed
+                                      // the held part is at most half the gross: never read as written off
+    assert!(s.vault.total_assets() >= 95 * USDC / 2);
+    assert!(s.vault.max_redeem(&bob) > 0);
+    let carol = s.user(USDC);
+    s.vault.deposit(&USDC, &carol, &carol, &carol);
 }

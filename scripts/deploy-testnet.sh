@@ -1,19 +1,35 @@
 #!/usr/bin/env bash
-# Deploys the Agama contracts to Stellar testnet and wires them together.
+# Deploys the Agama contracts to Stellar testnet and wires them together:
+# vault (agUSD), allocation engine, oracle (TKUSD feed) and the Tenka adapter,
+# which takes 100% of the capital.
 #
-#   SOURCE=<stellar keys alias> USDC=<USDC SAC id> BOND=<Stablebond SAC id> \
+#   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
-#   [TKUSD_MAX_AGE=<s>] [BOND_MAX_AGE=<s>] ./scripts/deploy-testnet.sh
+#   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=0] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] [TKUSD_UNLOCK_SECS=604800] \
+#   [CANCEL_DELAY=<ledgers, default 720>] \
+#   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
+#    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
+#   [TENKA_JSON=<the deployment's "tenka" section; default: Sepolia staging>] \
+#   ./scripts/deploy-testnet.sh
 #
 # SOURCE is the owner. Roles default to the owner; on mainnet the owner is a
-# multisig and every role is a dedicated account. Addresses are written to
-# $OUT (default deployments/testnet.json).
+# multisig and every role is a dedicated account. With CCTP_* set, `dispatch`
+# burns USDC through Circle CCTP to CCTP_RECIPIENT on the given domain (0 =
+# Ethereum Sepolia) at standard finality and no fee; without them it hands
+# USDC to the operator. Addresses are written to $OUT (default
+# deployments/testnet.json).
+#
+# $OUT is rewritten after every step with "deployStatus": "partial"; running
+# the script again with the same OUT resumes: contracts already deployed are
+# reused and each wiring step checks the on-chain state before invoking. The
+# final file has no deployStatus. Contracts are deployed with salts derived
+# from a per-run seed kept in $OUT, so a deploy that landed but timed out is
+# found again instead of deployed twice.
 set -euo pipefail
 
 NET=testnet
 : "${SOURCE:?set SOURCE to a stellar keys alias}"
 : "${USDC:?set USDC to the testnet USDC contract id}"
-: "${BOND:?set BOND to the Stablebond (e.g. CETES) contract id}"
 ME=$(stellar keys address "$SOURCE")
 CURATOR=${CURATOR:-$ME}
 OPERATOR=${OPERATOR:-$ME}
@@ -21,60 +37,134 @@ REPORTER=${REPORTER:-$ME}
 W=target/wasm32v1-none/release
 DAY=86400
 OUT=${OUT:-deployments/testnet.json}
+RESERVE_BPS=${RESERVE_BPS:-0}
+# Fills settle at the NAV: no loss tolerated by default (a fill below it is refused / held).
+LOSS_BUDGET_BPS=${LOSS_BUDGET_BPS:-0}
 TKUSD_MAX_AGE=${TKUSD_MAX_AGE:-$((14*DAY))}
-BOND_MAX_AGE=${BOND_MAX_AGE:-3600}
+# tkUSD moves about 0.1% a week; a tight bound limits what a stolen reporter
+# key can do before the feed halts (each window is one day).
+TKUSD_MAX_DEV_BPS=${TKUSD_MAX_DEV_BPS:-50}
+# tkUSD's NAV steps once a week and the step is public on Ethereum before the
+# push: the vault's valuation releases each rise over a week, so a deposit
+# timed around the push earns only the share of the step it held through.
+TKUSD_UNLOCK_SECS=${TKUSD_UNLOCK_SECS:-$((7*DAY))}
+# Where the keeper reads Tenka (see scripts/keeper.py): Sepolia staging.
+TENKA_JSON=${TENKA_JSON:-'{
+    "evmChainId": 11155111,
+    "rpcs": ["https://ethereum-sepolia-rpc.publicnode.com", "https://1rpc.io/sepolia",
+             "https://sepolia.gateway.tenderly.co", "https://sepolia.rpc.thirdweb.com"],
+    "minRpcs": 3, "confirmations": 3,
+    "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
+    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"}'}
+echo "$TENKA_JSON" | jq -e '.evmChainId and .rpcs and .masterVault and .oracle' >/dev/null \
+  || { echo "TENKA_JSON must have evmChainId, rpcs, masterVault and oracle" >&2; exit 1; }
+
+BRIDGE=null
+if [ -n "${CCTP_RECIPIENT:-}" ]; then
+  : "${CCTP_MESSENGER:?set CCTP_MESSENGER to the CCTP TokenMessengerMinter contract id}"
+  [[ "$CCTP_RECIPIENT" =~ ^0x[0-9a-fA-F]{40}$ ]] \
+    || { echo "CCTP_RECIPIENT must be a 0x-prefixed 20-byte hex address" >&2; exit 1; }
+  CCTP_DOMAIN=${CCTP_DOMAIN:-0}
+  [[ "$CCTP_DOMAIN" =~ ^[0-9]+$ ]] || { echo "CCTP_DOMAIN must be a number" >&2; exit 1; }
+  R=$(echo "$CCTP_RECIPIENT" | tr 'A-F' 'a-f' | sed 's/^0x//')
+  BRIDGE="{\"token_messenger\":\"$CCTP_MESSENGER\",\"domain\":$CCTP_DOMAIN,\"mint_recipient\":\"000000000000000000000000$R\",\"max_fee_bps\":0,\"min_finality\":2000}"
+fi
+
+# ---------------------------------------------------------------- progress file
+VAULT="" ENGINE="" ORACLE="" TENKA="" SEED=""
+if [ -f "$OUT" ] && [ "$(jq -r '.deployStatus // empty' "$OUT")" = partial ]; then
+  [ "$(jq -r .usdc "$OUT")" = "$USDC" ] || { echo "$OUT is a partial deploy for another USDC" >&2; exit 1; }
+  VAULT=$(jq -r '.contracts.vault // empty' "$OUT")
+  ENGINE=$(jq -r '.contracts.allocationEngine // empty' "$OUT")
+  ORACLE=$(jq -r '.contracts.oracle // empty' "$OUT")
+  TENKA=$(jq -r '.contracts.privateCreditAdapter // empty' "$OUT")
+  SEED=$(jq -r '.deploySeed // empty' "$OUT")
+  echo "resuming partial deploy from $OUT" >&2
+fi
+SEED=${SEED:-$(openssl rand -hex 16)}
+
+save() { # $1 = partial | complete
+  mkdir -p "$(dirname "$OUT")"
+  jq -n --arg usdc "$USDC" --arg me "$ME" --arg cur "$CURATOR" --arg op "$OPERATOR" --arg rep "$REPORTER" \
+    --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson tenka "$TENKA_JSON" \
+    --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$TENKA" \
+    --arg status "$1" --arg seed "$SEED" '
+    {network: "testnet", usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
+     reserveFloorBps: $reserve, tenkaBridge: $bridge,
+     contracts: ({vault: $vault, allocationEngine: $engine, oracle: $oracle, privateCreditAdapter: $adapter}
+                 | with_entries(select(.value != ""))),
+     tenka: $tenka}
+    + (if $status == "partial" then {deployStatus: "partial", deploySeed: $seed} else {} end)' > "$OUT.tmp"
+  mv "$OUT.tmp" "$OUT"
+}
 
 stellar contract build --quiet 2>/dev/null || stellar contract build
 
-# Testnet RPC submissions occasionally time out; retry, and treat a retry that
-# fails only because the first attempt landed as success (checked by callers).
-retry() { local n; for n in 1 2 3 4; do "$@" && return 0; echo "retry $n: $*" >&2; sleep 5; done; return 1; }
-deploy() {
-  local id
-  id=$(retry stellar contract deploy --quiet --network "$NET" --source "$SOURCE" --wasm "$W/$1.wasm" -- "${@:2}")
-  echo "$1 $id" >&2
-  echo "$id"
+# Testnet RPC submissions occasionally time out. `check` (a command) tells
+# whether the step already landed: it is run before the first attempt and
+# before each retry, so a retry never repeats a step that went through.
+step() { # step <check-cmd or ""> <cmd...>
+  local check=$1 n; shift
+  for n in 1 2 3 4; do
+    if [ -n "$check" ] && eval "$check" >/dev/null 2>&1; then return 0; fi
+    "$@" && return 0
+    echo "retry $n: ${*:1:12}" >&2; sleep 5
+  done
+  return 1
 }
-invoke() { retry stellar contract invoke --quiet --network "$NET" --source "$SOURCE" --id "$1" -- "${@:2}" >/dev/null; }
+view() { stellar contract invoke --quiet --network "$NET" --source "$SOURCE" --send no --id "$1" -- "${@:2}"; }
+invoke() { stellar contract invoke --quiet --network "$NET" --source "$SOURCE" --id "$1" -- "${@:2}" >/dev/null; }
+exists() { stellar ledger entry fetch contract-data --network "$NET" --contract "$1" --instance 2>/dev/null \
+  | jq -e '.entries | length > 0' >/dev/null; }
 
-VAULT=$(deploy agama_vault --owner "$ME" --asset "$USDC" --name "Agama USD" --symbol agUSD)
-ENGINE=$(deploy agama_allocation_engine --owner "$ME" --curator "$CURATOR" --vault "$VAULT" --asset "$USDC")
-ORACLE=$(deploy agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --decimals 7 --resolution $DAY)
+deploy() { # deploy <var> <wasm> <ctor args...>
+  local var=$1 wasm=$2 salt id; shift 2
+  if [ -n "${!var}" ]; then echo "$wasm ${!var} (already deployed)" >&2; return; fi
+  salt=$(printf '%s:%s' "$SEED" "$wasm" | shasum -a 256 | cut -c1-64)
+  id=$(stellar contract id wasm --network "$NET" --source "$SOURCE" --salt "$salt")
+  step "exists $id" stellar contract deploy --quiet --network "$NET" --source "$SOURCE" --salt "$salt" \
+    --wasm "$W/$wasm.wasm" -- "$@" >/dev/null
+  exists "$id" || { echo "$wasm: deploy did not land at $id" >&2; exit 1; }
+  printf -v "$var" '%s' "$id"
+  echo "$wasm $id" >&2
+  save partial
+}
 
-invoke "$ORACLE" set_reporter --reporter "$REPORTER" --allowed true
-invoke "$ORACLE" add_feed --asset '{"Other":"TKUSD"}' --max_deviation_bps 500
-invoke "$ORACLE" add_feed --asset "{\"Stellar\":\"$BOND\"}" --max_deviation_bps 200
+save partial
+deploy VAULT agama_vault --owner "$ME" --asset "$USDC" --name "Agama USD" --symbol agUSD
+deploy ENGINE agama_allocation_engine --owner "$ME" --curator "$CURATOR" --vault "$VAULT" --asset "$USDC"
+deploy ORACLE agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --decimals 7 --resolution $DAY
 
-TENKA=$(deploy agama_private_credit_adapter --owner "$ME" --config "{
+step "[ \"\$(view $ORACLE is_reporter --reporter $REPORTER)\" = true ]" \
+  invoke "$ORACLE" set_reporter --reporter "$REPORTER" --allowed true
+step "view $ORACLE feed_config --asset '{\"Other\":\"TKUSD\"}'" \
+  invoke "$ORACLE" add_feed --asset '{"Other":"TKUSD"}' --max_deviation_bps "$TKUSD_MAX_DEV_BPS" \
+  --unlock_secs "$TKUSD_UNLOCK_SECS"
+save partial
+
+deploy TENKA agama_private_credit_adapter --owner "$ME" --config "{
   \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"operator\":\"$OPERATOR\",\"oracle\":\"$ORACLE\",
-  \"feed\":{\"Other\":\"TKUSD\"},\"unit_decimals\":6,\"max_age\":$TKUSD_MAX_AGE,\"max_slippage_bps\":100}")
-BONDS=$(deploy agama_etherfuse_adapter --owner "$ME" --config "{
-  \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"bond\":\"$BOND\",\"operator\":\"$OPERATOR\",
-  \"oracle\":\"$ORACLE\",\"feed\":{\"Stellar\":\"$BOND\"},\"max_age\":$BOND_MAX_AGE,\"max_slippage_bps\":100}")
+  \"feed\":{\"Other\":\"TKUSD\"},\"unit_decimals\":6,\"max_age\":$TKUSD_MAX_AGE,\"max_slippage_bps\":100}"
 
-invoke "$VAULT" set_engine --engine "$ENGINE"
-invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 7000
-invoke "$ENGINE" register_adapter --adapter "$BONDS" --originator EFUSE --jurisdiction MX --cap_bps 5000
-invoke "$ENGINE" set_reserve_floor --bps 1000
+if [ "$BRIDGE" != null ]; then
+  # set_bridge / set_transmitter overwrite: repeating them is harmless.
+  step "" invoke "$TENKA" set_bridge --bridge "$BRIDGE"
+  # Redemptions come back minted to the adapter itself (receive_redemption).
+  if [ -n "${CCTP_TRANSMITTER:-}" ]; then
+    step "" invoke "$TENKA" set_transmitter --transmitter "\"$CCTP_TRANSMITTER\""
+  fi
+fi
 
-mkdir -p deployments
-cat > "$OUT" <<JSON
-{
-  "network": "testnet",
-  "usdc": "$USDC",
-  "bond": "$BOND",
-  "owner": "$ME",
-  "curator": "$CURATOR",
-  "operator": "$OPERATOR",
-  "reporter": "$REPORTER",
-  "contracts": {
-    "vault": "$VAULT",
-    "allocationEngine": "$ENGINE",
-    "oracle": "$ORACLE",
-    "privateCreditAdapter": "$TENKA",
-    "etherfuseAdapter": "$BONDS"
-  }
-}
-JSON
+step "[ \"\$(view $VAULT engine)\" = '\"$ENGINE\"' ]" invoke "$VAULT" set_engine --engine "$ENGINE"
+# Ledgers before a queued request can be cancelled (contract default 720, ~1 h).
+if [ -n "${CANCEL_DELAY:-}" ]; then
+  step "" invoke "$VAULT" set_cancel_delay --ledgers "$CANCEL_DELAY"
+fi
+step "view $ENGINE adapter_info --adapter $TENKA" \
+  invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 10000
+step "" invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
+step "" invoke "$TENKA" set_loss_budget --loss_budget_bps "$LOSS_BUDGET_BPS"
+
+save complete
 cat "$OUT"
-echo "Next: seed the vault with a first deposit that is never redeemed, then push TKUSD and bond prices."
+echo "Next: the owner opens the TKUSD feed (force_price), then seeds the vault with a first deposit that is never redeemed."

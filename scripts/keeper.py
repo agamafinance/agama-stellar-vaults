@@ -1,31 +1,61 @@
 #!/usr/bin/env python3
-"""Agama keeper: price relays and redemption-queue processing.
+"""Agama keeper: price relays, redemption-queue processing and monitoring.
 
-    python3 scripts/keeper.py [--once] [--interval 300] [--deployment deployments/testnet.json]
+    python3 scripts/keeper.py --deployment deployments/testnet-app.json \
+        [--once] [--dry-run] [--interval 300] [--state keeper-state.json] [--webhook URL]
+
+The deployment file must carry a `tenka` section (EVM chain id, Ethereum RPC
+list, Tenka Master Vault and Tenka Oracle addresses); the keeper refuses to
+start without it, or when `network` is mainnet and the chain id is not 1.
 
 Each round:
 
-1. tkUSD: reads Tenka's Master Vault `convertToAssets(1e6)` on Ethereum
-   (the per-share price, not the Tenka Oracle's fund-admin NAV) and pushes
-   it to the `TKUSD` feed when it changed or when the last push is older
-   than `--refresh`.
-2. Stablebond: reads the bond price from Etherfuse's SEP-40 aggregator on
-   Stellar mainnet and pushes it, with Etherfuse's own timestamp, when newer.
-3. Queue: if redemptions are pending, simulates `process_redeems` and sends
-   it when at least one request can be processed.
-4. Health: simulates `total_assets`; a failure (stale price, missing feed)
-   is reported as an alert.
+1. tkUSD: reads Tenka from every configured Ethereum RPC (at least
+   `tenka.minRpcs`, default 3), checks `eth_chainId` on each, pins one block
+   (the highest head all RPCs have, minus `tenka.confirmations`) and requires
+   the same block hash, the same NAV log (`logCount`, `weeklyFundNav`) and the
+   same `convertToAssets` from all of them at that block. A block older than
+   the last one seen, or more than 10 minutes old, is refused. Tenka's last
+   fund NAV must be under 14 days old at the block's time (else it alerts and
+   stops relaying; `--allow-stale-nav` on the testnet staging deployment).
+   The price is pushed to the `TKUSD` feed when it moved by at least 1 bp,
+   when Tenka logged a new NAV, or when the last push is older than
+   `--refresh`. A fall, or a move above 80% of the feed's
+   `max_deviation_bps`, is pushed only once two consecutive rounds read the
+   same value (a stale or lying node cannot roll the price back or halt the
+   feed with one read); the keeper alerts meanwhile. The relay timestamp is
+   min(block timestamp, now - 5 s).
+2. Queue: if redemptions are pending, simulates `process_redeems` and sends
+   it when at least one request can be processed; alerts when the queue has
+   waited on liquidity for more than `--stall-rounds` rounds.
+3. Health: valuation, halted feed, price age against the adapter's max_age,
+   fill-loss budget use, unbooked USDC, in_transit unchanged for 20 h,
+   reporter XLM balance. Each check is independent.
+4. Storage: once a day, extends every contract instance's TTL and every
+   contract's Wasm code TTL; a failure on one contract does not stop the rest.
 
-A move larger than the feed's deviation bound is not pushed: the oracle
-would refuse it, and it needs a human (`force_price` by the owner). The
-keeper alerts instead.
+A move larger than the feed's deviation bound halts the feed on-chain (the
+vault freezes, claims still pay) until the owner pauses, books any write-off,
+sets the price with `force_price` and unpauses. The keeper alerts on it.
 
-Signers (stellar-cli keys): `--reporter` pushes prices, `--caller` processes
-the queue (any funded account: `process_redeems` is permissionless).
+Alerts go to stdout and, with `--webhook URL`, are POSTed as JSON
+({"level", "msg", "deployment", "time"}).
+
+Signers (stellar-cli identities): `--reporter` pushes prices (an allowed
+reporter on the oracle). `--caller` (default `agv-keeper`) pays for
+`process_redeems` and TTL extensions and is the simulation source: it needs no
+role, any funded account works, so do not use a privileged key there.
+
+`--dry-run` simulates everything and sends nothing (no price push, no queue
+processing, no TTL extension). With `--state FILE` the round state (last
+block, pending confirmation, last push, in-transit tracking, queue stall
+count) survives restarts, which `--once` from cron needs.
 """
 
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -33,43 +63,101 @@ import urllib.request
 
 ONE = 10_000_000
 BPS = 10_000
-MAINNET_RPC = "https://mainnet.sorobanrpc.com"
-MAINNET_PASSPHRASE = "Public Global Stellar Network ; September 2015"
-ETHERFUSE_ORACLE = "CAVRP26CWW6IUEXBRA3Q2T2SHBUVBC2DF43M4E23LEZGW5ZEIB62HALS"
-ETHERFUSE_DECIMALS = 14
-SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
-TENKA_MASTER_VAULT = "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab"
+SEL_LOG_COUNT = "ef910ab9"  # logCount(address)
+SEL_WEEKLY_NAV = "aa3ed882"  # weeklyFundNav(address,uint256) -> (week, timestamp, nav)
+SEL_CONVERT_TO_ASSETS = "07a2d13a"  # convertToAssets(uint256)
+SEL_DECIMALS = "313ce567"  # decimals()
+SEL_ASSET = "38d52e0f"  # asset()
+NAV_MAX_AGE = 14 * 86_400  # Tenka treats a NAV as stale after one missed week
+BLOCK_MAX_AGE = 600  # a pinned block older than this is refused
+TRANSIT_STUCK = 20 * 3600
+TTL_LEDGERS = 1_036_800  # 60 days
 TKUSD = '{"Other":"TKUSD"}'
-
-
-def log(level, msg):
-    print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
+EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
 def sh(args):
+    err = ""
     for attempt in range(4):
         p = subprocess.run(args, capture_output=True, text=True)
         if p.returncode == 0:
             return p.stdout.strip()
         err = p.stderr.strip()
         if not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN")):
-            raise RuntimeError(err.splitlines()[-1] if err else "failed")
+            raise RuntimeError(err or "failed")
         time.sleep(4 * (attempt + 1))
     raise RuntimeError(err)
+
+
+class Alerts:
+    def __init__(self, webhook, deployment):
+        self.webhook = webhook
+        self.deployment = deployment
+
+    def __call__(self, level, msg):
+        print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
+        if self.webhook and level in ("ALERT", "WARN"):
+            body = json.dumps({"level": level, "msg": msg, "deployment": self.deployment,
+                               "time": int(time.time())}).encode()
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    self.webhook, body, {"Content-Type": "application/json"}), timeout=10)
+            except Exception as e:  # the sink failing must not stop the keeper
+                print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} WARN  webhook failed: {type(e).__name__}",
+                      flush=True)
+
+
+def load_tenka(d):
+    """Validates the deployment's `tenka` section; exits on anything missing."""
+    t = d.get("tenka")
+    if not isinstance(t, dict):
+        sys.exit("deployment has no `tenka` section (evmChainId, rpcs, masterVault, oracle): refusing to start")
+    missing = [k for k in ("evmChainId", "rpcs", "masterVault", "oracle") if not t.get(k)]
+    if missing:
+        sys.exit(f"deployment `tenka` section is missing {', '.join(missing)}: refusing to start")
+    for k in ("masterVault", "oracle"):
+        if not EVM_ADDR.match(t[k]):
+            sys.exit(f"tenka.{k} is not an EVM address: refusing to start")
+    chain = int(t["evmChainId"])
+    if d.get("network") in ("mainnet", "pubnet", "public") and chain != 1:
+        sys.exit(f"network is {d['network']} but tenka.evmChainId is {chain}, not 1: refusing to start")
+    min_rpcs = int(t.get("minRpcs", 3))
+    if min_rpcs < 3 or len(t["rpcs"]) < min_rpcs:
+        sys.exit(f"tenka.rpcs lists {len(t['rpcs'])} RPCs, needs at least max(3, minRpcs={min_rpcs})")
+    return {"chain": chain, "rpcs": list(t["rpcs"]), "min_rpcs": min_rpcs,
+            "confirmations": int(t.get("confirmations", 3)),
+            "master_vault": t["masterVault"], "oracle": t["oracle"]}
+
+
+class Disagreement(Exception):
+    pass
 
 
 class Keeper:
     def __init__(self, a):
         d = json.load(open(a.deployment))
+        self.log = Alerts(a.webhook, os.path.basename(a.deployment))
+        self.t = load_tenka(d)
         self.net = d["network"]
         self.c = d["contracts"]
-        self.bond_feed = json.dumps({"Stellar": d["bond"]}) if "bond" in d else None
-        self.bond_mainnet = a.bond_mainnet
+        self.dry = a.dry_run
         self.reporter_key = a.reporter
         self.reporter = sh(["stellar", "keys", "address", a.reporter])
         self.caller = a.caller
         self.refresh = a.refresh
-        self.dev_cache = {}
+        self.allow_stale_nav = a.allow_stale_nav
+        self.stall_rounds = a.stall_rounds
+        self.min_xlm = a.min_xlm
+        self.state_file = a.state
+        self.s = {"round": 0, "last_block": 0, "last_log_count": None, "pending": None,
+                  "last_pushed": None, "transit": None, "stall": 0, "last_ttl": 0}
+        if self.state_file and os.path.exists(self.state_file):
+            self.s.update(json.load(open(self.state_file)))
+        if d.get("reporter") and d["reporter"] != self.reporter:
+            self.log("WARN", f"--reporter {a.reporter} is not the deployment's reporter")
+        self.startup_checks()
+
+    # ------------------------------------------------------------ stellar
 
     def call(self, source, contract, fn, *args, send=True):
         cmd = ["stellar", "contract", "invoke", "--quiet", "--network", self.net, "--source", source,
@@ -85,90 +173,384 @@ class Keeper:
     def view(self, contract, fn, *args):
         return self.call(self.caller, contract, fn, *args, send=False)
 
-    def max_dev(self, feed):
-        if feed not in self.dev_cache:
-            self.dev_cache[feed] = int(self.view(self.c["oracle"], "feed_config", "--asset", feed)
-                                       ["max_deviation_bps"])
-        return self.dev_cache[feed]
+    def save(self):
+        if not self.state_file:
+            return
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.s, f, indent=2)
+        os.replace(tmp, self.state_file)
 
-    def push(self, feed, name, price, ts):
-        last = self.view(self.c["oracle"], "lastprice", "--asset", feed)
-        if last:
-            lp, lt = int(last["price"]), int(last["timestamp"])
-            if ts <= lt:
-                return
-            if lp == price and time.time() - lt < self.refresh:
-                return
-            dev = self.max_dev(feed)
-            if dev and abs(price - lp) * BPS > lp * dev:
-                log("ALERT", f"{name}: {lp / ONE:.7f} -> {price / ONE:.7f} exceeds {dev} bps; "
-                             "needs owner force_price")
-                return
-        self.call(self.reporter_key, self.c["oracle"], "set_price", "--reporter", self.reporter,
-                  "--asset", feed, "--price", price, "--timestamp", ts)
-        log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts}")
+    # ------------------------------------------------------------ ethereum
+
+    def rpc(self, url, method, params):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        req = urllib.request.Request(url, body, {"Content-Type": "application/json",
+                                                 "User-Agent": "agama-keeper"})
+        res = json.load(urllib.request.urlopen(req, timeout=20))
+        if "result" not in res or res["result"] is None:
+            raise RuntimeError(f"{method}: {str(res.get('error'))[:120]}")
+        return res["result"]
+
+    def quorum(self, method, params, urls=None, project=lambda r: r):
+        """Same call on every RPC; returns the common result, raises if they
+        disagree or fewer than min_rpcs answered."""
+        urls = urls or self.t["rpcs"]
+        got, failed = {}, []
+        for u in urls:
+            try:
+                got[u] = project(self.rpc(u, method, params))
+            except Exception as e:
+                failed.append(f"{host(u)} ({type(e).__name__})")
+        if len(got) < self.t["min_rpcs"]:
+            raise Disagreement(f"{method}: only {len(got)} RPCs answered, need {self.t['min_rpcs']}; "
+                               f"failed: {', '.join(failed)}")
+        values = set(json.dumps(v, sort_keys=True) for v in got.values())
+        if len(values) != 1:
+            detail = ", ".join(f"{host(u)}={str(v)[:24]}" for u, v in got.items())
+            raise Disagreement(f"{method}: RPCs disagree: {detail}")
+        return next(iter(got.values())), list(got)
+
+    def eth_call(self, to, data, block, urls):
+        r, _ = self.quorum("eth_call", [{"to": to, "data": data}, block], urls)
+        return r
+
+    def pin_block(self):
+        """Checks the chain id on every RPC and pins the highest head all of
+        them have, minus the confirmations. Returns (number, timestamp, urls)."""
+        live, heads = [], []
+        for u in self.t["rpcs"]:
+            try:
+                cid = int(self.rpc(u, "eth_chainId", []), 16)
+                if cid != self.t["chain"]:
+                    self.log("ALERT", f"tkUSD: RPC {host(u)} reports chain {cid}, expected "
+                                      f"{self.t['chain']}; ignoring it")
+                    continue
+                heads.append(int(self.rpc(u, "eth_blockNumber", []), 16))
+                live.append(u)
+            except Exception as e:
+                self.log("WARN", f"tkUSD: RPC {host(u)} unreachable ({type(e).__name__})")
+        if len(live) < self.t["min_rpcs"]:
+            raise Disagreement(f"only {len(live)} RPCs on chain {self.t['chain']}, need {self.t['min_rpcs']}")
+        number = min(heads) - self.t["confirmations"]
+        blk, live = self.quorum("eth_getBlockByNumber", [hex(number), False], live,
+                                project=lambda r: {k: r[k] for k in ("number", "hash", "timestamp")})
+        ts = int(blk["timestamp"], 16)
+        if int(blk["number"], 16) != number:
+            raise Disagreement(f"block {number}: RPCs returned block {int(blk['number'], 16)}")
+        return number, ts, blk["hash"], live, max(heads) - min(heads)
+
+    def startup_checks(self):
+        """M3: Master Vault and asset decimals, read with the RPC quorum."""
+        n, _, _, urls, _ = self.pin_block()
+        b = hex(n)
+        mv = self.t["master_vault"]
+        self.share_dec = int(self.eth_call(mv, "0x" + SEL_DECIMALS, b, urls), 16)
+        asset = "0x" + self.eth_call(mv, "0x" + SEL_ASSET, b, urls)[-40:]
+        self.asset_dec = int(self.eth_call(asset, "0x" + SEL_DECIMALS, b, urls), 16)
+        if not (0 < self.share_dec <= 30 and 0 < self.asset_dec <= 30):
+            sys.exit(f"Tenka decimals look wrong (shares {self.share_dec}, asset {self.asset_dec}): refusing")
+        cfg = self.view(self.c["privateCreditAdapter"], "config")
+        if int(cfg["unit_decimals"]) != self.share_dec:
+            sys.exit(f"adapter unit_decimals {cfg['unit_decimals']} != Master Vault decimals "
+                     f"{self.share_dec}: refusing")
+        self.max_age = int(cfg["max_age"])
+        note = "" if (self.share_dec, self.asset_dec) == (6, 6) else " (scaled)"
+        self.log("INFO", f"tenka: chain {self.t['chain']}, {len(urls)}/{len(self.t['rpcs'])} RPCs agree, "
+                         f"Master Vault decimals {self.share_dec}, asset decimals {self.asset_dec}{note}")
+        if not self.view(self.c["oracle"], "is_reporter", "--reporter", self.reporter):
+            self.log("ALERT", f"{self.reporter_key} is not an allowed reporter on the oracle")
+
+    def read_tenka(self):
+        """One consistent read at a pinned block: (price 7 dp, log count, NAV
+        timestamp, block number, block timestamp)."""
+        number, bts, bhash, urls, spread = self.pin_block()
+        if number < self.s["last_block"]:
+            raise Disagreement(f"pinned block {number} is older than the last seen {self.s['last_block']}")
+        age = int(time.time()) - bts
+        if age > BLOCK_MAX_AGE:
+            raise Disagreement(f"pinned block {number} is {age} s old (max {BLOCK_MAX_AGE})")
+        b = hex(number)
+        mv = self.t["master_vault"][2:].lower().rjust(64, "0")
+        n = int(self.eth_call(self.t["oracle"], "0x" + SEL_LOG_COUNT + mv, b, urls), 16)
+        nav_ts = None
+        if n:
+            out = self.eth_call(self.t["oracle"], "0x" + SEL_WEEKLY_NAV + mv + (n - 1).to_bytes(32, "big").hex(),
+                                b, urls)
+            week, nav_ts, nav = check_nav_layout(out, bts)
+        shares = 10 ** self.share_dec
+        assets = int(self.eth_call(self.t["master_vault"], "0x" + SEL_CONVERT_TO_ASSETS +
+                                   shares.to_bytes(32, "big").hex(), b, urls), 16)
+        price = assets * ONE // 10 ** self.asset_dec  # per whole share, oracle 7 dp
+        self.log("INFO", f"tkUSD: block {number} ({bhash[:10]}, {age} s old, head spread {spread}) on "
+                         f"{len(urls)} RPCs: price {price / ONE:.7f}, NAV log {n}"
+                         + (f", last NAV week {week} at {nav_ts}" if n else ""))
+        return price, n, nav_ts, number, bts
+
+    # ------------------------------------------------------------ steps
 
     def tenka(self):
-        data = "0x07a2d13a" + (1_000_000).to_bytes(32, "big").hex()
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
-                           "params": [{"to": TENKA_MASTER_VAULT, "data": data}, "latest"]}).encode()
-        req = urllib.request.Request(SEPOLIA_RPC, body, {"Content-Type": "application/json"})
-        res = json.load(urllib.request.urlopen(req, timeout=20))
-        price = int(res["result"], 16) * 10  # AUSD 6 dp -> 7 dp
-        self.push(TKUSD, "tkUSD", price, int(time.time()) - 5)
-
-    def etherfuse(self):
-        if not self.bond_feed:
+        try:
+            price, n, nav_ts, number, bts = self.read_tenka()
+        except Disagreement as e:
+            self.s["pending"] = None  # consecutive confirmation broken
+            self.log("ALERT", f"tkUSD: not relaying: {e}")
             return
-        out = sh(["stellar", "contract", "invoke", "--quiet", "--rpc-url", MAINNET_RPC,
-                  "--network-passphrase", MAINNET_PASSPHRASE, "--source", self.caller,
-                  "--id", ETHERFUSE_ORACLE, "--send", "no", "--", "lastprice",
-                  "--asset", json.dumps({"Stellar": self.bond_mainnet})])
-        p = json.loads(out)
-        price = int(p["price"]) // 10 ** (ETHERFUSE_DECIMALS - 7)
-        self.push(self.bond_feed, "stablebond", price, min(int(p["timestamp"]), int(time.time()) - 5))
+        self.s["last_block"] = number
+        # The on-chain timestamp is the relay's, so max_age alone cannot see a
+        # NAV Tenka stopped updating: refuse to relay past Tenka's own staleness.
+        nav_age = None if nav_ts is None else bts - nav_ts
+        if nav_age is None or nav_age > NAV_MAX_AGE:
+            msg = f"tkUSD: Tenka's last fund NAV is {'missing' if nav_age is None else f'{nav_age // 86400} days old'}"
+            if not self.allow_stale_nav:
+                self.log("ALERT", msg + "; not relaying (the vault freezes once the feed passes max_age)")
+                return
+            self.log("WARN", msg + "; relaying anyway (--allow-stale-nav)")
+        ts = min(bts, int(time.time()) - 5)
+        self.push(TKUSD, "tkUSD", price, ts, n, number)
+
+    def push(self, feed, name, price, ts, log_count, block):
+        oracle = self.c["oracle"]
+        if self.view(oracle, "is_halted", "--asset", feed):
+            self.log("ALERT", f"{name}: feed halted, vault frozen; owner must pause, book any write-off, "
+                              "force_price, unpause")
+            return
+        last = self.view(oracle, "lastprice", "--asset", feed)
+        if not last:
+            self.log("ALERT", f"{name}: feed has no price yet; the owner opens it with force_price")
+            return
+        lp, lt = int(last["price"]), int(last["timestamp"])
+        if ts <= lt:
+            self.log("INFO", f"{name}: relay timestamp {ts} not after the last price's {lt}; nothing to push")
+            return
+        new_log = self.s["last_log_count"] is not None and log_count > self.s["last_log_count"]
+        moved_bp = abs(price - lp) * BPS >= lp
+        due = time.time() - lt >= self.refresh
+        if not (moved_bp or new_log or due):
+            self.log("INFO", f"{name}: {price / ONE:.7f} vs on-chain {lp / ONE:.7f} (< 1 bp, no new NAV, "
+                             f"last push {int(time.time()) - lt} s ago); nothing to push")
+            self.s["pending"] = None
+            self.s["last_log_count"] = log_count
+            return
+        max_dev = int(self.view(oracle, "feed_config", "--asset", feed)["max_deviation_bps"])
+        dev = (price - lp) * BPS / lp
+        floor = max(lp, self.s["last_pushed"] or 0)
+        needs_confirm = price < floor or abs(dev) > 0.8 * max_dev
+        if needs_confirm:
+            p = self.s["pending"]
+            if not (p and p["price"] == price and p["round"] == self.s["round"] - 1 and block > p["block"]):
+                if not (p and p["price"] == price and block <= p["block"]):
+                    self.s["pending"] = {"price": price, "round": self.s["round"], "block": block}
+                else:
+                    self.s["pending"]["round"] = self.s["round"]  # same block: wait for a newer one
+                kind = "fall" if price < floor else "large move"
+                self.log("ALERT", f"{name}: {kind} {lp / ONE:.7f} -> {price / ONE:.7f} ({dev:+.1f} bps, bound "
+                                  f"{max_dev}); held until the next round reads the same value at a newer block")
+                return
+            self.log("ALERT", f"{name}: {dev:+.1f} bps move to {price / ONE:.7f} confirmed on two rounds; pushing"
+                              + (" (past the bound: the feed will halt)" if abs(dev) > max_dev else ""))
+        self.s["pending"] = None
+        why = "moved" if moved_bp else "new NAV" if new_log else "refresh"
+        if self.dry:
+            self.log("INFO", f"{name}: DRY-RUN would push {price / ONE:.7f} @ {ts} ({why}, {dev:+.2f} bps)")
+            self.s["last_log_count"] = log_count
+            return
+        try:
+            self.call(self.reporter_key, oracle, "set_price", "--reporter", self.reporter,
+                      "--asset", feed, "--price", price, "--timestamp", ts)
+        except Exception as err:
+            if "#4009" in str(err):
+                self.log("ALERT", f"{name}: feed is halted; the vault is frozen until the owner "
+                                  "confirms a price with force_price")
+                return
+            raise
+        self.s["last_pushed"] = price
+        self.s["last_log_count"] = log_count
+        # A move past the window bound halts the feed (the vault freezes) instead
+        # of being refused, so the push succeeds either way: check.
+        if self.view(oracle, "is_halted", "--asset", feed):
+            self.log("ALERT", f"{name}: {price / ONE:.7f} moved past the bound; feed halted, vault "
+                              "frozen; owner must pause, book any write-off, force_price, unpause")
+            return
+        self.log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts} ({why})")
 
     def queue(self):
         pending = int(self.view(self.c["vault"], "pending_shares"))
         if pending == 0:
+            self.s["stall"] = 0
+            self.log("INFO", "queue: empty")
             return
         n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20, send=False))
         if n == 0:
             head, tail = self.view(self.c["vault"], "queue_bounds")
-            log("INFO", f"queue: {pending} shares pending in {tail - head} requests, waiting for liquidity")
+            self.s["stall"] += 1
+            level = "ALERT" if self.s["stall"] > self.stall_rounds else "INFO"
+            self.log(level, f"queue: {pending} shares pending in {tail - head} requests, waiting for "
+                            f"liquidity for {self.s['stall']} rounds")
+            return
+        self.s["stall"] = 0
+        if self.dry:
+            self.log("INFO", f"queue: DRY-RUN would process {n} requests")
             return
         n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20))
-        log("INFO", f"queue: processed {n} requests")
+        self.log("INFO", f"queue: processed {n} requests")
 
     def health(self):
+        a = self.c["privateCreditAdapter"]
+        checks = [("valuation", self.check_valuation), ("feed", self.check_feed),
+                  ("loss budget", lambda: self.check_loss_budget(a)), ("unbooked", lambda: self.check_unbooked(a)),
+                  ("in transit", lambda: self.check_transit(a)), ("reporter balance", self.check_reporter_xlm)]
+        for name, fn in checks:
+            try:
+                fn()
+            except Exception as e:
+                msg = str(e).strip().splitlines()[-1][:200] if str(e).strip() else type(e).__name__
+                if "unrecognized subcommand" in str(e):
+                    self.log("WARN", f"health/{name}: deployed contract lacks this view; check skipped")
+                else:
+                    self.log("ALERT", f"health/{name}: {msg}")
+
+    def check_valuation(self):
         try:
             ta = int(self.view(self.c["vault"], "total_assets"))
             liquid = int(self.view(self.c["vault"], "liquid_assets"))
-            log("INFO", f"vault: total {ta / ONE:,.2f} USDC, liquid {liquid / ONE:,.2f}")
         except RuntimeError as e:
-            log("ALERT", f"vault valuation failing: {e}")
+            self.log("ALERT", f"vault valuation failing: {str(e).splitlines()[-1][:200]}")
+            return
+        self.log("INFO", f"vault: total {ta / ONE:,.2f} USDC, liquid {liquid / ONE:,.2f}")
+
+    def check_feed(self):
+        if self.view(self.c["oracle"], "is_halted", "--asset", TKUSD):
+            self.log("ALERT", "tkUSD feed is halted")
+            return
+        last = self.view(self.c["oracle"], "lastprice", "--asset", TKUSD)
+        if not last:
+            self.log("ALERT", "tkUSD feed has no price")
+            return
+        age = int(time.time()) - int(last["timestamp"])
+        level = "ALERT" if age > 0.8 * self.max_age else "INFO"
+        self.log(level, f"tkUSD price age {age} s ({100 * age / self.max_age:.1f}% of max_age {self.max_age} s)")
+
+    def check_loss_budget(self, a):
+        start, used = self.view(a, "loss_window")
+        used = int(used)
+        bps = int(self.view(a, "loss_budget_bps"))
+        budget = int(self.view(a, "total_value")) * bps // BPS
+        share = used / budget if budget else (1.0 if used else 0.0)
+        level = "ALERT" if share > 0.8 else "INFO"
+        self.log(level, f"loss budget: {used / ONE:.4f} of {budget / ONE:.4f} USDC used ({100 * share:.0f}%) "
+                        f"in the window from {start}")
+
+    def check_unbooked(self, a):
+        u = int(self.view(a, "unbooked"))
+        if u > 0:
+            self.log("ALERT", f"adapter holds {u / ONE:.2f} unbooked USDC (received, not booked)")
+        else:
+            self.log("INFO", "unbooked: 0")
+
+    def check_transit(self, a):
+        v = int(self.view(a, "in_transit"))
+        t = self.s["transit"]
+        now = int(time.time())
+        if not t or t["value"] != v:
+            self.s["transit"] = t = {"value": v, "since": now}
+        stuck = now - t["since"]
+        if v > 0 and stuck > TRANSIT_STUCK:
+            self.log("ALERT", f"in_transit {v / ONE:.2f} USDC unchanged for {stuck // 3600} h")
+        else:
+            self.log("INFO", f"in_transit {v / ONE:.2f} USDC, unchanged for {stuck // 60} min")
+
+    def check_reporter_xlm(self):
+        out = sh(["stellar", "ledger", "entry", "fetch", "account", "--network", self.net,
+                  "--account", self.reporter])
+        bal = int(json.loads(out)["entries"][0]["val"]["account"]["balance"]) / ONE
+        level = "ALERT" if bal < self.min_xlm else "INFO"
+        self.log(level, f"reporter balance {bal:,.2f} XLM (threshold {self.min_xlm})")
+
+    def ttl(self):
+        if time.time() - self.s["last_ttl"] < 86_400:
+            return
+        hashes = {}
+        ok = True
+        for name, cid in self.c.items():
+            try:
+                out = sh(["stellar", "ledger", "entry", "fetch", "contract-data", "--network", self.net,
+                          "--contract", cid, "--instance"])
+                e = json.loads(out)["entries"][0]
+                wasm = e["val"]["contract_data"]["val"]["contract_instance"]["executable"]["wasm"]
+                hashes.setdefault(wasm, []).append(name)
+                if self.dry:
+                    self.log("INFO", f"ttl: DRY-RUN would extend {name} instance (live until ledger "
+                                     f"{e.get('liveUntilLedgerSeq')})")
+                    continue
+                sh(["stellar", "contract", "extend", "--network", self.net, "--source", self.caller,
+                    "--id", cid, "--ledgers-to-extend", str(TTL_LEDGERS), "--ttl-ledger-only"])
+                self.log("INFO", f"ttl: extended {name} instance by 60 days")
+            except Exception as e:
+                ok = False
+                self.log("ALERT", f"ttl: {name} instance: {str(e).strip()[-200:]}")
+        for wasm, names in hashes.items():
+            try:
+                if self.dry:
+                    self.log("INFO", f"ttl: DRY-RUN would extend Wasm {wasm[:12]}.. ({', '.join(names)})")
+                    continue
+                sh(["stellar", "contract", "extend", "--network", self.net, "--source", self.caller,
+                    "--wasm-hash", wasm, "--ledgers-to-extend", str(TTL_LEDGERS), "--ttl-ledger-only"])
+                self.log("INFO", f"ttl: extended Wasm {wasm[:12]}.. ({', '.join(names)}) by 60 days")
+            except Exception as e:
+                ok = False
+                self.log("ALERT", f"ttl: Wasm {wasm[:12]}..: {str(e).strip()[-200:]}")
+        if ok and not self.dry:
+            self.s["last_ttl"] = time.time()
 
     def round(self):
-        for step in (self.tenka, self.etherfuse, self.queue, self.health):
+        self.s["round"] += 1
+        for step in (self.tenka, self.queue, self.health, self.ttl):
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
-                log("ALERT", f"{step.__name__}: {e}")
+                self.log("ALERT", f"{step.__name__}: {str(e).strip()[-300:]}")
+        self.save()
+
+
+def host(url):
+    return url.split("//", 1)[-1].split("/", 1)[0]
+
+
+def check_nav_layout(out, block_ts):
+    """weeklyFundNav returns the static tuple (uint256 week, uint256 timestamp,
+    int/uint256 nav): exactly three words, a timestamp not after the block."""
+    if not isinstance(out, str) or len(out) != 2 + 3 * 64:
+        raise Disagreement(f"weeklyFundNav returned {len(out) if isinstance(out, str) else out} chars, "
+                           "expected (week, timestamp, nav)")
+    week, ts, nav = (int(out[2 + 64 * i:2 + 64 * (i + 1)], 16) for i in range(3))
+    if week >= 2 ** 32 or not (1_500_000_000 <= ts <= block_ts):
+        raise Disagreement(f"weeklyFundNav layout unexpected: week {week}, timestamp {ts}")
+    return week, ts, nav
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--deployment", default="deployments/testnet.json")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--deployment", required=True, help="deployment JSON with a `tenka` section")
     ap.add_argument("--reporter", default="agv-reporter")
-    ap.add_argument("--caller", default="agv-curator")
-    ap.add_argument("--bond-mainnet", default="CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV",
-                    help="Stablebond SAC on mainnet whose Etherfuse price is relayed (default CETES)")
+    ap.add_argument("--caller", default="agv-keeper",
+                    help="fee payer and simulation source; needs no role, any funded account works")
     ap.add_argument("--refresh", type=int, default=6 * 3600,
                     help="re-push an unchanged price after this many seconds")
     ap.add_argument("--interval", type=int, default=300)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="simulate only, send no transaction")
+    ap.add_argument("--state", help="JSON file keeping round state across restarts")
+    ap.add_argument("--webhook", help="POST alerts as JSON to this URL")
+    ap.add_argument("--stall-rounds", type=int, default=12,
+                    help="alert when the queue waits on liquidity for more rounds than this")
+    ap.add_argument("--min-xlm", type=float, default=50.0, help="alert below this reporter XLM balance")
+    ap.add_argument("--allow-stale-nav", action="store_true",
+                    help="relay even when Tenka's fund NAV is older than 14 days (testnet staging)")
     a = ap.parse_args()
     k = Keeper(a)
+    if a.dry_run:
+        k.log("INFO", "DRY-RUN: nothing will be sent")
     while True:
         k.round()
         if a.once:

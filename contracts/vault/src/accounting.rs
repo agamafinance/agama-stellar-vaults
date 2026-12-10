@@ -15,6 +15,8 @@ use stellar_contract_utils::{
 };
 use stellar_tokens::{
     fungible::{
+        burnable::emit_burn,
+        emit_mint,
         total_supply::{total_supply, TotalSupplyOverrides},
         ContractOverrides,
     },
@@ -48,62 +50,187 @@ pub fn deployed_assets(e: &Env) -> i128 {
     }
 }
 
-fn to_shares(e: &Env, assets: i128, rounding: Rounding) -> i128 {
-    if assets < 0 {
-        panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
-    }
-    if assets == 0 {
+/// The vault's state for one call: valuing it means a call into the engine
+/// and every adapter (and their oracles), so it is done once per entry point
+/// and every conversion and limit in that call reads the same numbers.
+pub struct Snapshot {
+    pub liquid: i128,
+    pub deployed: i128,
+    pub supply: i128,
+    /// Queue surplus not released yet (`held_surplus`).
+    pub held: i128,
+}
+
+/// Over how long the gap between a capped queue payment and the shares'
+/// value is released to the remaining holders.
+pub const SURPLUS_RELEASE_SECS: u64 = 7 * 86_400;
+
+/// What is left of the queue surplus, released linearly, and never more than
+/// half the gross assets: the surplus belongs to the remaining holders, so a
+/// loss must not let it make a solvent vault read as written off (tenth-pass
+/// review). A real surplus is a week's gain on a queued request (about 0.1%
+/// of it): the cap binds only when that request is hundreds of times the
+/// rest of the vault (stateful fuzz F-D found a tenth too tight).
+pub fn held_surplus(e: &Env) -> i128 {
+    held_surplus_of(e, liquid_assets(e) + deployed_assets(e))
+}
+
+/// `held_surplus` for a known gross (`liquid + deployed`).
+pub fn held_surplus_of(e: &Env, gross: i128) -> i128 {
+    raw_held_surplus(e).min(gross.max(0) / 2)
+}
+
+fn raw_held_surplus(e: &Env) -> i128 {
+    let Some((amount, start, end)) = storage::queue_surplus(e) else {
+        return 0;
+    };
+    let now = e.ledger().timestamp();
+    if now >= end || end <= start {
         return 0;
     }
-    let supply = total_supply(e) + 1; // virtual offset 10^0
-    let assets_total = AgamaVault::total_assets(e) + 1;
-    mul_div_with_rounding(e, assets, supply, assets_total, rounding)
+    amount
+        .checked_mul((end - now) as i128)
+        .map_or(amount, |v| v / (end - start) as i128)
+}
+
+/// Adds `amount` to the held surplus. The merged release ends at the
+/// amount-weighted average of the remainder's end and a full
+/// `SURPLUS_RELEASE_SECS` for the new part: a tiny addition barely moves it,
+/// so cheap capped requests cannot keep postponing the release (tenth pass).
+pub fn hold_surplus(e: &Env, amount: i128) {
+    let now = e.ledger().timestamp();
+    let rem = raw_held_surplus(e);
+    let rem_left = storage::queue_surplus(e).map_or(0, |s| s.2.saturating_sub(now)) as i128;
+    let total = rem + amount;
+    let left = if total > 0 {
+        (rem.saturating_mul(rem_left) + amount.saturating_mul(SURPLUS_RELEASE_SECS as i128)) / total
+    } else {
+        0
+    };
+    storage::set_queue_surplus(e, (total, now, now + (left.max(1) as u64)));
+}
+
+impl Snapshot {
+    pub fn take(e: &Env) -> Self {
+        Self::with_deployed(e, deployed_assets(e))
+    }
+
+    /// For the `max_*` views, which must not revert (SEP-56): `None` when the
+    /// engine cannot value (stale or halted price).
+    pub fn try_take(e: &Env) -> Option<Self> {
+        let deployed = match storage::engine(e) {
+            Some(engine) => match AllocationEngineViewClient::new(e, &engine).try_total_value() {
+                Ok(Ok(v)) => v,
+                _ => return None,
+            },
+            None => 0,
+        };
+        Some(Self::with_deployed(e, deployed))
+    }
+
+    /// With the engine's value supplied by the caller (the engine or an
+    /// adapter, which the vault cannot call back while they are on the stack).
+    pub fn with_deployed(e: &Env, deployed: i128) -> Self {
+        Snapshot {
+            liquid: liquid_assets(e),
+            deployed,
+            supply: total_supply(e),
+            held: held_surplus_of(e, liquid_assets(e) + deployed),
+        }
+    }
+
+    pub fn total(&self) -> i128 {
+        (self.liquid + self.deployed - self.held).max(0)
+    }
+
+    pub fn to_shares(&self, e: &Env, assets: i128, rounding: Rounding) -> i128 {
+        if assets < 0 {
+            panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
+        }
+        if assets == 0 {
+            return 0;
+        }
+        // virtual offset 10^0 on both sides
+        mul_div_with_rounding(e, assets, self.supply + 1, self.total() + 1, rounding)
+    }
+
+    pub fn to_assets(&self, e: &Env, shares: i128, rounding: Rounding) -> i128 {
+        if shares < 0 {
+            panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
+        }
+        if shares == 0 {
+            return 0;
+        }
+        mul_div_with_rounding(e, shares, self.total() + 1, self.supply + 1, rounding)
+    }
+
+    /// Current value of the shares waiting in the queue, rounded up.
+    pub fn owed(&self, e: &Env) -> i128 {
+        let pending = storage::pending_shares(e);
+        if pending == 0 {
+            return 0;
+        }
+        mul_div_with_rounding(
+            e,
+            pending,
+            self.total() + 1,
+            self.supply + 1,
+            Rounding::Ceil,
+        )
+    }
+
+    pub fn free(&self, e: &Env) -> i128 {
+        (self.liquid - self.owed(e)).max(0)
+    }
+
+    pub fn impaired(&self) -> bool {
+        impaired(self.supply, self.total())
+    }
+}
+
+fn to_shares(e: &Env, assets: i128, rounding: Rounding) -> i128 {
+    Snapshot::take(e).to_shares(e, assets, rounding)
 }
 
 fn to_assets(e: &Env, shares: i128, rounding: Rounding) -> i128 {
-    if shares < 0 {
-        panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
-    }
-    if shares == 0 {
-        return 0;
-    }
-    let supply = total_supply(e) + 1;
-    let assets_total = AgamaVault::total_assets(e) + 1;
-    mul_div_with_rounding(e, shares, assets_total, supply, rounding)
+    Snapshot::take(e).to_assets(e, shares, rounding)
 }
 
 /// Liquid USDC not already spoken for by queued requests, valued at today's
 /// price and rounded up. Synchronous exits and releases to the engine draw
 /// only on this, so the queue is always served first, while a small request
 /// cannot close the door on everyone else.
-pub fn free_liquidity(e: &Env) -> i128 {
-    free_liquidity_given(e, deployed_assets(e))
+/// The engine's value is supplied by the caller (the engine itself, which
+/// the vault cannot call back while it is the one calling).
+pub fn free_liquidity_given(e: &Env, deployed: i128) -> i128 {
+    Snapshot::with_deployed(e, deployed).free(e)
 }
 
-/// Same, with the engine's value supplied by the caller (the engine itself,
-/// which the vault cannot call back while it is the one calling).
-pub fn free_liquidity_given(e: &Env, deployed: i128) -> i128 {
-    let pending = storage::pending_shares(e);
-    let liquid = liquid_assets(e);
-    if pending == 0 {
-        return liquid;
-    }
-    let owed = mul_div_with_rounding(
-        e,
-        pending,
-        liquid + deployed + 1,
-        total_supply(e) + 1,
-        Rounding::Ceil,
-    );
-    (liquid - owed).max(0)
+/// What the queue is owed beyond the vault's liquid assets.
+pub fn queue_shortfall_given(e: &Env, deployed: i128) -> i128 {
+    let s = Snapshot::with_deployed(e, deployed);
+    (s.owed(e) - s.liquid).max(0)
 }
 
 /// Deposits close if every asset has been written off while shares are still
 /// out: a new deposit would be priced at nothing and capture any recovery.
-fn check_deposit(e: &Env) {
-    if total_supply(e) > 0 && AgamaVault::total_assets(e) <= 0 {
+fn check_deposit(e: &Env, s: &Snapshot) {
+    if storage::deposits_closed(e) {
+        panic_with_error!(e, VaultError::DepositsClosed);
+    }
+    if s.impaired() {
         panic_with_error!(e, VaultError::NoAssets);
     }
+}
+
+/// Below this share price (assets per share, as a fraction) the vault counts as
+/// written off: deposits and queue processing close. A bare `total <= 0` test
+/// is reopened by donating one stroop; 1% of par is not cheap to fake, and a
+/// real write-down is done with the vault paused anyway.
+pub const IMPAIRED_PRICE_DEN: i128 = 100;
+
+pub fn impaired(supply: i128, total: i128) -> bool {
+    supply > 0 && total.saturating_mul(IMPAIRED_PRICE_DEN) < supply
 }
 
 impl AgamaVault {
@@ -114,7 +241,8 @@ impl AgamaVault {
 
 impl VaultOverrides for AgamaVault {
     fn total_assets(e: &Env) -> i128 {
-        liquid_assets(e) + deployed_assets(e)
+        let gross = liquid_assets(e) + deployed_assets(e);
+        (gross - held_surplus_of(e, gross)).max(0)
     }
 
     fn convert_to_shares(e: &Env, assets: i128) -> i128 {
@@ -126,11 +254,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_deposit(e: &Env, _receiver: Address) -> i128 {
-        if pausable::paused(e) {
-            0
-        } else {
-            i128::MAX
-        }
+        deposit_limit(e)
     }
 
     fn preview_deposit(e: &Env, assets: i128) -> i128 {
@@ -143,22 +267,22 @@ impl VaultOverrides for AgamaVault {
         if assets <= 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
         }
-        check_deposit(e);
-        let shares = to_shares(e, assets, Rounding::Floor);
+        storage::bump_instance(e);
+        let snap = Snapshot::take(e);
+        check_deposit(e, &snap);
+        let shares = snap.to_shares(e, assets, Rounding::Floor);
         if shares == 0 {
             panic_with_error!(e, VaultTokenError::VaultZeroShares);
         }
         Vault::deposit_internal(e, &receiver, assets, shares, &from, &operator);
         emit_deposit(e, &operator, &from, &receiver, assets, shares);
+        // SEP-41 trail: share balances can be rebuilt from token events alone.
+        emit_mint(e, &receiver, shares);
         shares
     }
 
     fn max_mint(e: &Env, _receiver: Address) -> i128 {
-        if pausable::paused(e) {
-            0
-        } else {
-            i128::MAX
-        }
+        deposit_limit(e)
     }
 
     fn preview_mint(e: &Env, shares: i128) -> i128 {
@@ -171,10 +295,14 @@ impl VaultOverrides for AgamaVault {
         if shares <= 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
         }
-        check_deposit(e);
-        let assets = to_assets(e, shares, Rounding::Ceil);
+        storage::bump_instance(e);
+        let snap = Snapshot::take(e);
+        check_deposit(e, &snap);
+        let assets = snap.to_assets(e, shares, Rounding::Ceil);
         Vault::deposit_internal(e, &receiver, assets, shares, &from, &operator);
         emit_deposit(e, &operator, &from, &receiver, assets, shares);
+        // SEP-41 trail: share balances can be rebuilt from token events alone.
+        emit_mint(e, &receiver, shares);
         assets
     }
 
@@ -182,8 +310,7 @@ impl VaultOverrides for AgamaVault {
         if pausable::paused(e) {
             return 0;
         }
-        let owned = to_assets(e, Vault::balance(e, &owner), Rounding::Floor);
-        owned.min(free_liquidity(e))
+        Snapshot::try_take(e).map_or(0, |s| max_withdraw_at(e, &s, &owner))
     }
 
     fn preview_withdraw(e: &Env, assets: i128) -> i128 {
@@ -201,12 +328,15 @@ impl VaultOverrides for AgamaVault {
         if assets <= 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
         }
-        if assets > Self::max_withdraw(e, owner.clone()) {
+        storage::bump_instance(e);
+        let snap = Snapshot::take(e);
+        if pausable::paused(e) || assets > max_withdraw_at(e, &snap, &owner) {
             panic_with_error!(e, VaultTokenError::VaultExceededMaxWithdraw);
         }
-        let shares = to_shares(e, assets, Rounding::Ceil);
+        let shares = snap.to_shares(e, assets, Rounding::Ceil);
         Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
         emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
+        emit_burn(e, &owner, shares);
         shares
     }
 
@@ -214,13 +344,7 @@ impl VaultOverrides for AgamaVault {
         if pausable::paused(e) {
             return 0;
         }
-        let balance = Vault::balance(e, &owner);
-        let liquid_shares = to_shares(e, free_liquidity(e), Rounding::Floor);
-        let shares = balance.min(liquid_shares);
-        if to_assets(e, shares, Rounding::Floor) == 0 {
-            return 0;
-        }
-        shares
+        Snapshot::try_take(e).map_or(0, |s| max_redeem_at(e, &s, &owner))
     }
 
     fn preview_redeem(e: &Env, shares: i128) -> i128 {
@@ -232,15 +356,44 @@ impl VaultOverrides for AgamaVault {
         if shares <= 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
         }
-        if shares > Self::max_redeem(e, owner.clone()) {
+        storage::bump_instance(e);
+        let snap = Snapshot::take(e);
+        if pausable::paused(e) || shares > max_redeem_at(e, &snap, &owner) {
             panic_with_error!(e, VaultTokenError::VaultExceededMaxRedeem);
         }
-        let assets = to_assets(e, shares, Rounding::Floor);
+        let assets = snap.to_assets(e, shares, Rounding::Floor);
         if assets == 0 {
             panic_with_error!(e, VaultTokenError::VaultZeroAssets);
         }
         Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
         emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
+        emit_burn(e, &owner, shares);
         assets
+    }
+}
+
+fn max_withdraw_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
+    let owned = s.to_assets(e, Vault::balance(e, owner), Rounding::Floor);
+    owned.min(s.free(e))
+}
+
+fn max_redeem_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
+    let balance = Vault::balance(e, owner);
+    let liquid_shares = s.to_shares(e, s.free(e), Rounding::Floor);
+    let shares = balance.min(liquid_shares);
+    if s.to_assets(e, shares, Rounding::Floor) == 0 {
+        return 0;
+    }
+    shares
+}
+
+/// 0 while paused, impaired, or when the vault cannot be valued; never reverts.
+fn deposit_limit(e: &Env) -> i128 {
+    if pausable::paused(e) || storage::deposits_closed(e) {
+        return 0;
+    }
+    match Snapshot::try_take(e) {
+        Some(s) if !s.impaired() => i128::MAX,
+        _ => 0,
     }
 }

@@ -24,9 +24,11 @@ Private credit cannot be sold back within a block, so exits have two paths:
    queued shares are worth today (rounded up). The queue is always covered first, so a later holder cannot
    jump it, and a small request cannot close exits for everyone.
 2. **Queued** (`request_redeem` → `process_redeems` → `claim`), ERC-7540 style:
-   - `request_redeem` moves shares into the vault's custody. They stay in the supply and keep earning.
+   - `request_redeem` moves shares into the vault's custody. They stay in the supply, but stop earning: the
+     request records its value when made, and is paid the lower of that and its value when processed.
    - `process_redeems(max)` (permissionless) walks the queue in order, at most `max` entries per call
-     (cancelled ones count), and returns how many it consumed. Each request is priced at that moment, its
+     (cancelled ones count), and returns how many it consumed. A request capped at its quote burns only the shares
+     the payment is worth and returns the rest to the owner (processing never moves the share price); its
      shares are burned and its USDC is set aside in `reserved_assets`. Processing stops at the first request
      the liquidity cannot cover.
    - `claim` pays the holder. It works while the vault is paused.
@@ -56,44 +58,94 @@ Every adapter implements `StrategyAdapter`: `asset`, `total_value`, `available`,
 ### Private credit (Tenka)
 
 Tenka's tkUSD is an ERC-4626 fund share on Ethereum, subscribed and redeemed through Tenka's KYC'd Matching
-Engine, with a weekly fund NAV from the Tenka Oracle. The Agama operator bridges USDC (Circle CCTP) and holds
-the tkUSD position for the vault.
+Engine, with a weekly fund NAV from the Tenka Oracle.
+
+With a bridge set (`set_bridge`, owner), `dispatch` approves Circle's TokenMessengerMinter for exactly the amount
+and calls `deposit_for_burn`: the USDC is burned on Stellar and minted on Ethereum to the configured account
+(`mint_recipient`, the Agama account that subscribes tkUSD at Tenka). It never passes through a Stellar account,
+so the operator can start a dispatch but cannot choose where it goes. CCTP carries 6-decimal USDC, so a bridged
+dispatch must be a multiple of 10 stroops (`NotBridgeable`); the fee ceiling is 0 (`MAX_BRIDGE_FEE_BPS`): CCTP V2
+standard transfers to Ethereum are free; a route with a fee needs a new adapter. Without a bridge, `dispatch` sends the USDC to the operator as before.
+
+The way back is a CCTP transfer from Ethereum straight to the adapter. The Agama account burns the redemption
+proceeds with `mintRecipient` and `destinationCaller` both set to the adapter's 32-byte contract id (Circle's
+Stellar contracts read every `mintRecipient` as a contract, so no forwarder is needed). Only the adapter can then
+complete the mint: Circle's MessageTransmitter (`set_transmitter`, owner) requires the caller's auth and compares
+its 32 bytes with `destinationCaller`, and a contract's auth exists only when it makes the call itself. The
+operator calls `receive_redemption(units, message, attestation)`; the adapter calls
+`receive_message(self, message, attestation)`, measures its own USDC balance across the call (net of any CCTP fee,
+already scaled from 6 to 7 decimals by Circle), checks it against the oracle value of `units` and removes the
+units, all in one transaction. The USDC is never on an operator account, and never on the adapter while the units
+it replaces are still booked, so nobody can relay the attestation early to inflate the NAV. Circle stamps an
+expiry on each message (about a day of Stellar ledgers on testnet): past it, the operator asks Iris to re-attest.
+`settle_redemption` (the operator pays in and books in one call) stays for the no-bridge path, and
+`cancel_transit` for USDC never subscribed.
+
+**Current allocation: 100% Tenka.** The testnet app deployment runs one adapter, Tenka, with a 100% cap and a 0%
+reserve floor (`scripts/migrate-tenka-only.py`). The curator allocates all the vault's cash and the adapter burns
+it to Ethereum. Instant exits are then limited to cash deposited since the last allocation; every other exit goes
+through the redeem queue (paid when Tenka redemptions come back through CCTP) or the Soroswap pool.
 
 ```
 idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶ units
     ▲                        │                                  │
-    └──────cancel_transit────┘           settle_redemption ◀────┘  (USDC in + units out, one call)
+    └──────cancel_transit────┘  receive_redemption (CCTP) /  ◀────┘  (USDC in + units out, one call)
+                                     settle_redemption (no bridge)
 ```
 
-`total_value = idle + in_transit + units × price(TKUSD)`, price from the SEP-40 oracle, refused if older than
-`max_age` (14 days: Tenka treats a NAV as stale after one missed week). Every fill the operator reports is
-checked against the oracle price within `max_slippage_bps`.
+`total_value = idle + in_transit + units × unlocked_price(TKUSD)`, read from the Agama oracle (see below) and
+refused if older than `max_age` (14 days: Tenka treats a NAV as stale after one missed week). The unlocked price
+releases each weekly NAV rise over the feed's `unlock_secs` (7 days on testnet) and applies falls at once, so the
+share price never jumps on a step that is public on Ethereum before it is relayed: a deposit timed just before the
+push and an exit just after earn only the part of the step released in between, like any other holder. Without
+it, the timed deposit took `s·T·D/(T+D)` of the step (`D` the deposit, `T` the vault, `s` the step), risk-free at
+a 0% reserve because the deposit itself is the liquidity it exits with
+(`tests/integration`: `unlocking_leaves_a_timed_deposit_only_what_it_held_through`).
 
-### Etherfuse Stablebonds
+Every fill the operator reports is checked against the **raw** oracle price (`lastprice`, the one real trades
+happen at) within `max_slippage_bps` (100 deployed). On top of the band, what fills lose against that price is
+summed in a 7-day window: a subscription loses `max(0, usdc - fair(units))`, a redemption (`settle_redemption`,
+`receive_redemption` when booked, `book_received`) `max(0, fair(units) - usdc)`. A fill is refused
+(`LossBudgetExceeded`) when the window's loss plus its own would pass `loss_budget_bps` of the adapter's
+`total_value` (owner-set with `LossBudgetSet`, default 10 = 0.1% a week, at most 100). Gains are not netted
+against losses. The window opens at the first fill after the previous one expired, so across a boundary up to
+twice the budget can be lost within 7 days. Without the budget, ten redeem/subscribe cycles at the edge of a 1%
+band cut a 1M vault by 18%. `RedemptionReceived` carries the SHA-256 of the CCTP message, so each booking can be
+matched to its burn on Ethereum.
 
-Stablebonds (CETES, USTRY, TESOURO) are classic Stellar assets with a Stellar Asset Contract, bought and sold
-through Etherfuse's API by a KYB'd account, not through an on-chain pool. The adapter follows the same
-operator-settled model, except the bonds sit on the adapter itself:
-
-```
-idle USDC ──dispatch──▶ usdc_in_transit ──confirm_purchase(usdc, bonds)──▶ bonds on the adapter
-    ▲                        │                                                 │
-    └─────cancel_transit─────┘                              dispatch_bonds ────┘
-    └──────settle_sale(bonds, usdc) ◀── bonds_in_transit ◀────────────────────┘
-```
-
-`confirm_purchase` pulls the bonds from the operator and `settle_sale` pulls the USDC, in the same call as the
-bookkeeping. `total_value = idle + usdc_in_transit + (bonds held + bonds_in_transit) × price`, price from a SEP-40
-feed (Etherfuse publishes one on-chain: base USD, 14 decimals), refused when older than `max_age` (1 hour).
+Fills during an unlock move the share price by the part of the step still locked on the units they move: a
+redemption at the raw price books USDC above the units' unlocked value (a small rise), a subscription books
+units below the USDC paid (a small dip). Both are bounded by `s × fill × locked fraction`, about 0.1% of the fill
+at most.
 
 ## Oracle
 
 SEP-40 read interface (`lastprice`, `price`, `prices`, `decimals`, `resolution`, `base`, `assets`), so
 adapters can read this contract or Reflector through the same client. Reporters push prices; the feed's
-`max_deviation_bps` bounds the move against the price at the start of the current `resolution` window (not the
-previous push), so chained small pushes cannot walk the price. A larger move needs the owner's `force_price`,
-which also resets the window's reference. Timestamps strictly increase and cannot be in
+`max_deviation_bps` bounds the move against the anchors of the current and the previous `resolution` window
+(not the previous push), so chained small pushes cannot walk the price. A push past the bound halts the feed:
+every read returns `None`, the vault freezes (claims still pay), and only the owner's `force_price` resumes it
+and resets the anchors. Timestamps strictly increase and cannot be in
 the future. Freshness is checked by each consumer.
+
+Profit unlocking. Each feed's config has `unlock_secs` (set in `add_feed`, changed with `set_unlock_secs`, both
+owner only, evented as `FeedConfigSet`, at most 30 days; 0 = no smoothing). The oracle keeps one more storage
+entry per feed, its unlock state `(base, target, start, secs)`, updated on every recorded price `p` at ledger
+time `t`:
+
+- `cur = unlocked(t)` under the previous state;
+- `p == target` (a refresh of the same price): unchanged, so a keeper re-pushing it does not restart the unlock;
+- `p >= cur`: `base = cur, target = p, start = t`, the rise is released linearly from where it was, with no jump
+  even mid-unlock;
+- `p < cur`: `base = target = p`, a fall applies at once;
+- `force_price`: `base = target = p` (owner repricing applies at once).
+
+`unlocked(t) = base + (target - base) × min(1, (t - start) / secs)`, rounded down. `unlocked_price(asset)`
+(interface `UnlockedPrice` in `agama-interfaces`) returns `min(lastprice, unlocked(now))` with `lastprice`'s
+timestamp, so consumers' `max_age` still applies, and `None` exactly when `lastprice` is (halted, unknown feed, no
+price). `set_unlock_secs` continues a running unlock from the price released so far, over the new time from now.
+The SEP-40 reads (`lastprice`, `price`, `prices`) stay raw, and the deviation bound and halt work on raw pushes as
+before. A valuation reads one storage entry more than `lastprice` (the unlock state); a push writes one more.
 
 ## Roles
 
@@ -101,7 +153,7 @@ the future. Freshness is checked by each consumer.
 | --- | --- | --- |
 | Owner (multisig) | all | configure, register adapters, caps, pause, force a price |
 | Curator | engine | allocate / deallocate |
-| Operator | private credit and Etherfuse adapters | dispatch, confirm purchases / subscriptions, settle sales / redemptions |
+| Operator | private credit adapter | dispatch, confirm subscriptions, receive / settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |
 | Anyone | vault | process the redemption queue |
 
@@ -110,9 +162,9 @@ the future. Freshness is checked by each consumer.
 `scripts/keeper.py` runs the off-chain duties, each round (default every 5 minutes):
 
 - relays the tkUSD share price (`MasterVault.convertToAssets(1e6)` on Ethereum) to the `TKUSD` feed;
-- relays the Stablebond price from Etherfuse's SEP-40 aggregator, with Etherfuse's timestamp;
 - processes the redemption queue when liquidity allows (simulated first, sent only if a request clears);
-- checks that the vault values (no stale price) and alerts otherwise.
+- checks that the vault values (no stale price) and alerts otherwise;
+- once a day, extends the TTL of every contract instance.
 
 A price move beyond a feed's deviation bound is never pushed by the keeper: it alerts, and the owner decides
 (`force_price`).

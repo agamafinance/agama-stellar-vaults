@@ -206,7 +206,11 @@ impl World<'_> {
         let deployed = self.eng.total_value();
         let reserved = v.reserved_assets();
         // accounting identities
-        assert_eq!(v.total_assets(), liquid + deployed, "total_assets identity");
+        assert_eq!(
+            v.total_assets(),
+            (liquid + deployed - v.held_surplus()).max(0),
+            "total_assets identity"
+        );
         assert!(liquid >= 0, "liquid never negative");
         assert_eq!(
             self.usdc.balance(&v.address),
@@ -232,7 +236,7 @@ impl World<'_> {
         // conservation: assets = what came in, plus P&L, minus what went out
         // (claims still owed are outside total_assets)
         assert_eq!(
-            v.total_assets() + reserved,
+            v.total_assets() + reserved + v.held_surplus(),
             self.net_in + self.pnl,
             "conservation"
         );

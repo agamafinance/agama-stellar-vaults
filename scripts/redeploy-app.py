@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Clean redeploy of the app's testnet system on the current contracts.
+
+    python3 scripts/redeploy-app.py [deployments/testnet-app.json] [--force]
+
+1. Deploys vault, engine, oracle (TKUSD feed) and the Tenka adapter with
+   `deploy-testnet.sh`: 100% Tenka, reserve floor 0, dispatch burns USDC
+   through CCTP to the Agama account on Ethereum Sepolia. The CCTP settings
+   (messenger, domain, recipient, messageTransmitter) and the `tenka` section
+   come from the current deployment file.
+2. The owner opens the TKUSD feed at Tenka's live share price
+   (`MasterVault.convertToAssets(1e6)`, read from every RPC in the `tenka`
+   section, all must agree). Refused if it is more than 1% away from the old
+   oracle's last price, unless `--force`.
+3. The owner seeds the vault (first deposit, never redeemed).
+4. Creates the agUSD/USDC Soroswap pool for the new agUSD.
+5. Retires the old vault: `set_deposits_closed --closed true` (holders can
+   still exit), or `pause` on an older Wasm without it. Aborts if neither
+   works. The old addresses go under "retired" and the file is rewritten.
+
+Resumable: the new system's addresses are kept in DEP.new as they are
+deployed; a rerun continues from there and skips every step whose effect is
+already on-chain (feed open, vault seeded, pool funded).
+
+Roles (stellar-cli identities): agama = owner, agv-curator, agv-operator,
+agv-reporter. The USDC is Circle's testnet USDC.
+"""
+import argparse
+import json
+import os
+import subprocess
+import time
+import urllib.request
+
+ap = argparse.ArgumentParser()
+ap.add_argument("deployment", nargs="?", default="deployments/testnet-app.json")
+ap.add_argument("--force", action="store_true", help="open the feed even if >1%% off the old oracle")
+A = ap.parse_args()
+
+DEP = A.deployment
+NET = "testnet"
+ONE = 10_000_000
+SEED = 100 * ONE
+POOL = 500 * ONE  # each side
+TKUSD = '{"Other":"TKUSD"}'
+
+old = json.load(open(DEP))
+assert old["network"] == "testnet", "testnet only"
+OC = old["contracts"]
+USDC = old["usdc"]
+ROUTER = old["soroswap"]["router"]
+BR = old["tenkaBridge"]
+TENKA = old.get("tenka")
+if not TENKA:
+    raise SystemExit(f"{DEP} has no `tenka` section (see scripts/keeper.py)")
+for k in ("cctpTokenMessenger", "domain", "recipient", "messageTransmitter"):
+    if BR.get(k) in (None, ""):
+        raise SystemExit(f"{DEP}: tenkaBridge.{k} missing")
+
+
+def sh(args, env=None):
+    r = subprocess.run([str(a) for a in args], capture_output=True, text=True, env=env)
+    if r.returncode:
+        raise RuntimeError(f"{' '.join(map(str, args[:8]))}: {r.stderr.strip()[-600:]}")
+    return r.stdout.strip()
+
+
+def addr(key):
+    return sh(["stellar", "keys", "address", key])
+
+
+def invoke(src, cid, fn, *args, send=True, retry=True):
+    """Retries only network flakiness, and only for calls safe to repeat."""
+    for n in range(4):
+        try:
+            return sh(["stellar", "contract", "invoke", "--quiet", "--network", NET, "--source", src,
+                       "--send", "yes" if send else "no", "--id", cid, "--", fn, *args])
+        except RuntimeError as e:
+            flaky = any(s in str(e) for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN"))
+            if n == 3 or not send or not retry or not flaky:
+                raise
+            print(f"  retry {fn}: {str(e)[-160:]}")
+            time.sleep(6)
+
+
+def view(cid, fn, *args):
+    out = invoke("agama", cid, fn, *args, send=False)
+    try:
+        return json.loads(out) if out else None
+    except json.JSONDecodeError:
+        return out
+
+
+def log(m):
+    print(time.strftime("%H:%M:%S"), m, flush=True)
+
+
+def eth_quorum(to, data):
+    got = {}
+    for u in TENKA["rpcs"]:
+        try:
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                               "params": [{"to": to, "data": data}, "latest"]}).encode()
+            res = json.load(urllib.request.urlopen(urllib.request.Request(
+                u, body, {"Content-Type": "application/json", "User-Agent": "agama-redeploy"}), timeout=20))
+            got[u] = res["result"]
+        except Exception as e:
+            log(f"  RPC {u.split('//')[-1].split('/')[0]} failed ({type(e).__name__})")
+    if len(got) < TENKA.get("minRpcs", 3) or len(set(got.values())) != 1:
+        raise SystemExit(f"Tenka read: {len(got)} RPCs answered, values {sorted(set(got.values()))}: refusing")
+    return next(iter(got.values()))
+
+
+ME = addr("agama")
+
+# ---------------------------------------------------------------- 1. contracts
+tmp = DEP + ".new"
+partial = not os.path.exists(tmp) or json.load(open(tmp)).get("deployStatus") == "partial"
+if partial:
+    env = dict(os.environ, SOURCE="agama", USDC=USDC, CURATOR=addr("agv-curator"),
+               OPERATOR=addr("agv-operator"), REPORTER=addr("agv-reporter"), RESERVE_BPS="0",
+               CANCEL_DELAY="12", OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
+               CCTP_DOMAIN=str(BR["domain"]), CCTP_RECIPIENT=BR["recipient"],
+               CCTP_TRANSMITTER=BR["messageTransmitter"], TENKA_JSON=json.dumps(TENKA))
+    log("deploying" + (" (resuming)" if os.path.exists(tmp) else ""))
+    print(sh(["./scripts/deploy-testnet.sh"], env=env))
+else:
+    log(f"contracts already deployed ({tmp})")
+new = json.load(open(tmp))
+C = new["contracts"]
+
+# ---------------------------------------------------------------- 2. open the TKUSD feed
+if view(C["oracle"], "lastprice", "--asset", TKUSD):
+    log("TKUSD feed already open")
+else:
+    mv = TENKA["masterVault"]
+    dec = int(eth_quorum(mv, "0x313ce567"), 16)
+    asset = "0x" + eth_quorum(mv, "0x38d52e0f")[-40:]
+    adec = int(eth_quorum(asset, "0x313ce567"), 16)
+    assets = int(eth_quorum(mv, "0x07a2d13a" + (10 ** dec).to_bytes(32, "big").hex()), 16)
+    price = assets * ONE // 10 ** adec
+    ref = view(OC["oracle"], "lastprice", "--asset", TKUSD)
+    if ref:
+        dev = abs(price - int(ref["price"])) * 10_000 / int(ref["price"])
+        log(f"Tenka {price / ONE:.7f} vs old oracle {int(ref['price']) / ONE:.7f} ({dev:.1f} bps)")
+        if dev > 100 and not A.force:
+            raise SystemExit("Tenka price is more than 1% away from the old oracle's: refusing (--force)")
+    elif not A.force:
+        raise SystemExit("old oracle has no price to check against: refusing (--force)")
+    invoke("agama", C["oracle"], "force_price", "--asset", TKUSD, "--price", price,
+           "--timestamp", int(time.time()) - 30)
+    log(f"TKUSD feed opened at {price / ONE:.7f}")
+
+
+def my_assets():
+    shares = int(view(C["vault"], "balance", "--account", ME))
+    return int(view(C["vault"], "convert_to_assets", "--shares", shares)) if shares else 0
+
+
+# ---------------------------------------------------------------- 3. seed
+if int(view(C["vault"], "total_supply")) > 0:
+    log("vault already seeded")
+else:
+    invoke("agama", C["vault"], "deposit", "--assets", SEED, "--receiver", ME, "--from", ME, "--operator", ME,
+           retry=False)
+    log(f"seeded {SEED / ONE:.0f} USDC")
+
+# ---------------------------------------------------------------- 4. Soroswap pool
+try:
+    pair = json.loads(invoke("agama", ROUTER, "router_pair_for", "--token_a", C["vault"], "--token_b", USDC,
+                             send=False))
+    reserves = view(pair, "get_reserves")
+    funded = bool(reserves) and all(int(x) > 0 for x in reserves)
+except RuntimeError:
+    pair, funded = None, False
+if funded:
+    log(f"pool {pair} already funded")
+else:
+    missing = SEED + POOL - my_assets()
+    if missing > ONE:
+        invoke("agama", C["vault"], "deposit", "--assets", missing, "--receiver", ME, "--from", ME,
+               "--operator", ME, retry=False)
+    invoke("agama", ROUTER, "add_liquidity", "--token_a", C["vault"], "--token_b", USDC,
+           "--amount_a_desired", POOL, "--amount_b_desired", POOL, "--amount_a_min", POOL * 99 // 100,
+           "--amount_b_min", POOL * 99 // 100, "--to", ME, "--deadline", int(time.time()) + 600, retry=False)
+    pair = json.loads(invoke("agama", ROUTER, "router_pair_for", "--token_a", C["vault"], "--token_b", USDC,
+                             send=False))
+    log(f"pool {pair}: {POOL / ONE:.0f} agUSD / {POOL / ONE:.0f} USDC")
+
+# ---------------------------------------------------------------- 5. retire the old system
+# Closing deposits keeps exits open; pausing would lock holders in, so it is
+# only the fallback for an old vault Wasm without set_deposits_closed.
+try:
+    invoke("agama", OC["vault"], "set_deposits_closed", "--closed", "true")
+    log("old vault retired with set_deposits_closed (exits stay open)")
+except RuntimeError as e:
+    if not any(s in str(e) for s in ("unrecognized subcommand", "not found in contract spec")):
+        raise SystemExit(f"ABORT: closing deposits on the old vault failed, deployment file not "
+                         f"rewritten: {str(e)[-300:]}")
+    log("old vault has no set_deposits_closed (older Wasm): pausing it instead")
+    if view(OC["vault"], "paused") is not True:
+        try:
+            invoke("agama", OC["vault"], "pause", "--caller", ME)
+        except RuntimeError as e2:
+            raise SystemExit(f"ABORT: pausing the old vault failed, deployment file not rewritten: "
+                             f"{str(e2)[-300:]}")
+    if view(OC["vault"], "paused") is not True:
+        raise SystemExit("ABORT: the old vault is still not paused; deployment file not rewritten")
+    log("old vault retired with pause")
+
+retired = dict(old.get("retired", {}))
+tag = time.strftime("%Y%m%d%H%M")
+retired.update({f"{k}@{tag}": v for k, v in OC.items()})
+retired[f"soroswapPair@{tag}"] = old["soroswap"]["pair"]
+out = {
+    "network": "testnet",
+    "usdc": USDC,
+    "owner": new["owner"], "curator": new["curator"], "operator": new["operator"],
+    "reporter": new["reporter"],
+    "contracts": C,
+    "soroswap": {"router": ROUTER, "pair": pair},
+    "usdcIssuer": old["usdcIssuer"],
+    "retired": retired,
+    "tenkaBridge": BR,
+    "tenka": TENKA,
+}
+with open(DEP, "w") as f:
+    json.dump(out, f, indent=2)
+    f.write("\n")
+os.remove(tmp)
+log(f"wrote {DEP}")

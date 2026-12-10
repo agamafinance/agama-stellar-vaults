@@ -4,7 +4,7 @@ extern crate std;
 use agama_interfaces::{StrategyAdapter, VaultLiquidity};
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    testutils::Address as _,
+    testutils::{Address as _, Events as _},
     token::{StellarAssetClient, TokenClient},
     Address, Env, Symbol,
 };
@@ -41,6 +41,9 @@ impl VaultLiquidity for MockVault {
     fn liquid_assets(e: Env) -> i128 {
         let asset: Address = e.storage().instance().get(&K::Asset).unwrap();
         TokenClient::new(&e, &asset).balance(&e.current_contract_address())
+    }
+    fn free_liquidity_given(e: Env, _deployed: i128) -> i128 {
+        Self::liquid_assets(e)
     }
     fn release(e: Env, amount: i128, to: Address, _deployed: i128) {
         let engine: Address = e.storage().instance().get(&K::Engine).unwrap();
@@ -247,9 +250,21 @@ fn remove_only_empty_adapters() {
     let s = setup(100 * USDC);
     let a = s.adapter(symbol_short!("A"), symbol_short!("X"), 10_000);
     s.engine.allocate(&a, &(10 * USDC));
+    // Value that is not idle USDC blocks the removal.
+    MockAdapterClient::new(&s.e, &a).set_extra(&1);
     assert!(s.engine.try_remove_adapter(&a).is_err());
-    s.engine.deallocate(&a, &(10 * USDC));
+    MockAdapterClient::new(&s.e, &a).set_extra(&0);
+    // Idle USDC (here 10 allocated + a 1-stroop donation) goes back to the
+    // vault: a dust transfer cannot block the removal.
+    let donor = Address::generate(&s.e);
+    StellarAssetClient::new(&s.e, &s.usdc).mint(&donor, &1);
+    TokenClient::new(&s.e, &s.usdc).transfer(&donor, &a, &1);
+    let before = TokenClient::new(&s.e, &s.usdc).balance(&s.vault);
     s.engine.remove_adapter(&a);
+    assert_eq!(
+        TokenClient::new(&s.e, &s.usdc).balance(&s.vault),
+        before + 10 * USDC + 1
+    );
     assert_eq!(s.engine.adapters().len(), 0);
     assert!(s.engine.try_allocate(&a, &1).is_err());
 }
@@ -271,4 +286,17 @@ fn only_curator_allocates() {
     let a = s.adapter(symbol_short!("A"), symbol_short!("X"), 10_000);
     s.e.set_auths(&[]);
     s.engine.allocate(&a, &1);
+}
+
+#[test]
+fn owner_settings_are_events() {
+    // Audit case: a stolen owner key lowering the floor or swapping the
+    // curator must show up in event monitoring.
+    let s = setup(100 * USDC);
+    s.engine.set_reserve_floor(&0);
+    let log = std::format!("{:?}", s.e.events().all().events());
+    assert!(log.contains("reserve_floor_set"));
+    s.engine.set_curator(&Address::generate(&s.e));
+    let log = std::format!("{:?}", s.e.events().all().events());
+    assert!(log.contains("curator_set"));
 }

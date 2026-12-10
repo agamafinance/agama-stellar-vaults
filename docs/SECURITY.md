@@ -2,27 +2,41 @@
 
 ## Invariants
 
-1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value()`
+1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value() - held queue surplus` (the held
+   surplus at most half the gross, the total floored at 0); an adapter's value is
+   `min(idle + in_transit + units × unlocked price - deferred fill differences, idle + in_transit + units × raw)`.
 2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
-3. `pending_shares` equals the agUSD held by the vault and the sum of shares in open requests.
+3. `pending_shares` equals the sum of shares in open requests, and the agUSD held by the vault is at least that
+   (agUSD sent to the vault address directly is stuck, not counted).
 4. No capital leaves the vault beyond free liquidity (liquid USDC minus the current value of `pending_shares`).
 5. Synchronous exits never exceed free liquidity, and are zero while paused.
 6. A `process_redeems(max)` call reads at most `max` queue entries, cancelled or not, and always saves the head.
-6. After every `allocate`: liquid USDC ≥ floor, and each adapter / originator / jurisdiction is within its cap.
-7. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
+   Nothing is processed, and nothing deposited, while the share price is below 1% of par (`IMPAIRED_PRICE_DEN`):
+   a bare zero test was reopened by donating one stroop. A real write-down is done with the vault paused, and
+   unpaused once the recovery is valued.
+7. After every `allocate`: free liquidity (liquid USDC minus what the queue is owed) ≥ floor, and each adapter /
+   originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
+   push an adapter's share above its cap without any allocation; the curator rebalances, nothing is forced.
+8. A missing or stale price makes `total_assets` panic while the adapter holds units: no entry or exit happens
+   at an unpriced NAV, and the `max_*` views return 0 instead of reverting.
+9. A queued request is worth at least 1 USDC when it is made, with no exception: queue spam costs 1 USDC of
+   locked value per entry. Positions under 1 USDC leave through `redeem` / `withdraw` or the agUSD/USDC pool.
+10. Tenka `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
 
 ## Trust assumptions
 
 - **Owner** (intended: multisig) can change the engine, register adapters, set caps, pause, change the
   adapter operator and force an oracle price. A compromised owner can redirect capital via a malicious adapter.
 - **Curator** decides allocations, bounded by caps and the reserve floor.
-- **Etherfuse operator** executes Stablebond orders through the Etherfuse API; bonds are held on the adapter, so
-  only in-transit amounts depend on the operator.
-- **Private credit operator** holds the off-chain tkUSD position and reports unit counts. Fills are bounded by
+- **Bridge route** (`set_bridge`, owner): decides the Ethereum account bridged USDC is minted to. With the owner
+  compromised it can be pointed elsewhere; production puts it behind the owner multisig, and the recipient must
+  be the Agama Safe that holds the tkUSD, not an EOA (testnet uses the Agama Sepolia account).
+- **Private credit operator** triggers dispatches (it cannot redirect them when a bridge is set), holds the
+  off-chain tkUSD position and reports unit counts. Fills are bounded by
   the oracle price (`max_slippage_bps`); the position itself must be reconciled against Ethereum from events.
 - **Reporters** set prices within the deviation bound per `resolution` window; larger moves need the owner.
-- **Owner write-offs**: `write_off_transit` (both adapters) and `write_off_sale` (Etherfuse) recognise a loss on
-  amounts handed to the operator that will not come back. `max_slippage_bps` is capped at 500.
+- **Owner write-offs**: `write_off_transit` recognises a loss on amounts handed to the operator that will not
+  come back; it requires the vault paused. `max_slippage_bps` is capped at 500.
 
 ## Design choices
 
@@ -31,7 +45,7 @@
 - Decimals offset 0: agUSD has USDC's 7 decimals. The OpenZeppelin virtual share still applies, and
   **deployment must seed the vault with a first deposit that is never redeemed** (inflation / donation attack;
   see `donation_attack_is_unprofitable_after_seed_deposit`).
-- Queued redemptions are priced when processed, not when requested (the holder keeps the yield and the risk
+- Queued redemptions are priced when processed, not when requested (superseded by the seventh pass: paid the lower of the two values; the holder
   until then).
 - No fees in this version.
 - Deposits are refused when shares exist but `total_assets` is zero (a full write-down).
@@ -45,12 +59,56 @@ in transit could never be written down; slippage could be set to 100%; deposits 
 mispriced. Each has a regression test. Still open by design: no upgrade path, no timelock on owner setters,
 no exit fee, and one stale adapter price freezes valuation for the whole vault.
 
+## Pre-audit hardening (Dec 2026, second pass)
+
+Four independent reviews (vault and queue, engine, Tenka adapter and CCTP, oracle and a since-removed Etherfuse adapter) and a stateful
+fuzzing harness. Fixed, each with a regression test:
+
+- **Queue at zero NAV** (medium): `process_redeems` burned queued shares for 0 USDC after a total write-down, handing
+  the recovery to the remaining holders. It now stops; `max_deposit` / `max_mint` return 0 in that state too.
+- **Dust request blocking Tenka** (medium): any pending request, however small, blocked every `dispatch`. The adapter
+  now holds back only the queue's shortfall (`queue_shortfall_given`, summed without re-entry).
+- **Dust bonds** (medium, Etherfuse adapter): fixed, then moot: the adapter was removed (Agama is 100% tkUSD).
+- **Oracle window boundary** (low): a reporter could move a price 2x the bound upward across a window boundary
+  (3x peak to trough). A push is now bounded against both the current and the previous window's anchor: any
+  price is within `max_deviation_bps` of both, so the swing between two prices is at most 2x the bound, never a
+  compounding walk. Legitimate drift must stay under the bound over about 3 windows (tkUSD: ~0.1% vs 5%).
+- **Oracle first price** (low): a reporter could open a feed at any price. The first price is the owner's
+  (`force_price`).
+- **CCTP fee** (low): the bridge fee is now 0 (`MAX_BRIDGE_FEE_BPS = 0`, Stellar burns are attested at standard
+  finality without a fee). A fee booked net would make the price dip at dispatch and jump back at subscription, a
+  window a depositor could time. Finality must be 1000 or 2000.
+- **Reserve floor** (low): computed on free liquidity, not on USDC already owed to the queue.
+- **Dust blocking `remove_adapter`** (low): idle USDC is swept back to the vault before the emptiness check.
+- **Queue spam** (low): 1 USDC minimum per request (no exception since the sixth pass); a processing call values the vault once.
+- **Storage TTL** (low): curator operations extend the engine's instance TTL.
+- **Ownership** (info): `renounce_ownership` is disabled on every contract. Transfer and burn events are emitted for
+  queue escrow, cancellation and processing; adapters emit `OperatorSet` / `LimitsSet`.
+
+Third pass (economics):
+
+- **Loss past the oracle bound** (medium): the reporter's push was refused and the vault kept the old price for up to
+  `max_age`, so holders could exit at par and new deposits paid for the loss. A push past the bound now **halts the
+  feed**: `lastprice` reads `None`, `total_assets` panics, deposits / exits / processing stop, claims still pay. Only
+  the owner's `force_price` resumes it. Runbook: pause the vault, book write-offs, `force_price`, unpause. A
+  compromised reporter can now freeze the vault (safe failure) instead of moving the price.
+- **Write-offs** require the vault to be paused (both adapters), so nobody trades across a step down.
+- **SEP-41 trail**: deposit / mint emit `mint`, withdraw / redeem emit `burn`, next to the SEP-56 events.
+
+Open decision: **no exit fee.** A depositor can park cash across a price step and leave right after, taking
+`D / (T + D)` of the step from existing holders (measured: 1M parked across a +0.2% tkUSD step on a 1M vault takes
+~1,000 USDC). Mitigations, from strongest: an exit fee paid to the vault at least the size of a step; frequent
+small price pushes (hourly tkUSD accrual is ~0.001%, which makes the trade not worth its fees); asynchronous
+deposits priced at the next update.
+
+Acknowledged, not changed: request-then-cancel is free (no fees by design) and lets a large holder reserve liquidity
+temporarily; caps are allocation-time (see invariant 7).
+
 ## Open points before mainnet
 
-- Etherfuse: KYB of the operator account, API order flow (quote, order, webhooks), and whether to read Etherfuse's
-  SEP-40 aggregator directly instead of relaying it through the Agama oracle.
 - Tenka integration (see `docs/TENKA_VERIFICATION.md`): official Sepolia address book and source commit, KYC of the
-  Agama operator, USDC↔AUSD swap and CCTP route, spread fee vs `max_slippage_bps`, and a production reporter relaying
+  Agama account on Sepolia (Tenka's KYC desk role is unassigned there, only Tenka can grant it), USDC↔AUSD swap
+  or USDC acceptance (the CCTP route Stellar → Sepolia is live and tested), spread fee vs `max_slippage_bps`, and a production reporter relaying
   `MasterVault.convertToAssets(1e6)` (not `getLatestFundNav`) into the `TKUSD` feed.
 - Monitoring: reconciliation job between adapter events and the Ethereum position.
 
@@ -60,4 +118,214 @@ no exit fee, and one stale adapter price freezes valuation for the whole vault.
 reporter accounts and generated users, relaying the live tkUSD share price from Tenka's Sepolia Master Vault. It
 checks every invariant above after each phase and asserts the expected refusals (access control, caps, reserve
 floor, oracle deviation, fill bounds, queue ordering, pause, stale price). Last run: `deployments/testnet-battery.log`.
-CETES is priced from Etherfuse's live mainnet SEP-40 aggregator, relayed into the testnet oracle.
+
+## Fifth pass (Soroban resource limits) and scope change
+
+Every entry point was measured against mainnet's per-transaction limits (protocol 30: 400M instructions,
+40 MiB memory, 400 footprint entries, 200 writes, 16 KiB of events) at the worst case the engine allows
+(10 adapters, queues of 10–150).
+
+- **`process_redeems` event size** (medium): each paid request emits two events (376 bytes), so a call with
+  `max` ≥ 45 exceeded the 16 KiB event limit and failed. A call now pays at most `MAX_PAID_PER_CALL = 40`;
+  callers loop on the return value. Nothing could lock: a smaller `max` always worked.
+- **Repeated valuation** (medium, headroom): `redeem` valued the vault four times (engine and every adapter and
+  oracle each time), using about 62% of the memory limit at 10 adapters. Each entry point now takes one
+  `Snapshot` (liquid, deployed, supply) and derives every conversion and limit from it. The Tenka adapter caches
+  the USDC and oracle decimals.
+- **Storage TTL** (low): reads never extend an instance's TTL. Deposits and exits now extend the vault's
+  instance, and the keeper extends every contract instance daily.
+
+Scope: Agama allocates 100% to Tenka tkUSD. The Etherfuse Stablebond adapter and the CETES feed were removed;
+the engine keeps its multi-adapter interface (caps, up to 10 adapters) for future strategies.
+
+## Sixth pass (known-vulnerability sweep, STRIDE rewrite)
+
+The code was checked against the Stellar Security Portal's database of published Soroban findings, Scout's
+detector list and OpenZeppelin Stellar Contracts' issues and audits (about 45 classes, each marked not
+applicable, handled with a code pointer, or a finding), and the STRIDE model was re-derived for the tkUSD-only
+scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed:
+
+- **Queue minimum bypass** (low): the whole-balance exception let one contract refill a 1-stroop balance and
+  queue it about 30 times per transaction, pushing honest requests back. Every request is now ≥ 1 USDC.
+- **Silent owner settings** (low): curator, reserve floor, caps and oracle feed configuration now emit events.
+- **Zero oracle resolution** (low): refused at construction (both anchors would reset on every push).
+- **Engine swap** (low): replacing a wired engine requires the vault paused, like write-offs.
+- **Relay hides a stale NAV** (medium, keeper): the oracle timestamp is the relay's, so `max_age` could not see a
+  Tenka NAV that stopped updating. The keeper now reads Tenka's NAV log and stops relaying past 14 days.
+- **Loose price bound** (medium, configuration): the TKUSD bound is now 50 bps per one-day window (tkUSD moves
+  about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts.
+
+- **CCTP return custody gap** (medium, closed after this pass): USDC coming back from Ethereum was minted to the
+  operator's Stellar account (through Circle's forwarder) and pulled in by `settle_redemption`, so the operator
+  held the vault's money in between. Minting to the adapter with a public relay would not do either: `idle` is the
+  adapter's USDC balance, so USDC landing outside an accounting call would be counted twice (with the units still
+  booked), a NAV jump anyone could time by relaying the attestation. Now the burn on Ethereum names the adapter as
+  both `mintRecipient` and `destinationCaller`, and `receive_redemption(units, message, attestation)` (operator)
+  has the adapter call Circle's `MessageTransmitter.receive_message` itself, book its balance change (checked
+  against the oracle value of `units`) and remove the units in the same call. Circle's code (`circlefin/stellar-cctp`,
+  `message-transmitter-v2/src/storage.rs`) requires the caller's auth and compares its 32 bytes with
+  `destinationCaller`; a contract's auth exists only when it is the direct caller, so nobody else can complete the
+  mint. Verified on testnet (adapter `CBJ2WNF5CNGXW2YC53U367QZGGEOBXEIPNMCZ7AYGRBA6TYWIDVMRYCD`, two Sepolia burns
+  of 2 and 1 USDC with fast finality): the adapter received 1.9998 and 0.9999 USDC (2 and 1 units removed,
+  operator balance unchanged); a relayer calling as itself fails with `InvalidDestinationCaller` (#6906), naming
+  the adapter fails on auth (`Error(Auth, InvalidAction)`, tx `6803906a…3de2` failed on chain), Circle's forwarder
+  refuses the message (`InvalidMintRecipient`, #7301), a fill 11% off is refused (`SlippageTooHigh`). Unit tests:
+  `receive_books_the_minted_delta`, `the_fee_is_not_booked`, `a_third_party_cannot_complete_the_mint`,
+  `a_mint_elsewhere_books_nothing`, `receive_is_bound_by_units_and_fill`, `receive_needs_a_transmitter`.
+  Residual: the burn parameters are set off-chain by whoever signs on Ethereum (the Agama account / Safe); a burn
+  with `destinationCaller = 0` lets anyone relay it and the USDC lands untracked until booked, so the burn tooling
+  must always set the adapter, and the Ethereum leg itself is still operator custody. A message expires after
+  about a day of Stellar ledgers and must then be re-attested. `settle_redemption` keeps operator custody on the
+  no-bridge path.
+
+Open: a single reporter (no quorum); if Circle ever requires a fee on Stellar burns, `dispatch` reverts and the
+fallback is `set_bridge(None)`; the residuals of the CCTP return above.
+
+## Seventh pass (diff review, economics, published Soroban audits, tooling)
+
+Five parallel reviews: an adversarial review of the day's diff, an economic attack study with PoCs
+(Soroswap pool, NAV steps, queue, operator fills), a second Security Portal pass mapping published audits of
+Reflector, Blend, YieldBlox, Allbridge, Axelar, DeFindex and Circle's Stellar CCTP source, a full Scout and
+supply-chain run (`docs/threat-model/scout-triage.md`), and Certora Sunbeam specs. Fixed:
+
+- **Request/cancel dead slots** (low): a request can be cancelled only 720 ledgers (about an hour) after it
+  was made, so dead queue slots are no longer free and liquidity cannot be reserved for free.
+- **Free yield at the head of the queue** (medium): a queued request is paid the lower of its value when
+  requested and when processed. A loss still reaches it, a gain stays with the holders who carry the risk.
+- **`max_*` views reverting** (low): `max_deposit`, `max_mint`, `max_withdraw`, `max_redeem` return 0 when the
+  vault cannot be valued (stale or halted price), as SEP-56 requires, instead of reverting.
+- **CCTP proceeds while the feed is halted** (low): `receive_redemption` completes the mint and holds the USDC
+  *unbooked* (outside `total_value`) when the price cannot be read; `book_received` books it within the fill
+  bound once repriced.
+- **Proceeds relayed by a third party** (medium): a burn with `destinationCaller = 0` relayed by anyone landed
+  as idle USDC while its units stayed booked (counted twice, no way to book it). The owner, with the vault
+  paused, sets it aside (`hold_received`) and the operator books it (`book_received`).
+- **Tooling**: Scout's clean result was an aborted run; it now analyses every crate. Toolchain and dependency
+  versions are pinned, CI builds `--locked`.
+
+- **NAV-step front-running** (high): the weekly tkUSD step is visible on Ethereum before it is pushed; a
+  deposit just before and a redemption just after took up to ~95% of holders' yield, risk-free at a 0% reserve
+  (PoC: 500 USDC per 0.1% step on a 1M vault with a 1M deposit). The oracle now releases price rises linearly
+  over `unlock_secs` (7 days for TKUSD; falls apply at once) and the adapter values units at
+  `unlocked_price`. Same PoC: 0 USDC when exiting right after the push. Fills keep the raw price.
+- **Operator fill-band cycling** (high with a stolen operator key): each fill was bounded, cycles were not
+  (10 cycles took 18% of a 1M vault). Fill losses now count against a rolling 7-day budget, 10 bps of the
+  adapter's value by default (owner-set, at most 100). The CCTP message hash is in `RedemptionReceived`.
+- **Oracle feed list** (low, Scout): capped at 16 feeds.
+
+Residual, documented: a fill during an unlock moves the share price by at most the locked part of the step on
+that fill; the budget window is fixed, so up to twice the budget can be lost across a boundary; the budget must
+be sized to Tenka's real spreads before mainnet.
+
+## Eighth pass (fresh interaction review, off-chain review, runbook, formal checks)
+
+A fresh full review of how the features interact (with PoCs), an off-chain review of the keeper, scripts and
+app, an operator runbook (`docs/RUNBOOK.md`) whose gaps were fixed, and the Sunbeam / z3 / proptest specs
+updated. Fixed:
+
+- **Queue surplus jump** (medium, PoC 476 USDC sandwich on 1M): paying a request its capped quote burned all its
+  shares, stepping the share price up for anyone calling the permissionless `process_redeems`. (Superseded in
+  the ninth pass: the gap is now released over 7 days.)
+- **`force_price` released a running unlock** (medium, PoC 500 to 3,000 USDC): the halt runbook re-forces the
+  last price, and a step past the bound was forced in at once. A forced price now follows the push rules:
+  the current target keeps its release, a rise is released over `unlock_secs`, a fall applies at once.
+- **Unlock restarted by noise** (low): a change within the locked part keeps the running release's end time; a
+  stale read below the target no longer wipes it. (Rises: see the ninth pass.)
+- **Loss budget across a window boundary** (low): the previous window's loss counts until it ended a full
+  window ago, so any 7-day span loses at most the budget.
+- **Loss budget after a large redemption** (low, liveness): the budget is measured on the value when the
+  window's first loss was charged (or more), not on what a large redemption left. A `receive_redemption`
+  outside the slippage band or the budget holds the USDC unbooked instead of reverting (the message would
+  expire).
+- **Stranded unbooked USDC** (low): `release_unbooked` (owner, vault paused) turns it back into idle USDC.
+  `remove_adapter` refuses while the adapter still holds any USDC after its idle balance is swept (ninth pass).
+- **Retroactive cancel delay** (info): the delay is fixed per request (`unlock_ledger`).
+- **Closing deposits without locking exits**: `set_deposits_closed` (owner, error 3012); migrations retire the
+  old vault with it instead of pausing.
+- **Nothing dispatched while paused**: `dispatch` refuses with 6017 while the vault is paused.
+- **`max_age` capped** at 15 days (`MAX_PRICE_AGE`): a stale Tenka NAV cannot keep the vault open longer.
+- **Events**: `book_received` emits `ReceivedBooked`, distinct from `RedemptionSettled`; `UnbookedReleased`.
+- **Oracle**: unlock interpolation is checked (an overflow returns the target instead of trapping).
+- **Off-chain**: the keeper reads Tenka from at least 3 agreeing RPCs at one pinned block, checks the chain id,
+  confirms falls and large moves over two rounds, pushes only on ≥1 bp or a new NAV, takes its settings from
+  the deployment file, alerts to a webhook, and runs with an unprivileged key. Deploy scripts are resumable
+  and idempotent. The app's bridge sets `destinationCaller` to Circle's forwarder (a zero caller let anyone
+  strand a user's USDC), can resume a burn, validates amounts, and checks what the wallet signs.
+
+Residual: a fill during an unlock still moves the share price by at most the locked part of the step on that
+fill; Sunbeam's prover needs a Certora key to
+run (the specs and the z3 proofs run locally).
+
+## Ninth pass (stateful fuzz, review of the eighth-pass code)
+
+A stateful fuzzer over the real vault, engine, oracle and adapter (about 34,000 sequences, 2.6M steps; every
+accounting identity, authorization and pro-rata bound checked after each step) and an adversarial review of the
+code added in the eighth pass, each finding with a PoC. Fixed:
+
+- **Fill during an unlock** (medium, fuzz PoC 1,999 USDC on a 1M sandwich, up to 72,898 seen): fills trade at
+  the raw price while units are valued at the unlocked one, so a redemption booked the locked part of a NAV
+  rise at once (a subscription dropped it, then re-released it). The difference is now deferred and released on
+  the oracle's own schedule (`deferred`, oracle `unlock_end`).
+- **Queue refund gave the gain back** (low/medium, review PoC): the eighth-pass refund returned `worth − quote`
+  in shares, so a parked request kept its gain again. A capped payment burns all the request's shares, and the
+  gap is released to the remaining holders over 7 days (`SURPLUS_RELEASE_SECS`, `held_surplus`): no price step
+  to sandwich, no free yield at the head. `MAX_PAID_PER_CALL` back to 40 (two events per request).
+- **Chained rises released fast** (medium, review PoC ~7× faster): keeping a release's end time for part of a
+  rise let a reporter chain rises. Any rise above the target now restarts a full release of everything locked;
+  reads within the locked part keep the end time. The keeper filters moves under 1 bp.
+- **Loss-budget base outlived the position** (low/medium, review PoC 9.9% of what was left within one window):
+  the base was carried across windows. Each window now measures its budget afresh (the previous window's loss
+  still counts).
+
+Checked and holding (review): queue rounding and carried totals, per-request cancel delay, closed deposits on
+every entry path, `try_fill` writing nothing on error, held receipts value-neutral and re-checked on booking,
+`dispatch` refused while paused, `MAX_PRICE_AGE` on construction and `set_limits`. Informational, accepted:
+`book_received` and `release_unbooked` rely on the operator's reported units and the owner, as fills already do.
+
+## Tenth pass (review of the ninth-pass code)
+
+An adversarial review of the deferral, surplus and oracle changes, six findings with PoCs (none a direct theft):
+
+- **Negative subscription deferral after a fall** (medium, PoC 3,415 USDC on 1M bled over a week): the deferral
+  held the value above units × the new price. The adapter's value is now capped at the raw price.
+- **Adapter value going negative** (low/medium): after a full exit during an unlock, deallocating all idle
+  USDC left the value at minus the deferral (blocking `remove_adapter`, breaking the loss-budget base).
+  `available` keeps a positive deferral on the adapter as cash until it is released.
+- **Carried loss blocking the next window** (low/medium, liveness): the carried loss is judged on its own
+  window's base; that base is not carried further (the ninth-pass fix against a stale base holds).
+- **Held surplus reading a solvent vault as written off** (low): the held surplus is capped (a tenth here; half
+  since the eleventh pass) of the gross assets. A real surplus is about 0.1% of a queued request; the cap binds only when that request dwarfs
+  the rest of the vault, and a large deposit raises it rather than profiting.
+- **Cheap postponing of the surplus release** (low): merges end at the amount-weighted average, so a 1 USDC
+  capped request barely moves the end.
+- **`remove_adapter` and unbooked USDC**: the engine refuses the removal while the adapter holds any USDC after
+  its idle sweep.
+
+Residual, accepted: when the oracle restarts a release (a rise above the target) during a subscription's
+negative deferral, the value can dip by at most that deferral before recovering (PoC 0.07% on 10M over two
+days); the engine's caps and reserve floor use the gross total (before the held surplus), slightly looser than
+the vault's `total_assets`.
+
+## Eleventh pass (stateful fuzzer in the repository)
+
+The stateful fuzzer now lives in `tests/integration/src/fuzz.rs`: the real vault, engine, oracle and adapter,
+every entry point, and after every step the books, an exact model of the loss windows and the queue, the
+SEP-56 limits, authorization, and a strict check that no single action steps the share price beyond rounding
+(owner repricing that requires a pause excepted). A cheap fixed-seed run is part of `cargo test`; long runs
+scale with `PROPTEST_CASES` / `FUZZ_STEPS`. A sensitivity check (disabling the deferral, then the surplus hold)
+was caught within 150 sequences. Its first long runs (about 240,000 steps) found:
+
+- **F-A** (owner, not pause-gated): `set_unlock_secs(0)` during a release put the locked rise into valuations
+  at once (4,000 USDC on 1M). Lowering the setting now never speeds up a running release.
+- **F-C** (reporter-triggered): after a fall the raw cap held the value down; the next rise lifted the cap and
+  released a subscription's negative deferral at once (5,691 USDC). The oracle dates falls (`last_fall`); a
+  fall voids an earlier negative deferral for good.
+- **F-D**: a held-surplus cap at a tenth of the gross bound in whale exits (a 1.9M request against 50k),
+  releasing the excess at once. The cap is now half the gross.
+- **F-E**: a partial retracement (a push below the target but above the released price) did not void the
+  deferral; the next rise released it at once (3,983 USDC). The oracle now dates every drop of the target. The
+  void is a fall: the deferral's value is lost at once, like any NAV fall.
+
+After the fixes the fuzzer runs with no known-finding exemption: about 240,000 strict steps (agent run) plus
+900 sequences of 200 steps locally, clean. Testnet: battery 192/192, app e2e 93/93.
+

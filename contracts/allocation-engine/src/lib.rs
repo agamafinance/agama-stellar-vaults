@@ -6,7 +6,7 @@
 //! `total_assets`.
 //!
 //! Every adapter speaks the same [`StrategyAdapter`] interface, so the engine
-//! is agnostic to what sits behind it (Tenka tkUSD, Etherfuse Stablebonds).
+//! is agnostic to what sits behind it (today one adapter: Tenka tkUSD).
 //!
 //! Every `allocate` is checked, against the values *after* the move, for:
 //!
@@ -23,13 +23,18 @@
 //! `total_value`, the engine reads the vault's `liquid_assets` (a balance
 //! read) and calls `release`, which does not call the engine.
 
+#[cfg(feature = "certora")]
+#[path = "../../../certora/specs/engine.rs"]
+pub mod certora_spec;
+#[cfg(test)]
+mod spec_props;
 #[cfg(test)]
 mod test;
 
 use agama_interfaces::{AllocationEngineView, StrategyAdapterClient, VaultLiquidityClient, BPS};
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
-    Env, Map, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    Address, Env, Map, Symbol, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::pausable::{self, Pausable};
@@ -57,6 +62,7 @@ pub enum EngineError {
     AdapterCapExceeded = 5008,
     OriginatorCapExceeded = 5009,
     JurisdictionCapExceeded = 5010,
+    RenounceDisabled = 5011,
 }
 
 #[contracttype]
@@ -78,6 +84,43 @@ enum DataKey {
     Adapter(Address),
     OriginatorCap(Symbol),
     JurisdictionCap(Symbol),
+}
+
+/// Every owner setting change is an event, so monitoring sees it.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CuratorSet {
+    pub curator: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveFloorSet {
+    pub bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdapterCapSet {
+    #[topic]
+    pub adapter: Address,
+    pub cap_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OriginatorCapSet {
+    #[topic]
+    pub originator: Symbol,
+    pub cap_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JurisdictionCapSet {
+    #[topic]
+    pub jurisdiction: Symbol,
+    pub cap_bps: u32,
 }
 
 #[contractevent]
@@ -189,12 +232,14 @@ impl AllocationEngine {
     #[only_owner]
     pub fn set_curator(e: &Env, curator: Address) {
         set(e, &DataKey::Curator, &curator);
+        CuratorSet { curator }.publish(e);
     }
 
     #[only_owner]
     pub fn set_reserve_floor(e: &Env, bps: u32) {
         check_bps(e, bps);
         set(e, &DataKey::ReserveFloorBps, &bps);
+        ReserveFloorSet { bps }.publish(e);
     }
 
     #[only_owner]
@@ -234,26 +279,49 @@ impl AllocationEngine {
         check_bps(e, cap_bps);
         let mut i = info(e, &adapter);
         i.cap_bps = cap_bps;
-        set(e, &DataKey::Adapter(adapter), &i);
+        set(e, &DataKey::Adapter(adapter.clone()), &i);
+        AdapterCapSet { adapter, cap_bps }.publish(e);
     }
 
     #[only_owner]
     pub fn set_originator_cap(e: &Env, originator: Symbol, cap_bps: u32) {
         check_bps(e, cap_bps);
-        set(e, &DataKey::OriginatorCap(originator), &cap_bps);
+        set(e, &DataKey::OriginatorCap(originator.clone()), &cap_bps);
+        OriginatorCapSet {
+            originator,
+            cap_bps,
+        }
+        .publish(e);
     }
 
     #[only_owner]
     pub fn set_jurisdiction_cap(e: &Env, jurisdiction: Symbol, cap_bps: u32) {
         check_bps(e, cap_bps);
-        set(e, &DataKey::JurisdictionCap(jurisdiction), &cap_bps);
+        set(e, &DataKey::JurisdictionCap(jurisdiction.clone()), &cap_bps);
+        JurisdictionCapSet {
+            jurisdiction,
+            cap_bps,
+        }
+        .publish(e);
     }
 
     /// Removes an adapter holding nothing.
     #[only_owner]
     pub fn remove_adapter(e: &Env, adapter: Address) {
         info(e, &adapter);
-        if StrategyAdapterClient::new(e, &adapter).total_value() != 0 {
+        // Idle USDC (including donations) goes back to the vault first, so a
+        // dust transfer cannot block the removal.
+        let client = StrategyAdapterClient::new(e, &adapter);
+        let idle = client.available();
+        if idle > 0 {
+            client.withdraw(&idle, &vault(e));
+        }
+        // USDC still on the adapter after its idle balance came back is held
+        // outside the books (unbooked receipts): removing the adapter would
+        // strand it. The owner releases or books it first.
+        if client.total_value() != 0
+            || token::Client::new(e, &client.asset()).balance(&adapter) != 0
+        {
             panic_with_error!(e, EngineError::AdapterNotEmpty);
         }
         let mut list = adapters(e);
@@ -273,6 +341,7 @@ impl AllocationEngine {
     #[when_not_paused]
     pub fn allocate(e: &Env, adapter: Address, amount: i128) {
         require_curator(e);
+        bump(e);
         if amount <= 0 {
             panic_with_error!(e, EngineError::InvalidAmount);
         }
@@ -292,9 +361,11 @@ impl AllocationEngine {
         let liquid = vault_client.liquid_assets();
         let total = liquid + deployed; // unchanged by the move
 
-        // Reserve floor.
+        // Reserve floor, on what stays free for new exits: USDC the queue is
+        // already owed does not count towards it.
         let floor: u32 = get(e, &DataKey::ReserveFloorBps).unwrap_or(0);
-        if (liquid - amount) * BPS < floor as i128 * total {
+        let free = vault_client.free_liquidity_given(&deployed);
+        if (free - amount) * BPS < floor as i128 * total {
             panic_with_error!(e, EngineError::ReserveFloorBreached);
         }
 
@@ -335,6 +406,7 @@ impl AllocationEngine {
     /// while paused.
     pub fn deallocate(e: &Env, adapter: Address, amount: i128) {
         require_curator(e);
+        bump(e);
         if amount <= 0 {
             panic_with_error!(e, EngineError::InvalidAmount);
         }
@@ -390,7 +462,13 @@ impl AllocationEngineView for AllocationEngine {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for AllocationEngine {}
+impl Ownable for AllocationEngine {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        panic_with_error!(e, EngineError::RenounceDisabled);
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl Pausable for AllocationEngine {
