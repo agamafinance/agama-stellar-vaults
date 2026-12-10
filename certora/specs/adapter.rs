@@ -8,6 +8,7 @@
 //! cross-contract calls; they rely on the prover returning the same value
 //! for the same read when no state changed in between.
 
+use agama_interfaces::UnlockedPriceClient;
 use agama_interfaces::{value_of, StrategyAdapter, BPS};
 use cvlr::asserts::{cvlr_assert, cvlr_assume, cvlr_satisfy};
 use cvlr::nondet::nondet;
@@ -15,8 +16,8 @@ use cvlr_soroban_derive::rule;
 use soroban_sdk::{token, Env};
 
 use crate::{
-    check_fill, config, get, idle, loss_budget_bps, loss_window, units_value, DataKey, Fill,
-    PrivateCreditAdapter, Read, MAX_LOSS_BUDGET_BPS,
+    check_fill, config, deferred, get, idle, loss_budget_bps, loss_window, loss_windows,
+    units_value, withdrawable, DataKey, Fill, PrivateCreditAdapter, Read, MAX_LOSS_BUDGET_BPS,
 };
 
 /// Realistic bounds, from `scripts/deploy-testnet.sh`: tkUSD 6 dp, USDC 7 dp,
@@ -115,18 +116,28 @@ fn usdc_balance(e: &Env) -> i128 {
     token::Client::new(e, &c.asset).balance(&e.current_contract_address())
 }
 
-/// `total_value` is `idle + in_transit + units x unlocked price`, with
-/// `idle = balance - unbooked`: USDC held unbooked is never counted.
+/// `total_value` is `idle + in_transit + units x unlocked price - deferred`,
+/// capped at `idle + in_transit + units x raw price`, with
+/// `idle = balance - unbooked`: USDC held unbooked is never counted, and the
+/// value never exceeds what the units are worth at the raw price.
+/// `available` is idle less any positive (gain) deferral, never negative.
 #[rule]
 pub fn total_value_excludes_unbooked(e: Env) {
     let c = config(&e);
     let bal = usdc_balance(&e);
     let unbooked = get(&e, &DataKey::Unbooked);
     let in_transit = get(&e, &DataKey::InTransit);
-    let units = units_value(&e, &c, get(&e, &DataKey::Units), Read::Unlocked);
+    let held = get(&e, &DataKey::Units);
+    let unlocked = units_value(&e, &c, held, Read::Unlocked);
+    let raw = units_value(&e, &c, held, Read::Raw);
+    let d = deferred(&e);
+    let cash = bal - unbooked + in_transit;
     let tv = PrivateCreditAdapter::total_value(e.clone());
-    cvlr_assert!(tv == bal - unbooked + in_transit + units);
-    cvlr_assert!(PrivateCreditAdapter::available(e.clone()) == bal - unbooked);
+    cvlr_assert!(tv == (cash + unlocked - d).min(cash + raw));
+    cvlr_assert!(tv <= cash + raw);
+    let av = PrivateCreditAdapter::available(e.clone());
+    cvlr_assert!(av == (bal - unbooked - d.max(0)).max(0));
+    cvlr_assert!(av >= 0);
 }
 
 /// Setting USDC aside as unbooked lowers `total_value` by exactly that much.
@@ -163,23 +174,56 @@ pub fn book_received_moves_unbooked_to_idle(e: Env) {
     cvlr_assert!(idle(&e, &c) == idle_before + usdc);
 }
 
-/// The engine can never withdraw unbooked USDC.
+/// The engine can never withdraw more than `withdrawable`: idle USDC (so
+/// never unbooked USDC) less any gain still being released.
 #[rule]
 pub fn withdraw_never_spends_unbooked(e: Env) {
     let amount: i128 = nondet();
     let to = cvlr_soroban::nondet_address();
     let c = config(&e);
-    cvlr_assume!(amount > idle(&e, &c));
+    let idle_now = idle(&e, &c);
+    let w = withdrawable(&e, &c);
+    cvlr_assert!(idle_now < 0 || w <= idle_now);
+    cvlr_assume!(amount > w);
     PrivateCreditAdapter::withdraw(e.clone(), amount, to);
     cvlr_assert!(false); // unreachable: withdraw must have panicked
+}
+
+// ------------------------------------------------------------ deferral
+
+/// A subscription (negative) deferral is void for good once the feed's
+/// target dropped after it was made (`last_fall > start`), and every
+/// deferral is void once its span ended.
+#[rule]
+pub fn deferred_void_after_fall_or_end(e: Env) {
+    let c = config(&e);
+    let stored: Option<(i128, u64, u64)> = e.storage().instance().get(&DataKey::Deferred);
+    cvlr_assume!(stored.is_some());
+    let (amount, start, end) = stored.unwrap();
+    cvlr_assume!(start <= e.ledger().timestamp()); // written at `start`
+    let fall = UnlockedPriceClient::new(&e, &c.oracle).last_fall(&c.feed);
+    let d = deferred(&e);
+    let now = e.ledger().timestamp();
+    if now >= end || (amount < 0 && fall > start) {
+        cvlr_assert!(d == 0);
+    }
+    // otherwise never more than the stored amount, same sign
+    if amount >= 0 {
+        cvlr_assert!(d >= 0 && d <= amount);
+    } else {
+        cvlr_assert!(d <= 0 && d >= amount);
+    }
 }
 
 // ------------------------------------------------------------ loss budget
 
 /// Every fill passes `check_fill`. When it is accepted, the window's realised
-/// loss stays within `loss_budget_bps` of the value it was measured on, never
-/// decreases within the window (gains are not netted) and grows by exactly
-/// the fill's loss against the raw oracle value.
+/// loss plus the loss carried from the previous window stays within
+/// `loss_budget_bps` of the value it is measured on (today's value less
+/// `uncounted`, never below the window's stored base, nor the previous
+/// window's base while a loss is carried), never decreases within the window
+/// (gains are not netted) and grows by exactly the fill's loss against the
+/// raw oracle value.
 #[rule]
 pub fn fill_respects_loss_budget(e: Env) {
     let c = config(&e);
@@ -194,11 +238,20 @@ pub fn fill_respects_loss_budget(e: Env) {
     } else {
         Fill::Subscription
     };
-    let (start, used) = loss_window(&e);
-    cvlr_assume!(used >= 0 && used <= MAX_AMOUNT);
+    let (start, used, prev, stored_base, prev_base) = loss_windows(&e);
+    cvlr_assume!(used >= 0 && used <= MAX_AMOUNT && prev >= 0 && prev <= MAX_AMOUNT);
+    cvlr_assume!(stored_base >= 0 && stored_base <= MAX_AMOUNT);
+    cvlr_assume!(prev_base >= 0 && prev_base <= MAX_AMOUNT);
     let value = PrivateCreditAdapter::total_value(e.clone());
     cvlr_assume!(value >= uncounted && value <= MAX_AMOUNT);
-    let budget = (value - uncounted) * loss_budget_bps(&e) as i128 / BPS;
+    let measured = value - uncounted;
+    let base = if used == 0 {
+        measured
+    } else {
+        measured.max(stored_base)
+    };
+    let limit = if prev > 0 { base.max(prev_base) } else { base };
+    let budget = limit * loss_budget_bps(&e) as i128 / BPS;
     let fair = units_value(&e, &c, units, Read::Raw);
     let loss = if redemption { fair - usdc } else { usdc - fair };
 
@@ -206,9 +259,11 @@ pub fn fill_respects_loss_budget(e: Env) {
 
     let (start_after, used_after) = loss_window(&e);
     cvlr_assert!(start_after == start);
-    cvlr_assert!(used_after <= budget || used_after == used);
     cvlr_assert!(used_after >= used);
     cvlr_assert!(used_after == used + loss.max(0));
+    if loss > 0 {
+        cvlr_assert!(prev + used_after <= budget);
+    }
 }
 
 /// Reachability for the rule above: a fill can book a loss.
