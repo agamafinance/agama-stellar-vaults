@@ -415,3 +415,39 @@ pub fn max_withdraw_within_free(e: Env) {
     cvlr_assert!(max >= 0);
     cvlr_assert!(max <= s.free(&e));
 }
+
+// ------------------------------------------------------------ vacuity guards
+
+/// Reachability: a stored request can be read (the queue rules that assume
+/// one are not vacuous).
+#[rule]
+pub fn request_readable(e: Env) {
+    let id: u64 = nondet();
+    let r = storage::request(&e, id);
+    cvlr_satisfy!(r.is_some());
+}
+
+/// Reachability: `request` can succeed.
+#[rule]
+pub fn request_reachable(e: Env) {
+    let owner = nondet_address();
+    let shares: i128 = nondet();
+    queue::request(&e, &owner, shares);
+    cvlr_satisfy!(true);
+}
+
+/// Reachability: `cancel` of a stored request can succeed.
+#[rule]
+pub fn cancel_reachable(e: Env) {
+    let id: u64 = nondet();
+    queue::cancel(&e, id);
+    cvlr_satisfy!(true);
+}
+
+/// Reachability: `process` can pay a request.
+#[rule]
+pub fn process_pays_reachable(e: Env) {
+    let reserved_before = storage::reserved_assets(&e);
+    queue::process(&e, 1);
+    cvlr_satisfy!(storage::reserved_assets(&e) > reserved_before);
+}

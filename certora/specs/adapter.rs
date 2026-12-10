@@ -50,13 +50,19 @@ pub fn value_of_no_overflow_realistic(_e: Env) {
 }
 
 /// Same with a 14-decimal (Reflector-style) price.
+///
+/// The price decimals are a nondet pinned to 14, not a literal: with the
+/// literal, rustc folds `10^6 * 10^14` into one i128 constant and the prover
+/// crashes on it ("Expected 100000000000000 to be an Int", certora-cli 8.21).
 #[rule]
 pub fn value_of_no_overflow_realistic_14dp(_e: Env) {
     let units: i128 = nondet();
     let price: i128 = nondet();
+    let price_dp: u32 = nondet();
+    cvlr_assume!(price_dp == 14);
     cvlr_assume!(units >= 0 && units <= MAX_UNITS_14);
     cvlr_assume!(price >= 0 && price <= MAX_PRICE_14);
-    let v = value_of(units, price, 6, 14, 7);
+    let v = value_of(units, price, 6, price_dp, 7);
     cvlr_assert!(v.is_some());
     cvlr_assert!(v.unwrap() >= 0);
 }
