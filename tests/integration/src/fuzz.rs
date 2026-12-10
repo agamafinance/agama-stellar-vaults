@@ -1634,6 +1634,24 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             "engine valued but total_assets failed".into(),
         ));
     }
+    // I14 with no release running, the units are at the raw price: nothing
+    // may still be added back on top of them (a fall applies at once)
+    if s.ta.is_some() && s.unlock_end <= s.t && s.deferred < 0 {
+        if std::env::var("FUZZ_STRICT_ALL").is_ok() {
+            return Err(fail(
+                w,
+                "I14 lagging fall",
+                format!(
+                    "no release running, yet {} still deferred (added to the value)",
+                    -s.deferred
+                ),
+            ));
+        }
+        obs_max(
+            "KNOWN F-B: value above units x price with no release running (stroops)",
+            -s.deferred,
+        );
+    }
     // I11 unlocked <= raw; same availability; matches the unlock state
     match (s.raw, s.unlocked) {
         (Some(r), Some(u)) if u > r || Some(u) != s.ul().map(|x| x.min(r)) => {
@@ -2173,4 +2191,95 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     assert!(profit <= 2, "Mallory sandwich profit {profit} stroops");
+}
+
+// ---------------------------------------------------------------- open findings
+//
+// PoCs for what the fuzzer found on the ninth-pass contracts. Each asserts
+// the behaviour the contracts document; they fail today, hence `ignore`.
+// Run: cargo test -p agama-integration-tests open_finding -- --ignored --nocapture
+
+/// F-A: `set_unlock_secs` rebases the running release at the price released
+/// so far, but with 0 the whole locked rise reaches `total_assets` in that
+/// one owner call, which is not pause-gated: a deposit placed just before it
+/// takes a pro-rata share, as F1 did before fills were deferred.
+#[test]
+#[ignore = "open finding F-A"]
+fn open_finding_fa_set_unlock_secs_releases_the_locked_rise_at_once() {
+    let w = poc_world();
+    let (alice, mallory) = (w.users[0].clone(), w.users[2].clone());
+    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    w.engine.allocate(&w.tenka.address, &(1_000_000 * USDC));
+    w.tenka.dispatch(&(1_000_000 * USDC));
+    w.tenka
+        .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * 1_000_000));
+    let t = w.now() + 600;
+    w.e.ledger().set_timestamp(t);
+    // +0.4% NAV step, being released over 7 days
+    w.oracle
+        .set_price(&w.reporter, &tkusd(), &(ONE * 1004 / 1000), &t);
+    let d = 1_000_000 * USDC;
+    w.vault.deposit(&d, &mallory, &mallory, &mallory);
+    let ta0 = w.vault.total_assets();
+    w.oracle.set_unlock_secs(&tkusd(), &0);
+    let ta1 = w.vault.total_assets();
+    let out = w.vault.max_withdraw(&mallory);
+    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
+    let profit = out + left - d;
+    std::println!(
+        "F-A: TA {ta0} -> {ta1} (+{} USDC) on set_unlock_secs(0); Mallory profit {profit} stroops after 0 s",
+        (ta1 - ta0) / USDC
+    );
+    assert!(ta1 - ta0 <= 2, "an owner setting stepped the share price");
+    assert!(profit <= 2, "Mallory profit {profit}");
+}
+
+/// F-B: a subscription filled during a release defers the locked part as a
+/// negative amount (value added back, run off until the release ends). A
+/// fall then applies at once to the units' price and ends the release, but
+/// the negative deferral keeps running off on its own schedule: the adapter
+/// stays valued above `units x price` for up to `unlock_secs`, so a holder
+/// who exits right after the fall is paid part of the loss, and those who
+/// stay absorb it as the deferral runs off. Falls are documented to apply
+/// at once.
+#[test]
+#[ignore = "open finding F-B"]
+fn open_finding_fb_a_fall_after_a_deferred_subscription_lags() {
+    let w = poc_world();
+    let (alice, bob) = (w.users[0].clone(), w.users[1].clone());
+    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
+    w.tenka.dispatch(&(2_000_000 * USDC));
+    // +0.4% step, then a subscription at the raw price during the release
+    let t = w.now() + 600;
+    w.e.ledger().set_timestamp(t);
+    let raw = ONE * 1004 / 1000;
+    w.oracle.set_price(&w.reporter, &tkusd(), &raw, &t);
+    let units = 2_000_000 * USDC * 1_000_000 / raw;
+    w.tenka.confirm_subscription(&val(units, raw), &units);
+    let deferred0 = w.tenka.deferred();
+    // a day later the NAV falls 1%, below everything released
+    let t = w.now() + DAY;
+    w.e.ledger().set_timestamp(t);
+    let low = ONE * 994 / 1000;
+    w.oracle.set_price(&w.reporter, &tkusd(), &low, &t);
+    let market = w.tenka.available() + w.tenka.in_transit() + val(w.tenka.units(), low);
+    let booked = w.tenka.total_value();
+    let excess = booked - market;
+    let bob_now = w.vault.preview_redeem(&w.vault.balance(&bob));
+    // six days on, with no further move, the deferral has run off
+    let t = w.now() + 6 * DAY;
+    w.e.ledger().set_timestamp(t);
+    w.oracle.set_price(&w.reporter, &tkusd(), &low, &t);
+    let bob_later = w.vault.preview_redeem(&w.vault.balance(&bob));
+    std::println!(
+        "F-B: deferred at the fill {deferred0}; after the fall the adapter is valued {booked} vs units x price {market} \
+         ({} USDC above); Bob's shares worth {bob_now} right after the fall, {bob_later} six days later \
+         ({} USDC less with no price move)",
+        excess / USDC,
+        (bob_now - bob_later) / USDC
+    );
+    assert!(excess <= 2, "the fall has not fully reached the valuation");
 }
