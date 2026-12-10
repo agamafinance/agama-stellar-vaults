@@ -535,3 +535,19 @@ fn deposits_and_exits_leave_a_sep41_trail() {
     s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
     assert!(last(&s).contains("StringM(burn)"));
 }
+
+#[test]
+fn one_call_pays_at_most_forty_requests() {
+    // Mainnet's 16 KiB event limit: each paid request emits two events.
+    let s = setup();
+    let mut users = std::vec::Vec::new();
+    for _ in 0..45 {
+        let u = s.user(2 * USDC);
+        s.deposit(&u, 2 * USDC);
+        s.vault.request_redeem(&USDC, &u);
+        users.push(u);
+    }
+    s.e.cost_estimate().budget().reset_unlimited();
+    assert_eq!(s.vault.process_redeems(&100), 40);
+    assert_eq!(s.vault.process_redeems(&100), 5);
+}

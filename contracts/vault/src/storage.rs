@@ -25,7 +25,7 @@ pub enum DataKey {
     Claimable(Address),
 }
 
-fn bump_instance(e: &Env) {
+pub fn bump_instance(e: &Env) {
     e.storage()
         .instance()
         .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);

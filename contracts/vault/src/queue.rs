@@ -74,6 +74,11 @@ pub struct Claimed {
 /// fill it: every entry costs a full valuation to process.
 pub const MIN_REQUEST_ASSETS: i128 = 10_000_000;
 
+/// Most requests one `process_redeems` call pays. Each paid request emits
+/// two events (376 bytes); mainnet allows 16 KiB of events per transaction,
+/// so 43 is the hard ceiling. Callers loop on the return value.
+pub const MAX_PAID_PER_CALL: u32 = 40;
+
 pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
     if shares <= 0 {
         panic_with_error!(e, VaultError::InvalidAmount);
@@ -129,6 +134,7 @@ pub fn process(e: &Env, max: u32) -> u32 {
     let tail = storage::queue_tail(e);
     let mut head = storage::queue_head(e);
     let mut done = 0u32;
+    let mut paid = 0u32;
 
     // Valued once per call and carried forward: each entry is priced exactly
     // as `convert_to_assets_floor` would, without re-reading every adapter.
@@ -145,7 +151,7 @@ pub fn process(e: &Env, max: u32) -> u32 {
     // Every entry, cancelled or not, is one step against `max`, and the head
     // is saved whatever stops the loop: a run of cancelled requests can never
     // make a call exceed its budget or pin the head.
-    while head < tail && done < max {
+    while head < tail && done < max && paid < MAX_PAID_PER_CALL {
         let Some(r) = storage::request(e, head) else {
             head += 1;
             done += 1;
@@ -165,6 +171,7 @@ pub fn process(e: &Env, max: u32) -> u32 {
         storage::set_pending_shares(e, storage::pending_shares(e) - r.shares);
         storage::set_reserved_assets(e, storage::reserved_assets(e) + assets);
         storage::set_claimable(e, &r.owner, storage::claimable(e, &r.owner) + assets);
+        paid += 1;
         storage::remove_request(e, head);
         RedeemProcessed {
             owner: r.owner,
