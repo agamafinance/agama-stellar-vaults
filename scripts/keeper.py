@@ -187,7 +187,16 @@ class Keeper:
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         req = urllib.request.Request(url, body, {"Content-Type": "application/json",
                                                  "User-Agent": "agama-keeper"})
-        res = json.load(urllib.request.urlopen(req, timeout=20))
+        # public RPCs drop requests now and then: two more tries before the
+        # node counts as failed for this call
+        for attempt in range(3):
+            try:
+                res = json.load(urllib.request.urlopen(req, timeout=20))
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(2 * (attempt + 1))
         if "result" not in res or res["result"] is None:
             raise RuntimeError(f"{method}: {str(res.get('error'))[:120]}")
         return res["result"]

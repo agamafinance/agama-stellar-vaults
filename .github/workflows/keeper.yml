@@ -55,6 +55,8 @@ jobs:
           key: keeper-state-${{ github.run_id }}
           restore-keys: keeper-state-
       - name: Keeper round
+        # bash -eo pipefail: a crashed round fails the job despite the tee
+        shell: bash
         run: |
           # testnet staging: Tenka's Sepolia vault logs no weekly NAV, so its
           # price is relayed even when the fund NAV is old (never on mainnet)
