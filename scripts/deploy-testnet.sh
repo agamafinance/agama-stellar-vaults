@@ -5,7 +5,7 @@
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
-#   [RESERVE_BPS=0] [TKUSD_MAX_AGE=<s>] \
+#   [RESERVE_BPS=0] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address>] \
 #   ./scripts/deploy-testnet.sh
 #
@@ -29,6 +29,9 @@ DAY=86400
 OUT=${OUT:-deployments/testnet.json}
 RESERVE_BPS=${RESERVE_BPS:-0}
 TKUSD_MAX_AGE=${TKUSD_MAX_AGE:-$((14*DAY))}
+# tkUSD moves about 0.1% a week; a tight bound limits what a stolen reporter
+# key can do before the feed halts (each window is one day).
+TKUSD_MAX_DEV_BPS=${TKUSD_MAX_DEV_BPS:-50}
 
 stellar contract build --quiet 2>/dev/null || stellar contract build
 
@@ -48,7 +51,7 @@ ENGINE=$(deploy agama_allocation_engine --owner "$ME" --curator "$CURATOR" --vau
 ORACLE=$(deploy agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --decimals 7 --resolution $DAY)
 
 invoke "$ORACLE" set_reporter --reporter "$REPORTER" --allowed true
-invoke "$ORACLE" add_feed --asset '{"Other":"TKUSD"}' --max_deviation_bps 500
+invoke "$ORACLE" add_feed --asset '{"Other":"TKUSD"}' --max_deviation_bps "$TKUSD_MAX_DEV_BPS"
 
 TENKA=$(deploy agama_private_credit_adapter --owner "$ME" --config "{
   \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"operator\":\"$OPERATOR\",\"oracle\":\"$ORACLE\",

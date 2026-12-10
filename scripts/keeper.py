@@ -5,7 +5,10 @@
 
 Each round:
 
-1. tkUSD: reads Tenka's Master Vault `convertToAssets(1e6)` on Ethereum
+1. tkUSD: checks Tenka's last fund NAV is under 14 days old (else alerts and
+   stops relaying, so the vault freezes at max_age; `--allow-stale-nav` on
+   the testnet staging deployment, whose NAV is not updated), then reads
+   Tenka's Master Vault `convertToAssets(1e6)` on Ethereum
    (the per-share price, not the Tenka Oracle's fund-admin NAV) and pushes
    it to the `TKUSD` feed when it changed or when the last push is older
    than `--refresh`.
@@ -37,6 +40,10 @@ MAINNET_RPC = "https://mainnet.sorobanrpc.com"
 MAINNET_PASSPHRASE = "Public Global Stellar Network ; September 2015"
 SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
 TENKA_MASTER_VAULT = "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab"
+TENKA_ORACLE = "0xba503703F84d9f55402e3F83Cd814288032d17B0"
+SEL_LOG_COUNT = "ef910ab9"  # logCount(address)
+SEL_WEEKLY_NAV = "aa3ed882"  # weeklyFundNav(address,uint256)
+NAV_MAX_AGE = 14 * 86_400  # Tenka treats a NAV as stale after one missed week
 TKUSD = '{"Other":"TKUSD"}'
 
 
@@ -66,6 +73,7 @@ class Keeper:
         self.caller = a.caller
         self.refresh = a.refresh
         self.last_ttl = 0.0
+        self.allow_stale_nav = a.allow_stale_nav
 
     def call(self, source, contract, fn, *args, send=True):
         cmd = ["stellar", "contract", "invoke", "--quiet", "--network", self.net, "--source", source,
@@ -113,13 +121,36 @@ class Keeper:
             return
         log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts}")
 
-    def tenka(self):
-        data = "0x07a2d13a" + (1_000_000).to_bytes(32, "big").hex()
+    def eth_call(self, to, data):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
-                           "params": [{"to": TENKA_MASTER_VAULT, "data": data}, "latest"]}).encode()
+                           "params": [{"to": to, "data": data}, "latest"]}).encode()
         req = urllib.request.Request(SEPOLIA_RPC, body, {"Content-Type": "application/json"})
         res = json.load(urllib.request.urlopen(req, timeout=20))
-        price = int(res["result"], 16) * 10  # AUSD 6 dp -> 7 dp
+        if "result" not in res:
+            raise RuntimeError(f"eth_call {to}: {res.get('error')}")
+        return res["result"]
+
+    def nav_age(self):
+        """Seconds since Tenka's last fund NAV update for the Master Vault."""
+        mv = TENKA_MASTER_VAULT[2:].lower().rjust(64, "0")
+        n = int(self.eth_call(TENKA_ORACLE, "0x" + SEL_LOG_COUNT + mv), 16)
+        if n == 0:
+            return None
+        out = self.eth_call(TENKA_ORACLE, "0x" + SEL_WEEKLY_NAV + mv + (n - 1).to_bytes(32, "big").hex())
+        return int(time.time()) - int(out[2 + 64:2 + 128], 16)
+
+    def tenka(self):
+        # The on-chain timestamp is the relay's, so max_age alone cannot see a
+        # NAV Tenka stopped updating: refuse to relay past Tenka's own staleness.
+        age = self.nav_age()
+        if age is None or age > NAV_MAX_AGE:
+            msg = f"tkUSD: Tenka's last fund NAV is {'missing' if age is None else f'{age // 86400} days old'}"
+            if not self.allow_stale_nav:
+                log("ALERT", msg + "; not relaying (the vault freezes once the feed passes max_age)")
+                return
+            log("WARN", msg + "; relaying anyway (--allow-stale-nav)")
+        data = "0x07a2d13a" + (1_000_000).to_bytes(32, "big").hex()
+        price = int(self.eth_call(TENKA_MASTER_VAULT, data), 16) * 10  # AUSD 6 dp -> 7 dp
         self.push(TKUSD, "tkUSD", price, int(time.time()) - 5)
 
     def queue(self):
@@ -168,6 +199,8 @@ def main():
                     help="re-push an unchanged price after this many seconds")
     ap.add_argument("--interval", type=int, default=300)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--allow-stale-nav", action="store_true",
+                    help="relay even when Tenka's fund NAV is older than 14 days (testnet staging)")
     a = ap.parse_args()
     k = Keeper(a)
     while True:
