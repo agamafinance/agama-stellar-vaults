@@ -43,17 +43,21 @@ mod mocks {
         pub fn vault(e: Env) -> Address {
             e.storage().instance().get(&0u32).unwrap()
         }
+        pub fn adapters(e: Env) -> soroban_sdk::Vec<Address> {
+            soroban_sdk::Vec::new(&e)
+        }
     }
 
-    /// The vault as `dispatch` sees it: shares waiting in the redeem queue.
+    /// The vault as `dispatch` sees it: what the redeem queue is owed beyond
+    /// its liquidity.
     #[contract]
     pub struct MockVault;
     #[contractimpl]
     impl MockVault {
-        pub fn set_pending(e: Env, shares: i128) {
-            e.storage().instance().set(&0u32, &shares);
+        pub fn set_shortfall(e: Env, usdc: i128) {
+            e.storage().instance().set(&0u32, &usdc);
         }
-        pub fn pending_shares(e: Env) -> i128 {
+        pub fn queue_shortfall_given(e: Env, _deployed: i128) -> i128 {
             e.storage().instance().get(&0u32).unwrap_or(0)
         }
     }
@@ -83,7 +87,7 @@ fn setup<'a>() -> S<'a> {
     let reporter = Address::generate(&e);
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&feed(), &500);
-    oracle.set_price(&reporter, &feed(), &PRICE_ONE, &(100 * DAY));
+    oracle.force_price(&feed(), &PRICE_ONE, &(100 * DAY));
     let cfg = Config {
         engine: engine.clone(),
         asset: sac.clone(),
@@ -353,15 +357,19 @@ fn bridged_dispatch_burns_to_the_configured_account() {
         0,
         "no allowance left behind"
     );
-    assert_eq!(s.a.in_transit(), 600 * USDC);
+    // CCTP may keep up to max_fee: only what is sure to arrive is booked.
+    let fee = 600 * USDC * 10 / 10_000;
+    assert_eq!(s.a.in_transit(), 600 * USDC - fee);
     assert_eq!(
         s.a.total_value(),
-        1_000 * USDC,
-        "value continuous across the burn"
+        1_000 * USDC - fee,
+        "value drops by the most CCTP can keep"
     );
 
-    // Subscribed on Ethereum, redeemed later through the operator.
-    s.a.confirm_subscription(&(600 * USDC), &(600 * TK));
+    // Circle kept nothing: 600 arrived and bought 600 TK. The operator books
+    // the in-transit amount; the fee held back returns as value.
+    s.a.confirm_subscription(&(600 * USDC - fee), &(600 * TK));
+    assert_eq!(s.a.in_transit(), 0);
     assert_eq!(s.a.total_value(), 1_000 * USDC);
     s.mint.mint(&s.operator, &(600 * USDC));
     s.a.settle_redemption(&(600 * TK), &(600 * USDC));
@@ -437,17 +445,30 @@ fn only_owner_sets_the_bridge() {
 fn no_dispatch_while_redemptions_wait() {
     let s = setup();
     s.fund(100 * USDC);
-    s.vault.set_pending(&1);
+    s.vault.set_shortfall(&1);
     s.a.dispatch(&(100 * USDC));
+}
+
+#[test]
+fn dispatch_keeps_back_only_what_the_queue_needs() {
+    let s = setup();
+    s.fund(100 * USDC);
+    // A dust request cannot hold the whole position back: only its shortfall
+    // stays idle.
+    s.vault.set_shortfall(&(30 * USDC));
+    assert!(s.a.try_dispatch(&(71 * USDC)).is_err());
+    s.a.dispatch(&(70 * USDC));
+    assert_eq!(s.a.in_transit(), 70 * USDC);
+    assert_eq!(s.a.available(), 30 * USDC);
 }
 
 #[test]
 fn dispatch_resumes_once_the_queue_is_paid() {
     let s = setup();
     s.fund(100 * USDC);
-    s.vault.set_pending(&1);
+    s.vault.set_shortfall(&1);
     assert!(s.a.try_dispatch(&(100 * USDC)).is_err());
-    s.vault.set_pending(&0);
+    s.vault.set_shortfall(&0);
     s.a.dispatch(&(100 * USDC));
     assert_eq!(s.a.in_transit(), 100 * USDC);
 }
@@ -461,4 +482,35 @@ fn bridge_fee_is_whole_micro_usdc() {
     let b = m.last().unwrap();
     assert_eq!(b.max_fee % 10, 0);
     assert_eq!(b.max_fee, 123_456_780 * 10 / 10_000 / 10 * 10);
+}
+
+#[test]
+fn bridge_fee_cannot_exceed_slippage() {
+    let s = setup();
+    let id = s.e.register(MockMessenger, ());
+    let b = |fee: u32, fin: u32| {
+        Some(Bridge {
+            token_messenger: id.clone(),
+            domain: 0,
+            mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
+            max_fee_bps: fee,
+            min_finality: fin,
+        })
+    };
+    // setup: max_slippage_bps = 100
+    assert!(s.a.try_set_bridge(&b(100, 1000)).is_ok());
+    assert!(
+        s.a.try_set_limits(&3600, &50).is_err(),
+        "slippage below the bridge fee"
+    );
+    s.a.set_bridge(&b(0, 2000));
+    assert!(s.a.try_set_limits(&3600, &50).is_ok());
+    assert!(
+        s.a.try_set_bridge(&b(60, 1000)).is_err(),
+        "fee above slippage"
+    );
+    assert!(
+        s.a.try_set_bridge(&b(0, 1500)).is_err(),
+        "finality must be 1000 or 2000"
+    );
 }

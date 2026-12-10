@@ -37,10 +37,12 @@
 #[cfg(test)]
 mod test;
 
-use agama_interfaces::{value_of, Asset, Sep40OracleClient, StrategyAdapter, BPS};
+use agama_interfaces::{
+    value_of, Asset, Sep40OracleClient, StrategyAdapter, StrategyAdapterClient, BPS,
+};
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    panic_with_error, token, Address, BytesN, Env,
+    panic_with_error, token, Address, BytesN, Env, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_macros::only_owner;
@@ -66,6 +68,7 @@ pub enum AdapterError {
     NotBridgeable = 6009,
     /// Redemptions are queued: idle USDC goes back to the vault first.
     QueueWaiting = 6010,
+    RenounceDisabled = 6011,
 }
 
 #[contracttype]
@@ -125,11 +128,14 @@ pub trait TokenMessenger {
 #[contractclient(name = "EngineViewClient")]
 pub trait EngineView {
     fn vault(env: Env) -> Address;
+    fn adapters(env: Env) -> Vec<Address>;
 }
 
 #[contractclient(name = "VaultQueueClient")]
 pub trait VaultQueue {
-    fn pending_shares(env: Env) -> i128;
+    /// USDC the redeem queue is owed beyond the vault's liquid assets, given
+    /// the engine's deployed value.
+    fn queue_shortfall_given(env: Env, deployed: i128) -> i128;
 }
 
 /// Ceiling on the CCTP fee the owner can allow, in bps of the amount burned.
@@ -163,6 +169,19 @@ pub struct Bridged {
     pub domain: u32,
     pub mint_recipient: BytesN<32>,
     pub max_fee: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorSet {
+    pub operator: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LimitsSet {
+    pub max_age: u64,
+    pub max_slippage_bps: u32,
 }
 
 #[contractevent]
@@ -277,8 +296,10 @@ impl PrivateCreditAdapter {
     #[only_owner]
     pub fn set_operator(e: &Env, operator: Address) {
         let mut c = config(e);
-        c.operator = operator;
+        c.operator = operator.clone();
         e.storage().instance().set(&DataKey::Config, &c);
+        bump(e);
+        OperatorSet { operator }.publish(e);
     }
 
     #[only_owner]
@@ -287,7 +308,20 @@ impl PrivateCreditAdapter {
         c.max_age = max_age;
         c.max_slippage_bps = max_slippage_bps;
         validate(e, &c);
+        // A bridged amount is booked net of the CCTP fee; if Circle keeps less,
+        // the surplus is absorbed by the subscription fill, inside slippage.
+        if let Some(b) = e.storage().instance().get::<_, Bridge>(&DataKey::Bridge) {
+            if b.max_fee_bps > max_slippage_bps {
+                panic_with_error!(e, AdapterError::InvalidConfig);
+            }
+        }
         e.storage().instance().set(&DataKey::Config, &c);
+        bump(e);
+        LimitsSet {
+            max_age,
+            max_slippage_bps,
+        }
+        .publish(e);
     }
 
     /// Sets or clears the CCTP route `dispatch` burns to. Owner only: the
@@ -297,6 +331,8 @@ impl PrivateCreditAdapter {
     pub fn set_bridge(e: &Env, bridge: Option<Bridge>) {
         if let Some(b) = &bridge {
             if b.max_fee_bps > MAX_BRIDGE_FEE_BPS
+                || b.max_fee_bps > config(e).max_slippage_bps
+                || (b.min_finality != 1000 && b.min_finality != 2000)
                 || b.mint_recipient == BytesN::from_array(e, &[0; 32])
             {
                 panic_with_error!(e, AdapterError::InvalidConfig);
@@ -336,15 +372,26 @@ impl PrivateCreditAdapter {
             panic_with_error!(e, AdapterError::InsufficientIdle);
         }
         // With the whole vault allocated, idle USDC on the adapter is what pays
-        // queued exits. Sending it back out would keep the queue waiting for
-        // another round trip, so it waits for the curator to deallocate first.
-        let vault = EngineViewClient::new(e, &c.engine).vault();
-        if VaultQueueClient::new(e, &vault).pending_shares() > 0 {
+        // queued exits. The part the queue needs beyond the vault's own
+        // liquidity stays here for the curator to deallocate; only the rest
+        // can leave. The engine's value is summed here, this adapter included,
+        // because the vault cannot call back into an adapter on the stack.
+        let engine = EngineViewClient::new(e, &c.engine);
+        let me = e.current_contract_address();
+        let mut deployed = <Self as StrategyAdapter>::total_value(e.clone());
+        for a in engine.adapters().iter() {
+            if a != me {
+                deployed += StrategyAdapterClient::new(e, &a).total_value();
+            }
+        }
+        let shortfall = VaultQueueClient::new(e, &engine.vault()).queue_shortfall_given(&deployed);
+        if idle(e, &c) - amount < shortfall {
             panic_with_error!(e, AdapterError::QueueWaiting);
         }
-        let me = e.current_contract_address();
         let token = token::Client::new(e, &c.asset);
-        match e.storage().instance().get::<_, Bridge>(&DataKey::Bridge) {
+        // What is booked in transit: CCTP may keep up to `max_fee`, so only
+        // what is sure to arrive counts towards the share price.
+        let booked = match e.storage().instance().get::<_, Bridge>(&DataKey::Bridge) {
             Some(b) => {
                 if amount % 10 != 0 {
                     panic_with_error!(e, AdapterError::NotBridgeable);
@@ -376,10 +423,14 @@ impl PrivateCreditAdapter {
                     max_fee,
                 }
                 .publish(e);
+                amount - max_fee
             }
-            None => token.transfer(&me, &c.operator, &amount),
-        }
-        put(e, &DataKey::InTransit, get(e, &DataKey::InTransit) + amount);
+            None => {
+                token.transfer(&me, &c.operator, &amount);
+                amount
+            }
+        };
+        put(e, &DataKey::InTransit, get(e, &DataKey::InTransit) + booked);
         Dispatched { amount }.publish(e);
     }
 
@@ -488,4 +539,10 @@ impl StrategyAdapter for PrivateCreditAdapter {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for PrivateCreditAdapter {}
+impl Ownable for PrivateCreditAdapter {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        panic_with_error!(e, AdapterError::RenounceDisabled);
+    }
+}
