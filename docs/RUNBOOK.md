@@ -322,7 +322,8 @@ M requests, waiting for liquidity`. Size the need:
 ```sh
 DEPLOYED=$(view $ENGINE total_value)
 view $VAULT queue_shortfall_given --deployed $DEPLOYED     # USDC the queue needs beyond liquid assets
-view $TENKA available                                       # idle USDC on the adapter
+view $TENKA available                                       # idle USDC the engine can take (less a deferred gain)
+view $TENKA deferred                                        # fill differences still being released
 ```
 
 `dispatch` already keeps that shortfall idle on the adapter (`QueueWaiting` 6010).
