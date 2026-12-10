@@ -1,213 +1,213 @@
-15:26:53 == phase 0: accounts and deployment
-15:26:53   ok   Tenka adapter has no bridge: dispatch pays the operator
-15:26:54   ok   reserve floor 1000 bps (deployed with RESERVE_BPS=1000)
-15:26:54   ok   Tenka is the only registered adapter
-15:26:54   ok   Tenka cap 100%
-15:26:55   ok   tkUSD rises released over 604800 s
-15:26:55   ok   Tenka fill-loss budget 10 bps a week
-15:28:22    12 users funded
-15:28:22 == phase 1: oracle (tkUSD relayed from Tenka Sepolia)
-15:28:23    Tenka Sepolia convertToAssets(1e6) -> tkUSD price 1.0000000
-15:28:23   ok   Tenka Sepolia share price readable
-15:28:24   ok   a reporter cannot open a feed
-15:28:25   ok   only the owner forces a price
-15:28:36   ok   SEP-40 lastprice returns the relayed tkUSD price
-15:28:36   ok   tkUSD feed bound 50 bps per window
-15:28:44   ok   a +1% push (past 50 bps) halts the tkUSD feed
-15:28:44   ok   a halted feed reads no price
-15:28:45   ok   a reporter cannot resume a halted feed
-15:28:52   ok   the owner resumes it
-15:28:52   ok   resumed feed reads the owner's price
-15:28:52   ok   a forced price is unlocked at once
-15:28:53   ok   non-reporter cannot push a price
-15:28:53 == phase 2: seed deposit and user deposits
-15:29:01   ok   agv-user-0 deposit 495 USDC -> 4950000000 agUSD = preview
-15:29:07   ok   agv-user-1 deposit 4176 USDC -> 41760000000 agUSD = preview
-15:29:16   ok   agv-user-2 deposit 239 USDC -> 2390000000 agUSD = preview
-15:29:21   ok   agv-user-3 deposit 327 USDC -> 3270000000 agUSD = preview
-15:29:26   ok   agv-user-4 deposit 2836 USDC -> 28360000000 agUSD = preview
-15:29:31   ok   agv-user-5 deposit 131 USDC -> 1310000000 agUSD = preview
-15:29:37   ok   agv-user-6 deposit 127 USDC -> 1270000000 agUSD = preview
-15:29:46   ok   agv-user-7 deposit 1164 USDC -> 11640000000 agUSD = preview
-15:29:51   ok   agv-user-8 deposit 3963 USDC -> 39630000000 agUSD = preview
-15:29:57   ok   agv-user-9 deposit 205 USDC -> 2050000000 agUSD = preview
-15:30:07   ok   agv-user-10 deposit 584 USDC -> 5840000000 agUSD = preview
-15:30:17   ok   agv-user-11 deposit 3497 USDC -> 34970000000 agUSD = preview
-15:30:17   ok   total assets = deposits + seed
-15:30:19   ok   deposit above balance fails
-15:30:20   ok   [deposits] total_assets 177450000000 = liquid 177450000000 + deployed 0 - queue surplus held 0
-15:30:20   ok   [deposits] engine value 0 = Tenka adapter value 0
-15:30:21   ok   [deposits] Tenka value = idle 0 + in transit 0 + 0 units x unlocked price (0)
-15:30:31   ok   [deposits] reserved 0 = sum of claimable 0
-15:30:32   ok   [deposits] pending shares 0 = vault custody 0
-15:30:32   ok   [deposits] vault USDC 177450000000 = liquid + reserved
-15:30:44   ok   [deposits] supply 177450000000 = sum of balances 177450000000
-15:30:44 == phase 3: allocation (cap, reserve floor)
-15:30:46   ok   non-curator cannot allocate
-15:30:47   ok   only the owner sets an adapter cap
-15:30:51   ok   Tenka cap lowered to 50%
-15:30:52   ok   Tenka cap 50% enforced
-15:30:56   ok   cap counts what Tenka already holds
-15:31:04   ok   Tenka cap restored to 100%
-15:31:04   ok   10% reserve floor enforced
-15:31:15   ok   Tenka holds 15083.25 USDC idle
-15:31:16   ok   vault keeps the rest liquid
-15:31:16   ok   vault.release refuses anyone but the engine
-15:31:18   ok   [allocated] total_assets 177450000000 = liquid 26617500000 + deployed 150832500000 - queue surplus held 0
-15:31:18   ok   [allocated] engine value 150832500000 = Tenka adapter value 150832500000
-15:31:19   ok   [allocated] Tenka value = idle 150832500000 + in transit 0 + 0 units x unlocked price (0)
-15:31:29   ok   [allocated] reserved 0 = sum of claimable 0
-15:31:30   ok   [allocated] pending shares 0 = vault custody 0
-15:31:30   ok   [allocated] vault USDC 26617500000 = liquid + reserved
-15:31:41   ok   [allocated] supply 177450000000 = sum of balances 177450000000
-15:31:41 == phase 4: Tenka cycle through the operator
-15:31:42   ok   non-operator cannot dispatch
-15:31:47   ok   dispatched USDC is in transit
-15:31:48   ok   no bridge: the operator received the USDC
-15:31:48   ok   adapter idle is empty
-15:31:48   ok   dispatch above idle USDC refused
-15:31:49   ok   non-operator cannot cancel transit
-15:31:50   ok   cancel above in-transit refused
-15:31:57   ok   cancel_transit lowers in-transit
-15:31:57   ok   cancelled USDC is idle on the adapter again
-15:31:58   ok   cancel_transit leaves the position value unchanged
-15:32:02   ok   fill 10% off the oracle price refused
-15:32:04   ok   non-operator cannot confirm a subscription
-15:32:04   ok   subscription above in-transit refused
-15:32:15   ok   adapter books 15081.25 tkUSD
-15:32:16   ok   2 USDC still in transit
-15:32:16   ok   Tenka position value 150832500000 ~ 150832500000
-15:32:17   ok   [tenka subscribed] total_assets 177450000000 = liquid 26617500000 + deployed 150832500000 - queue surplus held 0
-15:32:18   ok   [tenka subscribed] engine value 150832500000 = Tenka adapter value 150832500000
-15:32:19   ok   [tenka subscribed] Tenka value = idle 0 + in transit 20000000 + 15081250000 units x unlocked price (150812500000)
-15:32:29   ok   [tenka subscribed] reserved 0 = sum of claimable 0
-15:32:30   ok   [tenka subscribed] pending shares 0 = vault custody 0
-15:32:30   ok   [tenka subscribed] vault USDC 26617500000 = liquid + reserved
-15:32:40   ok   [tenka subscribed] supply 177450000000 = sum of balances 177450000000
-15:32:40 == phase 5: write-off and engine rewiring (vault paused)
-15:32:41   ok   write-off refused while the vault is not paused
-15:32:41   ok   replacing the engine refused while the vault is not paused
-15:32:48   ok   vault paused
-15:32:53   ok   paused: the owner can rewire the engine
-15:32:54   ok   only the owner writes off
-15:32:54   ok   write-off above in-transit refused
-15:33:02   ok   written-off USDC leaves in-transit
-15:33:02   ok   total assets down exactly 2 USDC
-15:33:07   ok   vault unpaused
-15:33:08   ok   [written off] total_assets 177430000000 = liquid 26617500000 + deployed 150812500000 - queue surplus held 0
-15:33:08   ok   [written off] engine value 150812500000 = Tenka adapter value 150812500000
-15:33:10   ok   [written off] Tenka value = idle 0 + in transit 0 + 15081250000 units x unlocked price (150812500000)
-15:33:20   ok   [written off] reserved 0 = sum of claimable 0
-15:33:21   ok   [written off] pending shares 0 = vault custody 0
-15:33:21   ok   [written off] vault USDC 26617500000 = liquid + reserved
-15:33:31   ok   [written off] supply 177450000000 = sum of balances 177450000000
-15:33:31 == phase 6: yield
-15:33:37   ok   SEP-40 lastprice has the step at once
-15:33:37   ok   unlocked price 10000000 still between 10000000 and 10030000
-15:33:38   ok   total assets took 0 of the 452437500 step at once (< 10%)
-15:33:39   ok   only the owner sets unlock_secs
-15:33:46   ok   with unlock_secs 0 the step is fully released
-15:33:46   ok   total assets up by the full step 452437500
-15:33:47   ok   agUSD price rose 9998872 -> 10024369
-15:33:48   ok   [yield] total_assets 177882437500 = liquid 26617500000 + deployed 151264937500 - queue surplus held 0
-15:33:48   ok   [yield] engine value 151264937500 = Tenka adapter value 151264937500
-15:33:50   ok   [yield] Tenka value = idle 0 + in transit 0 + 15081250000 units x unlocked price (151264937500)
-15:34:01   ok   [yield] reserved 0 = sum of claimable 0
-15:34:02   ok   [yield] pending shares 0 = vault custody 0
-15:34:02   ok   [yield] vault USDC 26617500000 = liquid + reserved
-15:34:13   ok   [yield] supply 177450000000 = sum of balances 177450000000
-15:34:13 == phase 7: sync exits within liquidity
-15:34:23   ok   agv-user-1 withdrew 50000000 synchronously
-15:34:35   ok   max_withdraw <= liquidity
-15:34:36   ok   withdraw above liquidity fails
-15:34:38   ok   cannot redeem someone else's shares
-15:34:39   ok   [sync exits] total_assets 177832437500 = liquid 26567500000 + deployed 151264937500 - queue surplus held 0
-15:34:40   ok   [sync exits] engine value 151264937500 = Tenka adapter value 151264937500
-15:34:41   ok   [sync exits] Tenka value = idle 0 + in transit 0 + 15081250000 units x unlocked price (151264937500)
-15:34:52   ok   [sync exits] reserved 0 = sum of claimable 0
-15:34:53   ok   [sync exits] pending shares 0 = vault custody 0
-15:34:53   ok   [sync exits] vault USDC 26567500000 = liquid + reserved
-15:35:04   ok   [sync exits] supply 177400121551 = sum of balances 177400121551
-15:35:04 == phase 8: queue (big exits)
-15:35:05   ok   a request worth under 1 USDC is refused
-15:35:37   ok   a request cannot be cancelled within the default delay (720 ledgers)
-15:35:38   ok   only the owner sets the cancel delay
-15:35:38   ok   cancel delay capped at a day
-15:35:41   ok   lowering the delay does not unlock requests already queued
-15:35:47    queued [('agv-user-1', 0), ('agv-user-8', 1), ('agv-user-11', 2), ('agv-user-4', 3)]
-15:35:47   ok   pending shares = queued shares
-15:35:48   ok   queue owed more than liquidity: sync exits closed
-15:35:48   ok   no allocation while the queue is not covered
-15:35:48   ok   only the owner cancels
-15:37:15   ok   agv-user-4 cancel returned the shares
-15:37:16   ok   cancelled request removed
-15:37:23   ok   requeued request goes to the tail
-15:37:27    processed before unwinding: 0
-15:37:28   ok   [queued] total_assets 177832437500 = liquid 26567500000 + deployed 151264937500 - queue surplus held 0
-15:37:29   ok   [queued] engine value 151264937500 = Tenka adapter value 151264937500
-15:37:30   ok   [queued] Tenka value = idle 0 + in transit 0 + 15081250000 units x unlocked price (151264937500)
-15:37:40   ok   [queued] reserved 0 = sum of claimable 0
-15:37:41   ok   [queued] pending shares 144670121551 = vault custody 144670121551
-15:37:41   ok   [queued] vault USDC 26567500000 = liquid + reserved
-15:37:51   ok   [queued] supply 177400121551 = sum of balances 177400121551
-15:37:51 == phase 9: Tenka redemption through the operator, then process
-15:37:52   ok   redemption paid 5% short refused
-15:37:52   ok   redemption above units held refused
-15:37:53   ok   non-operator cannot settle a redemption
-15:38:01   ok   redeemed units removed
-15:38:02   ok   operator paid 13613.84 USDC into the adapter
-15:38:03   ok   dispatch refused while the queue waits for that USDC
-15:38:04   ok   non-curator cannot deallocate
-15:38:15   ok   deallocate returned the USDC to the vault
-15:38:22   ok   processed 5 queued redemptions
-15:38:23   ok   queue paid strictly in order (processed flags by id: [True, True, True, True])
-15:38:25   ok   [processed] total_assets 32809761508 = liquid 17683267760 + deployed 15126493750 - queue surplus held 2
-15:38:25   ok   [processed] engine value 15126493750 = Tenka adapter value 15126493750
-15:38:26   ok   [processed] Tenka value = idle 0 + in transit 0 + 1508125000 units x unlocked price (15126493750)
-15:38:36   ok   [processed] reserved 145022675990 = sum of claimable 145022675990
-15:38:37   ok   [processed] pending shares 0 = vault custody 0
-15:38:37   ok   [processed] vault USDC 162705943750 = liquid + reserved
-15:38:47   ok   [processed] supply 32730000000 = sum of balances 32730000000
-15:38:52   ok   agv-user-1 claimed 4181.1767 USDC
-15:38:52    agv-user-1: deposited 4176.00, got 4181.1767 (+5.1767)
-15:38:57   ok   agv-user-8 claimed 3972.6576 USDC
-15:38:57    agv-user-8: deposited 3963.00, got 3972.6576 (+9.6576)
-15:39:10   ok   agv-user-11 claimed 3505.5220 USDC
-15:39:10    agv-user-11: deposited 3497.00, got 3505.5220 (+8.5220)
-15:39:17   ok   agv-user-4 claimed 2842.9112 USDC
-15:39:17    agv-user-4: deposited 2836.00, got 2842.9112 (+6.9112)
-15:39:17   ok   queued holders paid
-15:39:17   ok   a second claim has nothing to pay
-15:39:19   ok   [claimed] total_assets 32809761509 = liquid 17683267760 + deployed 15126493750 - queue surplus held 1
-15:39:19   ok   [claimed] engine value 15126493750 = Tenka adapter value 15126493750
-15:39:20   ok   [claimed] Tenka value = idle 0 + in transit 0 + 1508125000 units x unlocked price (15126493750)
-15:39:30   ok   [claimed] reserved 0 = sum of claimable 0
-15:39:31   ok   [claimed] pending shares 0 = vault custody 0
-15:39:31   ok   [claimed] vault USDC 17683267760 = liquid + reserved
-15:39:41   ok   [claimed] supply 32730000000 = sum of balances 32730000000
-15:39:41 == phase 10: pause
-15:39:48   ok   paused: max_deposit = 0
-15:39:50   ok   paused: deposit fails
-15:39:50   ok   paused: request_redeem fails
-15:39:51   ok   paused: process_redeems fails
-15:39:51   ok   paused: dispatch refused
-15:39:52   ok   only owner pauses
-15:39:53   ok   only owner unpauses
-15:40:01   ok   unpaused: deposit works
-15:40:01 == phase 11: stale price freezes valuation
-15:40:02   ok   only the owner sets adapter limits
-15:40:03   ok   only the owner sets the fill-loss budget
-15:40:04   ok   loss budget above 100 bps refused
-15:40:24   ok   stale tkUSD price: deposit refused
-15:40:26   ok   stale tkUSD price: withdraw refused
-15:40:41   ok   limits restored: deposit works
-15:40:49   ok   unlock_secs restored
-15:40:50   ok   [final] total_assets 32829761509 = liquid 17703267760 + deployed 15126493750 - queue surplus held 1
-15:40:50   ok   [final] engine value 15126493750 = Tenka adapter value 15126493750
-15:40:52   ok   [final] Tenka value = idle 0 + in transit 0 + 1508125000 units x unlocked price (15126493750)
-15:41:02   ok   [final] reserved 0 = sum of claimable 0
-15:41:02   ok   [final] pending shares 0 = vault custody 0
-15:41:03   ok   [final] vault USDC 17703267760 = liquid + reserved
-15:41:13   ok   [final] supply 32749951378 = sum of balances 32749951378
-15:41:13 == done: 191 passed, 0 failed
+16:32:04 == phase 0: accounts and deployment
+16:32:05   ok   Tenka adapter has no bridge: dispatch pays the operator
+16:32:05   ok   reserve floor 1000 bps (deployed with RESERVE_BPS=1000)
+16:32:05   ok   Tenka is the only registered adapter
+16:32:06   ok   Tenka cap 100%
+16:32:06   ok   tkUSD rises released over 604800 s
+16:32:06   ok   Tenka fill-loss budget 10 bps a week
+16:33:42    12 users funded
+16:33:42 == phase 1: oracle (tkUSD relayed from Tenka Sepolia)
+16:33:43    Tenka Sepolia convertToAssets(1e6) -> tkUSD price 1.0000000
+16:33:43   ok   Tenka Sepolia share price readable
+16:33:44   ok   a reporter cannot open a feed
+16:33:45   ok   only the owner forces a price
+16:33:58   ok   SEP-40 lastprice returns the relayed tkUSD price
+16:33:58   ok   tkUSD feed bound 50 bps per window
+16:34:01   ok   a +1% push (past 50 bps) halts the tkUSD feed
+16:34:02   ok   a halted feed reads no price
+16:34:03   ok   a reporter cannot resume a halted feed
+16:34:07   ok   the owner resumes it
+16:34:08   ok   resumed feed reads the owner's price
+16:34:08   ok   a forced price is unlocked at once
+16:34:09   ok   non-reporter cannot push a price
+16:34:09 == phase 2: seed deposit and user deposits
+16:34:27   ok   agv-user-0 deposit 495 USDC -> 4950000000 agUSD = preview
+16:34:38   ok   agv-user-1 deposit 8333 USDC -> 83330000000 agUSD = preview
+16:34:46   ok   agv-user-2 deposit 459 USDC -> 4590000000 agUSD = preview
+16:34:57   ok   agv-user-3 deposit 634 USDC -> 6340000000 agUSD = preview
+16:35:07   ok   agv-user-4 deposit 2836 USDC -> 28360000000 agUSD = preview
+16:35:17   ok   agv-user-5 deposit 131 USDC -> 1310000000 agUSD = preview
+16:35:27   ok   agv-user-6 deposit 234 USDC -> 2340000000 agUSD = preview
+16:35:38   ok   agv-user-7 deposit 1164 USDC -> 11640000000 agUSD = preview
+16:35:46   ok   agv-user-8 deposit 3963 USDC -> 39630000000 agUSD = preview
+16:35:58   ok   agv-user-9 deposit 205 USDC -> 2050000000 agUSD = preview
+16:36:07   ok   agv-user-10 deposit 889 USDC -> 8890000000 agUSD = preview
+16:36:18   ok   agv-user-11 deposit 504 USDC -> 5040000000 agUSD = preview
+16:36:18   ok   total assets = deposits + seed
+16:36:21   ok   deposit above balance fails
+16:36:23   ok   [deposits] total_assets 198480000000 = liquid 198480000000 + deployed 0 - queue surplus held 0
+16:36:23   ok   [deposits] engine value 0 = Tenka adapter value 0
+16:36:25   ok   [deposits] Tenka value = idle 0 + in transit 0 + 0 units x unlocked price (0)
+16:36:39   ok   [deposits] reserved 0 = sum of claimable 0
+16:36:40   ok   [deposits] pending shares 0 = vault custody 0
+16:36:40   ok   [deposits] vault USDC 198480000000 = liquid + reserved
+16:36:55   ok   [deposits] supply 198480000000 = sum of balances 198480000000
+16:36:55 == phase 3: allocation (cap, reserve floor)
+16:36:56   ok   non-curator cannot allocate
+16:36:57   ok   only the owner sets an adapter cap
+16:37:02   ok   Tenka cap lowered to 50%
+16:37:02   ok   Tenka cap 50% enforced
+16:37:07   ok   cap counts what Tenka already holds
+16:37:11   ok   Tenka cap restored to 100%
+16:37:12   ok   10% reserve floor enforced
+16:37:16   ok   Tenka holds 16870.80 USDC idle
+16:37:17   ok   vault keeps the rest liquid
+16:37:18   ok   vault.release refuses anyone but the engine
+16:37:20   ok   [allocated] total_assets 198480000000 = liquid 29772000000 + deployed 168708000000 - queue surplus held 0
+16:37:20   ok   [allocated] engine value 168708000000 = Tenka adapter value 168708000000
+16:37:21   ok   [allocated] Tenka value = idle 168708000000 + in transit 0 + 0 units x unlocked price (0)
+16:37:35   ok   [allocated] reserved 0 = sum of claimable 0
+16:37:36   ok   [allocated] pending shares 0 = vault custody 0
+16:37:36   ok   [allocated] vault USDC 29772000000 = liquid + reserved
+16:37:52   ok   [allocated] supply 198480000000 = sum of balances 198480000000
+16:37:52 == phase 4: Tenka cycle through the operator
+16:37:53   ok   non-operator cannot dispatch
+16:38:02   ok   dispatched USDC is in transit
+16:38:03   ok   no bridge: the operator received the USDC
+16:38:03   ok   adapter idle is empty
+16:38:03   ok   dispatch above idle USDC refused
+16:38:05   ok   non-operator cannot cancel transit
+16:38:05   ok   cancel above in-transit refused
+16:38:12   ok   cancel_transit lowers in-transit
+16:38:13   ok   cancelled USDC is idle on the adapter again
+16:38:13   ok   cancel_transit leaves the position value unchanged
+16:38:18   ok   fill 10% off the oracle price refused
+16:38:19   ok   non-operator cannot confirm a subscription
+16:38:19   ok   subscription above in-transit refused
+16:38:26   ok   adapter books 16868.80 tkUSD
+16:38:26   ok   2 USDC still in transit
+16:38:27   ok   Tenka position value 168708000000 ~ 168708000000
+16:38:29   ok   [tenka subscribed] total_assets 198480000000 = liquid 29772000000 + deployed 168708000000 - queue surplus held 0
+16:38:29   ok   [tenka subscribed] engine value 168708000000 = Tenka adapter value 168708000000
+16:38:31   ok   [tenka subscribed] Tenka value = idle 0 + in transit 20000000 + 16868800000 units x unlocked price (168688000000)
+16:38:43   ok   [tenka subscribed] reserved 0 = sum of claimable 0
+16:38:44   ok   [tenka subscribed] pending shares 0 = vault custody 0
+16:38:44   ok   [tenka subscribed] vault USDC 29772000000 = liquid + reserved
+16:38:57   ok   [tenka subscribed] supply 198480000000 = sum of balances 198480000000
+16:38:57 == phase 5: write-off and engine rewiring (vault paused)
+16:38:57   ok   write-off refused while the vault is not paused
+16:38:58   ok   replacing the engine refused while the vault is not paused
+16:39:03   ok   vault paused
+16:39:07   ok   paused: the owner can rewire the engine
+16:39:08   ok   only the owner writes off
+16:39:09   ok   write-off above in-transit refused
+16:39:16   ok   written-off USDC leaves in-transit
+16:39:17   ok   total assets down exactly 2 USDC
+16:39:24   ok   vault unpaused
+16:39:26   ok   [written off] total_assets 198460000000 = liquid 29772000000 + deployed 168688000000 - queue surplus held 0
+16:39:26   ok   [written off] engine value 168688000000 = Tenka adapter value 168688000000
+16:39:28   ok   [written off] Tenka value = idle 0 + in transit 0 + 16868800000 units x unlocked price (168688000000)
+16:39:41   ok   [written off] reserved 0 = sum of claimable 0
+16:39:42   ok   [written off] pending shares 0 = vault custody 0
+16:39:42   ok   [written off] vault USDC 29772000000 = liquid + reserved
+16:39:56   ok   [written off] supply 198480000000 = sum of balances 198480000000
+16:39:56 == phase 6: yield
+16:40:03   ok   SEP-40 lastprice has the step at once
+16:40:03   ok   unlocked price 10000000 still between 10000000 and 10030000
+16:40:04   ok   total assets took 0 of the 506064000 step at once (< 10%)
+16:40:05   ok   only the owner sets unlock_secs
+16:40:12   ok   with unlock_secs 0 the step is fully released
+16:40:13   ok   total assets up by the full step 506064000
+16:40:13   ok   agUSD price rose 9998992 -> 10024489
+16:40:15   ok   [yield] total_assets 198966064000 = liquid 29772000000 + deployed 169194064000 - queue surplus held 0
+16:40:15   ok   [yield] engine value 169194064000 = Tenka adapter value 169194064000
+16:40:17   ok   [yield] Tenka value = idle 0 + in transit 0 + 16868800000 units x unlocked price (169194064000)
+16:40:30   ok   [yield] reserved 0 = sum of claimable 0
+16:40:30   ok   [yield] pending shares 0 = vault custody 0
+16:40:31   ok   [yield] vault USDC 29772000000 = liquid + reserved
+16:40:44   ok   [yield] supply 198480000000 = sum of balances 198480000000
+16:40:44 == phase 7: sync exits within liquidity
+16:40:57   ok   agv-user-1 withdrew 50000000 synchronously
+16:41:12   ok   max_withdraw <= liquidity
+16:41:14   ok   withdraw above liquidity fails
+16:41:16   ok   cannot redeem someone else's shares
+16:41:18   ok   [sync exits] total_assets 198916064000 = liquid 29722000000 + deployed 169194064000 - queue surplus held 0
+16:41:19   ok   [sync exits] engine value 169194064000 = Tenka adapter value 169194064000
+16:41:20   ok   [sync exits] Tenka value = idle 0 + in transit 0 + 16868800000 units x unlocked price (169194064000)
+16:41:34   ok   [sync exits] reserved 0 = sum of claimable 0
+16:41:35   ok   [sync exits] pending shares 0 = vault custody 0
+16:41:35   ok   [sync exits] vault USDC 29722000000 = liquid + reserved
+16:41:50   ok   [sync exits] supply 198430122147 = sum of balances 198430122147
+16:41:50 == phase 8: queue (big exits)
+16:41:51   ok   a request worth under 1 USDC is refused
+16:42:27   ok   a request cannot be cancelled within the default delay (720 ledgers)
+16:42:28   ok   only the owner sets the cancel delay
+16:42:28   ok   cancel delay capped at a day
+16:42:33   ok   lowering the delay does not unlock requests already queued
+16:42:41    queued [('agv-user-1', 0), ('agv-user-8', 1), ('agv-user-4', 2), ('agv-user-7', 3)]
+16:42:41   ok   pending shares = queued shares
+16:42:42   ok   queue owed more than liquidity: sync exits closed
+16:42:43   ok   no allocation while the queue is not covered
+16:42:43   ok   only the owner cancels
+16:44:03   ok   agv-user-7 cancel returned the shares
+16:44:04   ok   cancelled request removed
+16:44:11   ok   requeued request goes to the tail
+16:44:18    processed before unwinding: 0
+16:44:20   ok   [queued] total_assets 198916064000 = liquid 29722000000 + deployed 169194064000 - queue surplus held 0
+16:44:20   ok   [queued] engine value 169194064000 = Tenka adapter value 169194064000
+16:44:22   ok   [queued] Tenka value = idle 0 + in transit 0 + 16868800000 units x unlocked price (169194064000)
+16:44:34   ok   [queued] reserved 0 = sum of claimable 0
+16:44:35   ok   [queued] pending shares 162910122147 = vault custody 162910122147
+16:44:35   ok   [queued] vault USDC 29722000000 = liquid + reserved
+16:44:53   ok   [queued] supply 198430122147 = sum of balances 198430122147
+16:44:53 == phase 9: Tenka redemption through the operator, then process
+16:44:54   ok   redemption paid 5% short refused
+16:44:55   ok   redemption above units held refused
+16:44:56   ok   non-operator cannot settle a redemption
+16:45:02   ok   redeemed units removed
+16:45:03   ok   operator paid 15227.47 USDC into the adapter
+16:45:03   ok   dispatch refused while the queue waits for that USDC
+16:45:05   ok   non-curator cannot deallocate
+16:45:13   ok   deallocate returned the USDC to the vault
+16:45:17   ok   processed 5 queued redemptions
+16:45:19   ok   queue paid strictly in order (processed flags by id: [True, True, True, True])
+16:45:21   ok   [processed] total_assets 35606986062 = liquid 18687579662 + deployed 16919406400 - queue surplus held 0
+16:45:21   ok   [processed] engine value 16919406400 = Tenka adapter value 16919406400
+16:45:23   ok   [processed] Tenka value = idle 0 + in transit 0 + 1686880000 units x unlocked price (16919406400)
+16:45:37   ok   [processed] reserved 163309077938 = sum of claimable 163309077938
+16:45:37   ok   [processed] pending shares 0 = vault custody 0
+16:45:38   ok   [processed] vault USDC 181996657600 = liquid + reserved
+16:45:53   ok   [processed] supply 35520000000 = sum of balances 35520000000
+16:46:04   ok   agv-user-1 claimed 8348.4069 USDC
+16:46:04    agv-user-1: deposited 8333.00, got 8348.4069 (+15.4069)
+16:46:13   ok   agv-user-8 claimed 3972.7051 USDC
+16:46:13    agv-user-8: deposited 3963.00, got 3972.7051 (+9.7051)
+16:46:22   ok   agv-user-4 claimed 2842.9452 USDC
+16:46:22    agv-user-4: deposited 2836.00, got 2842.9452 (+6.9452)
+16:46:34   ok   agv-user-7 claimed 1166.8506 USDC
+16:46:34    agv-user-7: deposited 1164.00, got 1166.8506 (+2.8506)
+16:46:34   ok   queued holders paid
+16:46:35   ok   a second claim has nothing to pay
+16:46:37   ok   [claimed] total_assets 35606986062 = liquid 18687579662 + deployed 16919406400 - queue surplus held 0
+16:46:37   ok   [claimed] engine value 16919406400 = Tenka adapter value 16919406400
+16:46:39   ok   [claimed] Tenka value = idle 0 + in transit 0 + 1686880000 units x unlocked price (16919406400)
+16:46:55   ok   [claimed] reserved 0 = sum of claimable 0
+16:46:56   ok   [claimed] pending shares 0 = vault custody 0
+16:46:57   ok   [claimed] vault USDC 18687579662 = liquid + reserved
+16:47:16   ok   [claimed] supply 35520000000 = sum of balances 35520000000
+16:47:16 == phase 10: pause
+16:47:25   ok   paused: max_deposit = 0
+16:47:28   ok   paused: deposit fails
+16:47:29   ok   paused: request_redeem fails
+16:47:30   ok   paused: process_redeems fails
+16:47:31   ok   paused: dispatch refused
+16:47:32   ok   only owner pauses
+16:47:34   ok   only owner unpauses
+16:47:54   ok   unpaused: deposit works
+16:47:54 == phase 11: stale price freezes valuation
+16:47:56   ok   only the owner sets adapter limits
+16:47:57   ok   only the owner sets the fill-loss budget
+16:47:57   ok   loss budget above 100 bps refused
+16:48:13   ok   stale tkUSD price: deposit refused
+16:48:16   ok   stale tkUSD price: withdraw refused
+16:48:32   ok   limits restored: deposit works
+16:48:37   ok   unlock_secs restored
+16:48:39   ok   [final] total_assets 35626986062 = liquid 18707579662 + deployed 16919406400 - queue surplus held 0
+16:48:39   ok   [final] engine value 16919406400 = Tenka adapter value 16919406400
+16:48:41   ok   [final] Tenka value = idle 0 + in transit 0 + 1686880000 units x unlocked price (16919406400)
+16:48:57   ok   [final] reserved 0 = sum of claimable 0
+16:48:58   ok   [final] pending shares 0 = vault custody 0
+16:48:58   ok   [final] vault USDC 18707579662 = liquid + reserved
+16:49:16   ok   [final] supply 35539951140 = sum of balances 35539951140
+16:49:16 == done: 191 passed, 0 failed
 exit 0
