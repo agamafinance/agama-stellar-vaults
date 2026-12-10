@@ -17,7 +17,7 @@ the current RustSec database (CVSS 4.0 entries) and reports nothing; `cargo audi
 | dos_unexpected_revert_with_storage | 4 | False positives: owner-only (`#[only_owner]` not recognised) and capped at 10 adapters, or a local `Map`/`Vec`. |
 | divide_before_multiply | 2 | Intended: `/ 10 * 10` rounds to CCTP's 6-decimal unit. |
 | front_running | 1 | False positive: `claim` pays an amount fixed at processing. |
-| dynamic_storage | 1 | Real, low: the oracle feed list in instance storage has no cap (owner-only). To cap with `MAX_FEEDS`. |
+| dynamic_storage | 1 | Real, low: the oracle feed list in instance storage has no cap (owner-only). Capped: `MAX_FEEDS = 16`. |
 | dos_unbounded_operation | 1 | False positive: the loop is bounded by the 32-record history. |
 
 ## Supply chain (`cargo audit`, `cargo deny`)

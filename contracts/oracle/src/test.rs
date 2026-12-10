@@ -431,3 +431,16 @@ fn unlock_secs_is_owner_only_and_capped() {
     e.set_auths(&[]);
     assert!(c.try_set_unlock_secs(&tkusd(), &0).is_err());
 }
+
+#[test]
+fn the_feed_list_is_capped() {
+    // Scout dynamic_storage: the list is in instance storage, read every call.
+    let (e, _, _, c) = setup();
+    for _ in 1..crate::MAX_FEEDS {
+        c.add_feed(&Asset::Stellar(Address::generate(&e)), &0, &0);
+    }
+    assert_eq!(c.assets().len(), crate::MAX_FEEDS);
+    assert!(c
+        .try_add_feed(&Asset::Stellar(Address::generate(&e)), &0, &0)
+        .is_err());
+}

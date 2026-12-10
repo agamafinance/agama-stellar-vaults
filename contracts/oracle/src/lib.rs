@@ -46,6 +46,9 @@ const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 const TTL_EXTEND_TO: u32 = 60 * DAY_IN_LEDGERS;
 /// Records kept per feed for `price` / `prices`.
 pub const HISTORY: u32 = 32;
+
+/// Most feeds the oracle carries (Agama uses one).
+pub const MAX_FEEDS: u32 = 16;
 /// Longest unlock the owner can set: 30 days.
 pub const MAX_UNLOCK_SECS: u64 = 30 * 86_400;
 
@@ -71,6 +74,9 @@ pub enum OracleError {
     FeedIsHalted = 4009,
     /// `unlock_secs` above `MAX_UNLOCK_SECS`.
     InvalidUnlock = 4011,
+    /// At most `MAX_FEEDS` feeds: the list sits in instance storage, read on
+    /// every call.
+    TooManyFeeds = 4012,
 }
 
 #[contracttype]
@@ -455,6 +461,9 @@ impl AgamaOracle {
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         let mut assets: Vec<Asset> = e.storage().instance().get(&DataKey::Assets).unwrap();
+        if assets.len() >= MAX_FEEDS {
+            panic_with_error!(e, OracleError::TooManyFeeds);
+        }
         assets.push_back(asset.clone());
         e.storage().instance().set(&DataKey::Assets, &assets);
         bump(e);
