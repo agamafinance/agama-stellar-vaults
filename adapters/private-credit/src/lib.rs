@@ -43,6 +43,9 @@
 //! window and capped at `loss_budget_bps` of the position's value, so fills
 //! repeated at the edge of the band cannot compound into a large loss.
 
+#[cfg(feature = "certora")]
+#[path = "../../../certora/specs/adapter.rs"]
+pub mod certora_spec;
 #[cfg(test)]
 mod test;
 

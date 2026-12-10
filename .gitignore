@@ -3,3 +3,4 @@ target/
 .soroban/
 .stellar/
 .DS_Store
+.certora_internal/

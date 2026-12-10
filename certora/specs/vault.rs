@@ -1,0 +1,365 @@
+//! Certora Sunbeam rules for the agUSD vault (`contracts/vault`).
+//!
+//! Compiled only with `--features certora` (see `certora/justfile`), which
+//! adds this module to the vault crate so the rules can reach crate-private
+//! items (`accounting::Snapshot`, `queue`, `storage`).
+//!
+//! Bounds: every amount is assumed in `[0, MAX_AMOUNT]`, 10^30 stroops
+//! (10^23 USDC), far above any real supply, so the I256 fallback of
+//! `mul_div_with_rounding` is never needed and no rule is vacuous because of
+//! an overflow panic.
+//!
+//! Rules on `Snapshot` model a vault state directly (liquid, deployed,
+//! supply): every entry point takes one `Snapshot` per call and prices every
+//! conversion and limit in that call with it. The queue
+//! rules run the real `queue::request` / `queue::process` / `queue::cancel`;
+//! they read the USDC balance through the token client, which the prover must
+//! model as a function of the (unchanged) ledger state between two reads in
+//! one rule.
+
+use cvlr::asserts::{cvlr_assert, cvlr_assume, cvlr_satisfy};
+use cvlr::nondet::nondet;
+use cvlr_soroban::nondet_address;
+use cvlr_soroban_derive::rule;
+use soroban_sdk::Env;
+use stellar_contract_utils::{math::Rounding, pausable};
+use stellar_tokens::{fungible::total_supply::total_supply, vault::VaultOverrides};
+
+use crate::accounting::{impaired, Snapshot};
+use crate::queue::{self, MAX_CANCEL_DELAY_LEDGERS, MIN_REQUEST_ASSETS};
+use crate::{storage, AgamaVault, AgamaVaultContract};
+
+const MAX_AMOUNT: i128 = 1_000_000_000_000_000_000_000_000_000_000; // 10^30
+
+fn amount() -> i128 {
+    let v: i128 = nondet();
+    cvlr_assume!(v >= 0 && v <= MAX_AMOUNT);
+    v
+}
+
+fn snapshot() -> Snapshot {
+    Snapshot {
+        liquid: amount(),
+        deployed: amount(),
+        supply: amount(),
+    }
+}
+
+// ------------------------------------------------------------ rounding
+
+/// `to_shares(Floor) <= to_shares(Ceil) <= to_shares(Floor) + 1`.
+#[rule]
+pub fn to_shares_floor_le_ceil(e: Env) {
+    let s = snapshot();
+    let a = amount();
+    let lo = s.to_shares(&e, a, Rounding::Floor);
+    let hi = s.to_shares(&e, a, Rounding::Ceil);
+    cvlr_assert!(lo <= hi);
+    cvlr_assert!(hi - lo <= 1);
+}
+
+/// `to_assets(Floor) <= to_assets(Ceil) <= to_assets(Floor) + 1`.
+#[rule]
+pub fn to_assets_floor_le_ceil(e: Env) {
+    let s = snapshot();
+    let sh = amount();
+    let lo = s.to_assets(&e, sh, Rounding::Floor);
+    let hi = s.to_assets(&e, sh, Rounding::Ceil);
+    cvlr_assert!(lo <= hi);
+    cvlr_assert!(hi - lo <= 1);
+}
+
+/// Same state, assets -> shares (floor) -> assets (floor) never grows.
+#[rule]
+pub fn round_trip_assets_never_grows(e: Env) {
+    let s = snapshot();
+    let a = amount();
+    let sh = s.to_shares(&e, a, Rounding::Floor);
+    let back = s.to_assets(&e, sh, Rounding::Floor);
+    cvlr_assert!(back <= a);
+}
+
+/// Same state, shares -> assets (floor) -> shares (floor) never grows.
+#[rule]
+pub fn round_trip_shares_never_grows(e: Env) {
+    let s = snapshot();
+    let sh = amount();
+    let a = s.to_assets(&e, sh, Rounding::Floor);
+    let back = s.to_shares(&e, a, Rounding::Floor);
+    cvlr_assert!(back <= sh);
+}
+
+/// `deposit(a)` then `redeem` of the minted shares returns at most `a`.
+/// The post-deposit state is the one `deposit` leaves: `a` more USDC on the
+/// vault (`liquid + a`) and `shares` more supply.
+#[rule]
+pub fn deposit_then_redeem_never_profits(e: Env) {
+    let s = snapshot();
+    cvlr_assume!(!s.impaired()); // `deposit` panics otherwise
+    let a = amount();
+    cvlr_assume!(a > 0);
+    let shares = s.to_shares(&e, a, Rounding::Floor);
+    cvlr_assume!(shares > 0); // `deposit` panics on zero shares
+    let after = Snapshot {
+        liquid: s.liquid + a,
+        deployed: s.deployed,
+        supply: s.supply + shares,
+    };
+    let out = after.to_assets(&e, shares, Rounding::Floor);
+    cvlr_assert!(out <= a);
+}
+
+/// `mint(shares)` (pays `to_assets(Ceil)`) then `redeem(shares)` returns at
+/// most what was paid.
+#[rule]
+pub fn mint_then_redeem_never_profits(e: Env) {
+    let s = snapshot();
+    cvlr_assume!(!s.impaired());
+    let shares = amount();
+    cvlr_assume!(shares > 0);
+    let paid = s.to_assets(&e, shares, Rounding::Ceil);
+    let after = Snapshot {
+        liquid: s.liquid + paid,
+        deployed: s.deployed,
+        supply: s.supply + shares,
+    };
+    let out = after.to_assets(&e, shares, Rounding::Floor);
+    cvlr_assert!(out <= paid);
+}
+
+/// `withdraw(a)` burns `to_shares(Ceil)`: never fewer shares than the floor
+/// conversion, so a withdrawal never costs less than its fair share.
+#[rule]
+pub fn withdraw_burns_at_least_fair_shares(e: Env) {
+    let s = snapshot();
+    let a = amount();
+    let burned = s.to_shares(&e, a, Rounding::Ceil);
+    let fair = s.to_shares(&e, a, Rounding::Floor);
+    cvlr_assert!(burned >= fair);
+}
+
+// ------------------------------------------------------------ impairment
+
+/// Less assets (same supply) can only keep a vault impaired.
+#[rule]
+pub fn impaired_monotonic_in_total(_e: Env) {
+    let supply = amount();
+    let t1 = amount();
+    let t2 = amount();
+    cvlr_assume!(t1 <= t2);
+    cvlr_assume!(impaired(supply, t2));
+    cvlr_assert!(impaired(supply, t1));
+}
+
+/// More supply (same assets) can only keep a vault impaired.
+#[rule]
+pub fn impaired_monotonic_in_supply(_e: Env) {
+    let total = amount();
+    let s1 = amount();
+    let s2 = amount();
+    cvlr_assume!(s1 <= s2);
+    cvlr_assume!(impaired(s1, total));
+    cvlr_assert!(impaired(s2, total));
+}
+
+/// A positive deposit into a non-impaired vault never makes it impaired.
+#[rule]
+pub fn deposit_never_impairs(e: Env) {
+    let s = snapshot();
+    cvlr_assume!(!s.impaired());
+    let a = amount();
+    let shares = s.to_shares(&e, a, Rounding::Floor);
+    cvlr_assert!(!impaired(s.supply + shares, s.total() + a));
+}
+
+/// Reachability: the vault can be impaired at all (guards vacuity above).
+#[rule]
+pub fn impaired_reachable(_e: Env) {
+    let s = snapshot();
+    cvlr_satisfy!(s.impaired());
+}
+
+// ------------------------------------------------------------ queue
+
+/// `request` refuses anything worth less than `MIN_REQUEST_ASSETS`.
+#[rule]
+pub fn request_refuses_dust(e: Env) {
+    let owner = nondet_address();
+    let shares: i128 = nondet();
+    cvlr_assume!(shares > 0);
+    cvlr_assume!(AgamaVault::convert_to_assets_floor(&e, shares) < MIN_REQUEST_ASSETS);
+    queue::request(&e, &owner, shares);
+    cvlr_assert!(false); // unreachable: request must have panicked
+}
+
+/// `request` adds exactly `shares` to `pending_shares`, and records the
+/// quote (the floor value of the shares when requested) and the ledger.
+#[rule]
+pub fn request_updates_pending(e: Env) {
+    let owner = nondet_address();
+    let shares: i128 = nondet();
+    let before = storage::pending_shares(&e);
+    cvlr_assume!(before >= 0 && before <= MAX_AMOUNT);
+    let quote = AgamaVault::convert_to_assets_floor(&e, shares);
+    let id = queue::request(&e, &owner, shares);
+    let after = storage::pending_shares(&e);
+    cvlr_assert!(shares > 0);
+    cvlr_assert!(after == before + shares);
+    cvlr_assert!(after >= 0);
+    let r = storage::request(&e, id).unwrap();
+    cvlr_assert!(r.shares == shares);
+    cvlr_assert!(r.assets == quote);
+    cvlr_assert!(r.assets >= MIN_REQUEST_ASSETS);
+    cvlr_assert!(r.ledger == e.ledger().sequence());
+}
+
+/// One `process` call never sets aside more USDC than was liquid when it
+/// started, and `liquid_assets` never goes negative.
+#[rule]
+pub fn process_never_pays_more_than_liquid(e: Env) {
+    let max: u32 = nondet();
+    let liquid_before = crate::accounting::liquid_assets(&e);
+    cvlr_assume!(liquid_before >= 0);
+    let reserved_before = storage::reserved_assets(&e);
+    cvlr_assume!(reserved_before >= 0 && reserved_before <= MAX_AMOUNT);
+    queue::process(&e, max);
+    let paid = storage::reserved_assets(&e) - reserved_before;
+    cvlr_assert!(paid >= 0);
+    cvlr_assert!(paid <= liquid_before);
+    cvlr_assert!(crate::accounting::liquid_assets(&e) >= 0);
+}
+
+/// Inductive step for `pending_shares >= 0` on `process`: if pending covers
+/// the head request (the invariant `pending = sum of live requests`, each
+/// positive), it stays non-negative after one step.
+#[rule]
+pub fn process_keeps_pending_nonneg(e: Env) {
+    let (head, _tail) = queue::bounds(&e);
+    let before = storage::pending_shares(&e);
+    if let Some(r) = storage::request(&e, head) {
+        cvlr_assume!(r.shares > 0 && r.shares <= before);
+    }
+    cvlr_assume!(before >= 0);
+    queue::process(&e, 1);
+    cvlr_assert!(storage::pending_shares(&e) >= 0);
+}
+
+/// Inductive step for `pending_shares >= 0` on `cancel`.
+#[rule]
+pub fn cancel_keeps_pending_nonneg(e: Env) {
+    let id: u64 = nondet();
+    let before = storage::pending_shares(&e);
+    cvlr_assume!(before >= 0);
+    if let Some(r) = storage::request(&e, id) {
+        cvlr_assume!(r.shares > 0 && r.shares <= before);
+    }
+    queue::cancel(&e, id);
+    cvlr_assert!(storage::pending_shares(&e) >= 0);
+}
+
+/// A processed request is never paid more than the `assets` quoted when it
+/// was requested, nor more than its shares are worth at processing: the
+/// head entry is paid `min(quote, value now)`, all of it credited to its
+/// owner.
+#[rule]
+pub fn process_pays_at_most_quoted(e: Env) {
+    let (head, tail) = queue::bounds(&e);
+    cvlr_assume!(head < tail);
+    let r = storage::request(&e, head);
+    cvlr_assume!(r.is_some());
+    let r = r.unwrap();
+    let supply = total_supply(&e);
+    cvlr_assume!(r.shares > 0 && r.shares <= supply && supply <= MAX_AMOUNT);
+    cvlr_assume!(r.assets >= 0 && r.assets <= MAX_AMOUNT);
+    let reserved_before = storage::reserved_assets(&e);
+    cvlr_assume!(reserved_before >= 0 && reserved_before <= MAX_AMOUNT);
+    let claim_before = storage::claimable(&e, &r.owner);
+    cvlr_assume!(claim_before >= 0 && claim_before <= MAX_AMOUNT);
+    let now = Snapshot::take(&e);
+    cvlr_assume!(now.liquid >= 0 && now.liquid <= MAX_AMOUNT);
+    cvlr_assume!(now.deployed >= 0 && now.deployed <= MAX_AMOUNT);
+    let worth = now.to_assets(&e, r.shares, Rounding::Floor);
+
+    queue::process(&e, 1);
+
+    let paid = storage::reserved_assets(&e) - reserved_before;
+    cvlr_assert!(paid >= 0);
+    cvlr_assert!(paid <= r.assets);
+    cvlr_assert!(paid <= worth);
+    cvlr_assert!(storage::claimable(&e, &r.owner) - claim_before == paid);
+}
+
+/// Reachability for the rule above: a head request can be paid less than
+/// its quote (a loss after the request reaches queued shares).
+#[rule]
+pub fn process_can_pay_below_quote(e: Env) {
+    let (head, _tail) = queue::bounds(&e);
+    let r = storage::request(&e, head);
+    cvlr_assume!(r.is_some());
+    let r = r.unwrap();
+    cvlr_assume!(r.shares > 0 && r.assets > 0 && r.assets <= MAX_AMOUNT);
+    let reserved_before = storage::reserved_assets(&e);
+    cvlr_assume!(reserved_before >= 0 && reserved_before <= MAX_AMOUNT);
+    queue::process(&e, 1);
+    let paid = storage::reserved_assets(&e) - reserved_before;
+    cvlr_satisfy!(paid > 0 && paid < r.assets);
+}
+
+/// `cancel` is refused while `ledger < requested + cancel_delay`.
+#[rule]
+pub fn cancel_refused_before_delay(e: Env) {
+    let id: u64 = nondet();
+    let r = storage::request(&e, id);
+    cvlr_assume!(r.is_some());
+    let r = r.unwrap();
+    cvlr_assume!(e.ledger().sequence() < r.ledger.saturating_add(storage::cancel_delay(&e)));
+    queue::cancel(&e, id);
+    cvlr_assert!(false); // unreachable: cancel must have panicked
+}
+
+/// Reachability: once the delay has passed, a request can be cancelled.
+#[rule]
+pub fn cancel_possible_after_delay(e: Env) {
+    let id: u64 = nondet();
+    let r = storage::request(&e, id);
+    cvlr_assume!(r.is_some());
+    let r = r.unwrap();
+    cvlr_assume!(r.shares > 0 && r.shares <= storage::pending_shares(&e));
+    queue::cancel(&e, id);
+    cvlr_satisfy!(storage::request(&e, id).is_none());
+}
+
+/// The owner cannot set a cancel delay above one day.
+#[rule]
+pub fn cancel_delay_bounded(e: Env) {
+    let ledgers: u32 = nondet();
+    AgamaVaultContract::set_cancel_delay(&e, ledgers);
+    cvlr_assert!(ledgers <= MAX_CANCEL_DELAY_LEDGERS);
+    cvlr_assert!(storage::cancel_delay(&e) == ledgers);
+}
+
+/// While paused every `max_*` view returns 0 (and does not revert).
+#[rule]
+pub fn max_views_zero_when_paused(e: Env) {
+    cvlr_assume!(pausable::paused(&e));
+    let who = nondet_address();
+    cvlr_assert!(AgamaVault::max_deposit(&e, who.clone()) == 0);
+    cvlr_assert!(AgamaVault::max_mint(&e, who.clone()) == 0);
+    cvlr_assert!(AgamaVault::max_withdraw(&e, who.clone()) == 0);
+    cvlr_assert!(AgamaVault::max_redeem(&e, who) == 0);
+}
+
+/// `max_withdraw` never exceeds the free liquidity of the same snapshot:
+/// queued requests are always served first.
+#[rule]
+pub fn max_withdraw_within_free(e: Env) {
+    cvlr_assume!(!pausable::paused(&e));
+    let who = nondet_address();
+    let s = Snapshot::take(&e);
+    cvlr_assume!(s.liquid >= 0 && s.liquid <= MAX_AMOUNT);
+    cvlr_assume!(s.deployed >= 0 && s.deployed <= MAX_AMOUNT);
+    cvlr_assume!(s.supply >= 0 && s.supply <= MAX_AMOUNT);
+    let max = AgamaVault::max_withdraw(&e, who);
+    cvlr_assert!(max >= 0);
+    cvlr_assert!(max <= s.free(&e));
+}

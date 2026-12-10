@@ -23,6 +23,9 @@
 //! `total_value`, the engine reads the vault's `liquid_assets` (a balance
 //! read) and calls `release`, which does not call the engine.
 
+#[cfg(feature = "certora")]
+#[path = "../../../certora/specs/engine.rs"]
+pub mod certora_spec;
 #[cfg(test)]
 mod test;
 
