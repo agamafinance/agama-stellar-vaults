@@ -57,6 +57,7 @@ pub enum EngineError {
     AdapterCapExceeded = 5008,
     OriginatorCapExceeded = 5009,
     JurisdictionCapExceeded = 5010,
+    RenounceDisabled = 5011,
 }
 
 #[contracttype]
@@ -253,7 +254,14 @@ impl AllocationEngine {
     #[only_owner]
     pub fn remove_adapter(e: &Env, adapter: Address) {
         info(e, &adapter);
-        if StrategyAdapterClient::new(e, &adapter).total_value() != 0 {
+        // Idle USDC (including donations) goes back to the vault first, so a
+        // dust transfer cannot block the removal.
+        let client = StrategyAdapterClient::new(e, &adapter);
+        let idle = client.available();
+        if idle > 0 {
+            client.withdraw(&idle, &vault(e));
+        }
+        if client.total_value() != 0 {
             panic_with_error!(e, EngineError::AdapterNotEmpty);
         }
         let mut list = adapters(e);
@@ -273,6 +281,7 @@ impl AllocationEngine {
     #[when_not_paused]
     pub fn allocate(e: &Env, adapter: Address, amount: i128) {
         require_curator(e);
+        bump(e);
         if amount <= 0 {
             panic_with_error!(e, EngineError::InvalidAmount);
         }
@@ -292,9 +301,11 @@ impl AllocationEngine {
         let liquid = vault_client.liquid_assets();
         let total = liquid + deployed; // unchanged by the move
 
-        // Reserve floor.
+        // Reserve floor, on what stays free for new exits: USDC the queue is
+        // already owed does not count towards it.
         let floor: u32 = get(e, &DataKey::ReserveFloorBps).unwrap_or(0);
-        if (liquid - amount) * BPS < floor as i128 * total {
+        let free = vault_client.free_liquidity_given(&deployed);
+        if (free - amount) * BPS < floor as i128 * total {
             panic_with_error!(e, EngineError::ReserveFloorBreached);
         }
 
@@ -335,6 +346,7 @@ impl AllocationEngine {
     /// while paused.
     pub fn deallocate(e: &Env, adapter: Address, amount: i128) {
         require_curator(e);
+        bump(e);
         if amount <= 0 {
             panic_with_error!(e, EngineError::InvalidAmount);
         }
@@ -390,7 +402,13 @@ impl AllocationEngineView for AllocationEngine {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for AllocationEngine {}
+impl Ownable for AllocationEngine {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        panic_with_error!(e, EngineError::RenounceDisabled);
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl Pausable for AllocationEngine {
