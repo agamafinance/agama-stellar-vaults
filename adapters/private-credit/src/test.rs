@@ -1012,3 +1012,7 @@ fn only_owner_sets_the_loss_budget() {
     s.e.set_auths(&[]);
     s.a.set_loss_budget(&50);
 }
+
+// Property tests (Sunbeam counterparts), sharing this setup.
+#[path = "spec_props.rs"]
+mod spec_props;

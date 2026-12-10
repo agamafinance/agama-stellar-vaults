@@ -27,6 +27,8 @@
 #[path = "../../../certora/specs/engine.rs"]
 pub mod certora_spec;
 #[cfg(test)]
+mod spec_props;
+#[cfg(test)]
 mod test;
 
 use agama_interfaces::{AllocationEngineView, StrategyAdapterClient, VaultLiquidityClient, BPS};

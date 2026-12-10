@@ -36,6 +36,8 @@ pub mod certora_spec;
 #[cfg(test)]
 mod proptests;
 mod queue;
+#[cfg(test)]
+mod spec_props;
 mod storage;
 #[cfg(test)]
 mod test;

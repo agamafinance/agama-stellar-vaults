@@ -34,6 +34,8 @@
 #[path = "../../../certora/specs/oracle.rs"]
 pub mod certora_spec;
 #[cfg(test)]
+mod spec_props;
+#[cfg(test)]
 mod test;
 
 use agama_interfaces::{Asset, PriceData, Sep40Oracle, UnlockedPrice, BPS};
