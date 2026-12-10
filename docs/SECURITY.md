@@ -134,3 +134,24 @@ Every entry point was measured against mainnet's per-transaction limits (protoco
 
 Scope: Agama allocates 100% to Tenka tkUSD. The Etherfuse Stablebond adapter and the CETES feed were removed;
 the engine keeps its multi-adapter interface (caps, up to 10 adapters) for future strategies.
+
+## Sixth pass (known-vulnerability sweep, STRIDE rewrite)
+
+The code was checked against the Stellar Security Portal's database of published Soroban findings, Scout's
+detector list and OpenZeppelin Stellar Contracts' issues and audits (about 45 classes, each marked not
+applicable, handled with a code pointer, or a finding), and the STRIDE model was re-derived for the tkUSD-only
+scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed:
+
+- **Queue minimum bypass** (low): the whole-balance exception let one contract refill a 1-stroop balance and
+  queue it about 30 times per transaction, pushing honest requests back. Every request is now ≥ 1 USDC.
+- **Silent owner settings** (low): curator, reserve floor, caps and oracle feed configuration now emit events.
+- **Zero oracle resolution** (low): refused at construction (both anchors would reset on every push).
+- **Engine swap** (low): replacing a wired engine requires the vault paused, like write-offs.
+- **Relay hides a stale NAV** (medium, keeper): the oracle timestamp is the relay's, so `max_age` could not see a
+  Tenka NAV that stopped updating. The keeper now reads Tenka's NAV log and stops relaying past 14 days.
+- **Loose price bound** (medium, configuration): the TKUSD bound is now 50 bps per one-day window (tkUSD moves
+  about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts.
+
+Open: USDC returning through CCTP lands on the operator's Stellar account before `settle_redemption` pulls it
+(a custody gap; a CCTP mint recipient set to the adapter would close it); a single reporter (no quorum); if
+Circle ever requires a fee on Stellar burns, `dispatch` reverts and the fallback is `set_bridge(None)`.
