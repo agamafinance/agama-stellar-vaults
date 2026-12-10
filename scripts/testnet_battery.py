@@ -230,8 +230,15 @@ def main():
            "--price", cetes, "--timestamp", now)
     lp = view(ORACLE, "lastprice", "--asset", TKUSD)
     check(int(lp["price"]) == tk_price, "SEP-40 lastprice returns the relayed tkUSD price")
+    # A move past the bound halts the feed instead of being recorded.
+    invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
+           "--price", tk_price * 2, "--timestamp", now + 1)
+    check(view(ORACLE, "is_halted", "--asset", TKUSD) is True, "a +100% push halts the tkUSD feed")
+    check(view(ORACLE, "lastprice", "--asset", TKUSD) is None, "a halted feed reads no price")
     check(fails("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
-                "--price", tk_price * 2, "--timestamp", now + 1), "reporter cannot move tkUSD by 100%")
+                "--price", tk_price, "--timestamp", now + 2), "a reporter cannot resume a halted feed")
+    invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price, "--timestamp", now + 3)
+    check(view(ORACLE, "is_halted", "--asset", TKUSD) is False, "the owner resumes it")
     check(fails("agv-curator", ORACLE, "set_price", "--reporter", curator, "--asset", TKUSD,
                 "--price", tk_price, "--timestamp", now + 1), "non-reporter cannot push a price")
 
