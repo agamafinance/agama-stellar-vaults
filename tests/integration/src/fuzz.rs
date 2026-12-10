@@ -439,13 +439,18 @@ impl Snap {
     /// The raw price is readable and young enough for the adapter.
     /// The adapter's value is held at `cash + units x raw` (below the
     /// smoothed one): a negative deferral is outlasting a fall.
+    /// Read from the unlock state, so it also holds while the feed is halted.
     fn raw_capped(&self) -> bool {
-        match (self.unlocked, self.raw) {
-            (Some(u), Some(r)) if self.units > 0 => {
-                val(self.units, u) - self.deferred > val(self.units, r)
+        match &self.unlock {
+            Some(u) if self.units > 0 => {
+                val(self.units, u.at(self.t)) - self.deferred > val(self.units, u.target)
             }
             _ => false,
         }
+    }
+
+    fn target(&self) -> Option<i128> {
+        self.unlock.as_ref().map(|u| u.target)
     }
 
     fn fresh(&self) -> bool {
@@ -1560,7 +1565,10 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
     }
     if pre.raw_capped()
         && matches!(a, A::SetPrice(..) | A::ForcePrice(..))
-        && post.raw.zip(pre.raw).is_some_and(|(p1, p0)| p1 > p0)
+        && post
+            .target()
+            .zip(pre.target())
+            .is_some_and(|(p1, p0)| p1 > p0)
         && std::env::var("FUZZ_STRICT_ALL").is_err()
     {
         fx.exempt = Some(Exempt::Known(
@@ -1572,7 +1580,11 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         // fill differences (a positive one raises the value as it runs off,
         // a negative one lowers it)
         fx.up += unit_time.max(0)
-            + (pre.held - post.held).max(0)
+            // the view reads 0 while the vault cannot be valued (halted
+            // feed): the modelled release counts too
+            + (pre.held - post.held)
+                .max(w.raw_held(pre.t) - w.raw_held(post.t))
+                .max(0)
             + (pre.deferred - post.deferred).max(0)
             + 3;
         // the held surplus can grow back as its cap (a tenth of gross)
