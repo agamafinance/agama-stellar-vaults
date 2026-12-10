@@ -92,7 +92,7 @@ fn setup<'a>() -> S<'a> {
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     let reporter = Address::generate(&e);
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&feed(), &500);
+    oracle.add_feed(&feed(), &500, &0);
     oracle.force_price(&feed(), &PRICE_ONE, &(100 * DAY));
     let cfg = Config {
         engine: engine.clone(),

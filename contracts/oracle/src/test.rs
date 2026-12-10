@@ -25,7 +25,7 @@ fn setup<'a>() -> (Env, Address, Address, AgamaOracleClient<'a>) {
     let c = AgamaOracleClient::new(&e, &id);
     let reporter = Address::generate(&e);
     c.set_reporter(&reporter, &true);
-    c.add_feed(&tkusd(), &200); // 2%
+    c.add_feed(&tkusd(), &200, &0); // 2%, no smoothing
     (e, owner, reporter, c)
 }
 
@@ -113,7 +113,7 @@ fn history_is_a_bounded_ring() {
 fn only_owner_adds_feeds() {
     let (e, _, _, c) = setup();
     e.set_auths(&[]);
-    c.add_feed(&Asset::Other(symbol_short!("X")), &0);
+    c.add_feed(&Asset::Other(symbol_short!("X")), &0, &0);
 }
 
 #[test]
@@ -220,4 +220,214 @@ fn feed_configuration_changes_are_events() {
     let log = std::format!("{:?}", e.events().all().events());
     assert!(log.contains("feed_config_set"));
     assert_eq!(c.feed_config(&tkusd()).max_deviation_bps, 50);
+}
+
+// ---------------------------------------------------------------- unlocking
+
+const WEEK: u64 = 7 * 86_400;
+const T0: u64 = 1_000_000;
+
+/// Feed opened by the owner at `ONE` at `T0`, rises released over a week.
+fn unlocking<'a>() -> (Env, Address, AgamaOracleClient<'a>) {
+    let (e, _, rep, c) = setup();
+    c.set_unlock_secs(&tkusd(), &WEEK);
+    c.force_price(&tkusd(), &ONE, &T0);
+    (e, rep, c)
+}
+
+/// Pushes `price` at ledger time `t`.
+fn push(e: &Env, c: &AgamaOracleClient, rep: &Address, price: i128, t: u64) {
+    e.ledger().set_timestamp(t);
+    c.set_price(rep, &tkusd(), &price, &t);
+}
+
+fn unlocked_at(e: &Env, c: &AgamaOracleClient, t: u64) -> i128 {
+    e.ledger().set_timestamp(t);
+    c.unlocked_price(&tkusd()).unwrap().price
+}
+
+#[test]
+fn a_rise_is_released_linearly_over_unlock_secs() {
+    let (e, rep, c) = unlocking();
+    let step = ONE / 1_000; // +0.1%, tkUSD's weekly NAV step
+    push(&e, &c, &rep, ONE + step, T0 + 10);
+    // the raw SEP-40 reads have the step at once
+    assert_eq!(c.lastprice(&tkusd()).unwrap().price, ONE + step);
+    // the valuation read does not
+    let u = c.unlocked_price(&tkusd()).unwrap();
+    assert_eq!(u.price, ONE);
+    assert_eq!(u.timestamp, T0 + 10, "raw timestamp: max_age still applies");
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK / 4), ONE + step / 4);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK / 2), ONE + step / 2);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK - 1), ONE + step - 1);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE + step);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + 3 * WEEK), ONE + step);
+}
+
+#[test]
+fn a_fall_is_immediate() {
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE * 101 / 100, T0 + 10);
+    let half = unlocked_at(&e, &c, T0 + 10 + WEEK / 2);
+    assert_eq!(half, ONE * 1005 / 1000);
+    // below what is released so far, though above the unlock's base
+    push(&e, &c, &rep, ONE * 1004 / 1000, T0 + 10 + WEEK / 2);
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1004 / 1000);
+    // below the original price
+    push(&e, &c, &rep, ONE * 995 / 1000, T0 + 20 + WEEK / 2);
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 995 / 1000);
+    assert_eq!(unlocked_at(&e, &c, T0 + 3 * WEEK), ONE * 995 / 1000);
+}
+
+#[test]
+fn unlocked_price_is_none_exactly_when_lastprice_is() {
+    let (e, _, rep, c) = setup();
+    c.set_unlock_secs(&tkusd(), &WEEK);
+    // no price yet
+    assert!(c.lastprice(&tkusd()).is_none());
+    assert!(c.unlocked_price(&tkusd()).is_none());
+    // unknown feed
+    let other = Asset::Other(symbol_short!("NOPE"));
+    assert!(c.unlocked_price(&other).is_none());
+    c.force_price(&tkusd(), &ONE, &T0);
+    push(&e, &c, &rep, ONE * 1005 / 1000, T0 + 10);
+    // halted
+    push(&e, &c, &rep, ONE * 2, T0 + 20);
+    assert!(c.is_halted(&tkusd()));
+    assert!(c.lastprice(&tkusd()).is_none());
+    assert!(c.unlocked_price(&tkusd()).is_none());
+    // the halting push was not recorded, nor unlocked
+    e.ledger().set_timestamp(T0 + 30);
+    c.force_price(&tkusd(), &(ONE * 1005 / 1000), &(T0 + 30));
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1005 / 1000);
+}
+
+#[test]
+fn force_price_resets_the_unlock() {
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE * 101 / 100, T0 + 10);
+    e.ledger().set_timestamp(T0 + 100);
+    // owner repricing, up or down, applies at once
+    c.force_price(&tkusd(), &(ONE * 103 / 100), &(T0 + 100));
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 103 / 100);
+    let u = c.unlock_state(&tkusd()).unwrap();
+    assert_eq!((u.base, u.target), (ONE * 103 / 100, ONE * 103 / 100));
+    e.ledger().set_timestamp(T0 + 200);
+    c.force_price(&tkusd(), &(ONE * 90 / 100), &(T0 + 200));
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 90 / 100);
+}
+
+#[test]
+fn chained_pushes_during_an_unlock_never_jump() {
+    let (e, rep, c) = unlocking();
+    // hourly pushes: rises, unchanged refreshes, a dip, rises again
+    let prices = [1001, 1002, 1002, 1002, 1001, 1003, 1003, 1004];
+    let mut t = T0;
+    let mut prev = ONE;
+    for (i, p) in prices.iter().enumerate() {
+        t += 3_600;
+        let price = ONE * p / 1000;
+        e.ledger().set_timestamp(t);
+        let before = c.unlocked_price(&tkusd()).unwrap().price;
+        assert!(
+            before >= prev,
+            "the released price only rises between pushes"
+        );
+        c.set_price(&rep, &tkusd(), &price, &t);
+        let after = c.unlocked_price(&tkusd()).unwrap().price;
+        if price >= before {
+            assert_eq!(after, before, "push {i}: no jump at a rise");
+        } else {
+            assert_eq!(after, price, "push {i}: a fall applies at once");
+        }
+        assert!(after <= price, "never above the raw price");
+        prev = after;
+    }
+    // and it reaches the last price within one unlock of the last change
+    assert_eq!(unlocked_at(&e, &c, t + WEEK), ONE * 1004 / 1000);
+}
+
+#[test]
+fn refreshing_an_unchanged_price_does_not_restart_the_unlock() {
+    // A keeper re-pushes the same price every refresh; that must not restart
+    // the unlock, or it would never complete.
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE * 1002 / 1000, T0 + 10);
+    for k in 1..20u64 {
+        push(&e, &c, &rep, ONE * 1002 / 1000, T0 + 10 + k * 3_600);
+    }
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE * 1002 / 1000);
+}
+
+#[test]
+fn the_bound_and_halt_work_on_raw_prices_as_before() {
+    let (e, rep, c) = unlocking();
+    // +1.5% then another +1.5% within the window: halts, as without
+    // unlocking (the released price barely moved; the bound is on pushes)
+    push(&e, &c, &rep, ONE * 1015 / 1000, T0 + 10);
+    assert!(!c.is_halted(&tkusd()));
+    push(&e, &c, &rep, ONE * 1030 / 1000, T0 + 20);
+    assert!(c.is_halted(&tkusd()));
+    assert!(c.try_set_price(&rep, &tkusd(), &ONE, &(T0 + 30)).is_err());
+    e.ledger().set_timestamp(T0 + 40);
+    c.force_price(&tkusd(), &(ONE * 1015 / 1000), &(T0 + 40));
+    assert!(!c.is_halted(&tkusd()));
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1015 / 1000);
+}
+
+#[test]
+fn zero_unlock_secs_is_the_raw_price() {
+    let (e, _, rep, c) = setup(); // unlock_secs = 0
+    c.force_price(&tkusd(), &ONE, &T0);
+    push(&e, &c, &rep, ONE * 1015 / 1000, T0 + 10);
+    assert_eq!(c.unlocked_price(&tkusd()), c.lastprice(&tkusd()));
+}
+
+#[test]
+fn changing_unlock_secs_continues_from_the_released_price() {
+    let (e, rep, c) = unlocking();
+    let t = T0 + 10;
+    push(&e, &c, &rep, ONE * 1002 / 1000, t);
+    e.ledger().set_timestamp(t + WEEK / 2);
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1001 / 1000);
+    // twice as long from here: no jump, half the rest a week later
+    c.set_unlock_secs(&tkusd(), &(2 * WEEK));
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1001 / 1000);
+    assert_eq!(
+        unlocked_at(&e, &c, t + WEEK / 2 + WEEK),
+        ONE * 10015 / 10000
+    );
+    // zero releases the rest at once
+    c.set_unlock_secs(&tkusd(), &0);
+    let log = std::format!("{:?}", e.events().all().events());
+    assert!(log.contains("feed_config_set"));
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1002 / 1000);
+    assert_eq!(c.feed_config(&tkusd()).unlock_secs, 0);
+}
+
+#[test]
+fn unlock_secs_is_owner_only_and_capped() {
+    let (e, _, _, c) = setup();
+    assert!(c
+        .try_set_unlock_secs(&tkusd(), &(crate::MAX_UNLOCK_SECS + 1))
+        .is_err());
+    assert!(c
+        .try_add_feed(
+            &Asset::Other(symbol_short!("Y")),
+            &50,
+            &(crate::MAX_UNLOCK_SECS + 1)
+        )
+        .is_err());
+    c.add_feed(
+        &Asset::Other(symbol_short!("Y")),
+        &50,
+        &crate::MAX_UNLOCK_SECS,
+    );
+    // each setter leaves the other field alone
+    c.set_unlock_secs(&tkusd(), &WEEK);
+    assert_eq!(c.feed_config(&tkusd()).max_deviation_bps, 200);
+    c.set_max_deviation(&tkusd(), &50);
+    assert_eq!(c.feed_config(&tkusd()).unlock_secs, WEEK);
+    e.set_auths(&[]);
+    assert!(c.try_set_unlock_secs(&tkusd(), &0).is_err());
 }

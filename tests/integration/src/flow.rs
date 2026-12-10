@@ -76,7 +76,7 @@ fn deploy<'a>() -> System<'a> {
     );
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&tkusd(), &500);
+    oracle.add_feed(&tkusd(), &500, &0);
     // A feed's first price comes from the owner; reporters follow.
     oracle.force_price(&tkusd(), &ONE, &(100 * DAY));
 

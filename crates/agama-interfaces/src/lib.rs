@@ -7,6 +7,7 @@
 //!
 //! - [`Sep40Oracle`]: the SEP-40 price feed interface (the one Reflector
 //!   implements). The Agama oracle implements it and the adapters consume it.
+//! - [`UnlockedPrice`]: the Agama oracle's smoothed read, used for valuation.
 //! - [`StrategyAdapter`]: the single interface every pool adapter exposes to
 //!   the Allocation Engine.
 //! - [`AllocationEngineView`]: what the vault reads from the engine.
@@ -42,6 +43,14 @@ pub trait Sep40Oracle {
     fn price(e: Env, asset: Asset, timestamp: u64) -> Option<PriceData>;
     fn prices(e: Env, asset: Asset, records: u32) -> Option<Vec<PriceData>>;
     fn lastprice(e: Env, asset: Asset) -> Option<PriceData>;
+}
+
+/// Agama oracle extension: the last price with its rises released linearly
+/// over the feed's `unlock_secs` (falls apply at once). For valuations that
+/// must not jump on a known NAV step. `None` exactly when `lastprice` is.
+#[contractclient(name = "UnlockedPriceClient")]
+pub trait UnlockedPrice {
+    fn unlocked_price(e: Env, asset: Asset) -> Option<PriceData>;
 }
 
 // ---------------------------------------------------------------- Adapters
