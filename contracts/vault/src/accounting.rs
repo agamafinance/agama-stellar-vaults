@@ -110,6 +110,21 @@ pub fn hold_surplus(e: &Env, amount: i128) {
     storage::set_queue_surplus(e, (total, now, now + (left.max(1) as u64)));
 }
 
+/// Before a deposit or mint: when the cap binds, the stored surplus is cut to
+/// what is held now (same end), so the deposit's own assets cannot raise the
+/// cap and lift the held part back up. Otherwise a deposit of `a` added only
+/// `a/2` to the total while shares were minted at the old price, and the
+/// depositor read as worth half the deposit until the release (Certora
+/// Sunbeam, `deposit_never_impairs`). Nothing is released by the cut: the
+/// held part, and so the share price, is unchanged.
+fn pin_held_surplus(e: &Env, s: &Snapshot) {
+    if let Some((_, _, end)) = storage::queue_surplus(e) {
+        if raw_held_surplus(e) > s.held {
+            storage::set_queue_surplus(e, (s.held, e.ledger().timestamp(), end));
+        }
+    }
+}
+
 impl Snapshot {
     pub fn take(e: &Env) -> Self {
         Self::with_deployed(e, deployed_assets(e))
@@ -270,6 +285,7 @@ impl VaultOverrides for AgamaVault {
         storage::bump_instance(e);
         let snap = Snapshot::take(e);
         check_deposit(e, &snap);
+        pin_held_surplus(e, &snap);
         let shares = snap.to_shares(e, assets, Rounding::Floor);
         if shares == 0 {
             panic_with_error!(e, VaultTokenError::VaultZeroShares);
@@ -298,6 +314,7 @@ impl VaultOverrides for AgamaVault {
         storage::bump_instance(e);
         let snap = Snapshot::take(e);
         check_deposit(e, &snap);
+        pin_held_surplus(e, &snap);
         let assets = snap.to_assets(e, shares, Rounding::Ceil);
         Vault::deposit_internal(e, &receiver, assets, shares, &from, &operator);
         emit_deposit(e, &operator, &from, &receiver, assets, shares);

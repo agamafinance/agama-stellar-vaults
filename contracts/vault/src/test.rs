@@ -720,3 +720,29 @@ fn a_held_surplus_does_not_make_a_solvent_vault_look_written_off() {
     let carol = s.user(USDC);
     s.vault.deposit(&USDC, &carol, &carol, &carol);
 }
+
+#[test]
+fn a_deposit_while_the_surplus_cap_binds_is_worth_what_was_paid() {
+    // Certora Sunbeam `deposit_never_impairs`: with the held surplus capped at
+    // half the gross, a deposit raised the cap, so the held part grew by half
+    // the deposit and the depositor read as worth about half of it.
+    let s = setup();
+    let alice = s.user(990 * USDC);
+    let bob = s.user(10 * USDC);
+    s.deposit(&alice, 990 * USDC);
+    s.deposit(&bob, 10 * USDC);
+    s.engine.pull(&(1_000 * USDC));
+    s.vault.request_redeem(&(990 * USDC), &alice);
+    s.engine.set_value(&(1_100 * USDC));
+    s.return_capital(1_000 * USDC);
+    s.vault.process_redeems(&5);
+    s.engine.set_value(&(85 * USDC)); // the cap binds
+    let bob_before = s.vault.preview_redeem(&s.vault.balance(&bob));
+    let ta0 = s.vault.total_assets();
+    let carol = s.user(100 * USDC);
+    let shares = s.vault.deposit(&(100 * USDC), &carol, &carol, &carol);
+    let ta1 = s.vault.total_assets();
+    assert!((ta1 - ta0 - 100 * USDC).abs() <= 1, "{ta0} -> {ta1}");
+    assert!(s.vault.preview_redeem(&shares) >= 100 * USDC - 2);
+    assert!(s.vault.preview_redeem(&s.vault.balance(&bob)) >= bob_before - 1);
+}
