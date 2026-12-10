@@ -19,15 +19,20 @@
 //! Invariants (see `check`):
 //!
 //! - I1-I4: vault books (USDC >= reserved, claimables, queue custody, supply)
-//! - I5-I7: adapter books, engine = adapter, `total_assets` identity with the
-//!   held queue surplus, adapter value with the deferred fill differences
-//! - I8: loss budget, exact model of the two-window accounting, plus a
-//!   sliding 7-day bound on what fills lose
+//! - I5-I7: adapter books (`available` keeps a positive deferral as cash),
+//!   engine = adapter, `total_assets = gross - min(held surplus, gross/10)`
+//!   with the surplus release modelled (weighted-end merges), adapter value
+//!   `min(cash + units x unlocked - deferred, cash + units x raw)`, deferral
+//!   changes per fill
+//! - I8: loss budget, exact model of the two-window accounting (carried loss
+//!   judged on its own window's base), plus a sliding 7-day bound on what
+//!   fills lose
 //! - I10: no share-price step beyond rounding, up or down, on any single
 //!   action, except value that comes from outside (a donation, a fill above
 //!   the raw price) or goes outside (a fill below it, a price fall), time
 //!   releases, and owner repricing (write-off, hold/release of unbooked
-//!   USDC, forced fall); see `Exempt`
+//!   USDC, forced fall); see `Exempt`. Open findings (PoCs at the end) are
+//!   exempt by default; `FUZZ_STRICT_ALL=1` checks them too
 //! - I9: pro-rata ledger: no user gains more than their holdings' share
 //! - I11: unlocked price <= raw, released no faster than the schedule
 //! - I12: `max_*` never revert, are zero when paused / closed / unvaluable
@@ -76,6 +81,7 @@ const DEV_BPS: i128 = 500;
 const LOSS_WINDOW: u64 = 7 * DAY;
 const MAX_PAID_PER_CALL: u32 = 40;
 const MIN_REQUEST_ASSETS: i128 = 10_000_000;
+const SURPLUS_RELEASE: u64 = 7 * DAY;
 
 // ---------------------------------------------------------------- mock CCTP
 
@@ -318,20 +324,24 @@ fn setup_strategy() -> impl Strategy<Value = Setup> {
 
 // ---------------------------------------------------------------- world
 
-/// The adapter's loss windows, modelled: (start, used, carried, base).
+/// (start, used, carried, base, carried window's base)
+type Windows = (u64, i128, i128, i128, i128);
+
+/// The adapter's loss windows, modelled.
 #[derive(Clone, Copy, Default)]
 struct LossModel {
-    stored: Option<(u64, i128, i128, i128)>,
+    stored: Option<Windows>,
 }
 
 impl LossModel {
-    fn windows(&self, now: u64) -> (u64, i128, i128, i128) {
+    fn windows(&self, now: u64) -> Windows {
         match self.stored {
             Some(w) if now < w.0.saturating_add(LOSS_WINDOW) => w,
-            Some((start, loss, _, _)) if now < start.saturating_add(2 * LOSS_WINDOW) => {
-                (now, 0, loss, 0)
+            // the carried loss keeps its own window's base, one window only
+            Some((start, loss, _, base, _)) if now < start.saturating_add(2 * LOSS_WINDOW) => {
+                (now, 0, loss, 0, base)
             }
-            _ => (now, 0, 0, 0),
+            _ => (now, 0, 0, 0, 0),
         }
     }
 }
@@ -361,6 +371,8 @@ struct W<'a> {
     down_acc: i128,
     jump_skip: Option<&'static str>,
     loss: LossModel,
+    /// queue surplus (amount, start, end), modelled
+    surplus: Option<(i128, u64, u64)>,
     /// (time, loss, budget it was charged against)
     losses: Vec<(u64, i128, i128)>,
     log: Vec<String>,
@@ -381,6 +393,7 @@ struct Snap {
     supply: i128,
     liquid: i128,
     reserved: i128,
+    /// `held_surplus` (0 when the vault cannot be valued)
     held: i128,
     vault_usdc: i128,
     pending: i128,
@@ -414,6 +427,7 @@ struct Snap {
     loss_window: (u64, i128),
     loss_carried: i128,
     loss_base: i128,
+    loss_prev_base: i128,
     loss_bps: u32,
 }
 
@@ -423,6 +437,17 @@ impl Snap {
         self.unlock.as_ref().map(|u| u.at(self.t))
     }
     /// The raw price is readable and young enough for the adapter.
+    /// The adapter's value is held at `cash + units x raw` (below the
+    /// smoothed one): a negative deferral is outlasting a fall.
+    fn raw_capped(&self) -> bool {
+        match (self.unlocked, self.raw) {
+            (Some(u), Some(r)) if self.units > 0 => {
+                val(self.units, u) - self.deferred > val(self.units, r)
+            }
+            _ => false,
+        }
+    }
+
     fn fresh(&self) -> bool {
         matches!(self.raw_ts, Some(ts) if self.t.saturating_sub(ts) <= self.max_age)
     }
@@ -577,6 +602,7 @@ impl<'a> W<'a> {
             down_acc: 0,
             jump_skip: None,
             loss: LossModel::default(),
+            surplus: None,
             losses: Vec::new(),
             log: Vec::new(),
             e,
@@ -585,6 +611,30 @@ impl<'a> W<'a> {
 
     fn now(&self) -> u64 {
         self.e.ledger().timestamp()
+    }
+
+    /// The queue surplus left at `now`, before the vault's cap.
+    fn raw_held(&self, now: u64) -> i128 {
+        match self.surplus {
+            Some((amount, start, end)) if now < end && end > start => {
+                amount * (end - now) as i128 / (end - start) as i128
+            }
+            _ => 0,
+        }
+    }
+
+    /// `hold_surplus`: the merged release ends at the amount-weighted
+    /// average of the remainder's end and a full week for the new part.
+    fn hold_surplus(&mut self, now: u64, amount: i128) {
+        let rem = self.raw_held(now);
+        let rem_left = self.surplus.map_or(0, |s| s.2.saturating_sub(now)) as i128;
+        let total = rem + amount;
+        let left = if total > 0 {
+            (rem * rem_left + amount * SURPLUS_RELEASE as i128) / total
+        } else {
+            0
+        };
+        self.surplus = Some((total, now, now + left.max(1) as u64));
     }
 
     fn snap(&self) -> Snap {
@@ -606,7 +656,7 @@ impl<'a> W<'a> {
             supply: v.total_supply(),
             liquid: v.liquid_assets(),
             reserved: v.reserved_assets(),
-            held: v.held_surplus(),
+            held: ok(v.try_held_surplus()).unwrap_or(0),
             vault_usdc: self.usdc.balance(&v.address),
             pending: v.pending_shares(),
             vault_self: v.balance(&v.address),
@@ -639,6 +689,7 @@ impl<'a> W<'a> {
             loss_window: self.tenka.loss_window(),
             loss_carried: self.tenka.loss_carried(),
             loss_base: self.tenka.loss_base(),
+            loss_prev_base: self.tenka.loss_prev_base(),
             loss_bps: self.tenka.loss_budget_bps(),
         }
     }
@@ -692,7 +743,7 @@ struct FillOk {
     loss: i128,
     gain: i128,
     /// new loss-window state, when a loss is charged
-    charged: Option<((u64, i128, i128, i128), i128)>,
+    charged: Option<(Windows, i128)>,
     /// change of `deferred`
     defer: i128,
 }
@@ -712,7 +763,7 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
     };
     let mut charged = None;
     if loss > 0 {
-        let (start, used, prev, stored_base) = w.loss.windows(pre.t);
+        let (start, used, prev, stored_base, prev_base) = w.loss.windows(pre.t);
         // the adapter's value at the time of the charge: unchanged by the
         // call so far (`receive_redemption` takes the minted USDC back out)
         let now_value = pre.tenka_tv.ok_or(FillErr::NoPrice)?;
@@ -721,11 +772,14 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
         } else {
             now_value.max(stored_base)
         };
-        let budget = base * pre.loss_bps as i128 / BPS;
+        // the carried loss is judged on the larger of this window's base and
+        // its own window's
+        let limit = if prev > 0 { base.max(prev_base) } else { base };
+        let budget = limit * pre.loss_bps as i128 / BPS;
         if prev + used + loss > budget {
             return Err(FillErr::Budget);
         }
-        charged = Some(((start, used + loss, prev, base), budget));
+        charged = Some(((start, used + loss, prev, base, prev_base), budget));
     }
     let unlocked = pre.unlocked.unwrap();
     let gap = val(units, raw) - val(units, unlocked);
@@ -1032,7 +1086,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("deallocate({amount}) -> {r:?}")
         }
         A::Dispatch(x) => {
-            let amount = x.of(pre.available);
+            let amount = x.of(pre.adapter_usdc - pre.unbooked);
             let r = rec("dispatch", w.tenka.try_dispatch(&amount));
             if r.is_some() && pre.paused {
                 return Err(fail(
@@ -1191,7 +1245,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("book_received(units {units}, usdc {usdc}) @ {price} -> {r:?}")
         }
         A::HoldReceived(x) => {
-            let amount = x.of(pre.available);
+            let amount = x.of(pre.adapter_usdc - pre.unbooked);
             let r = rec("hold_received", w.tenka.try_hold_received(&amount));
             if r.is_some() {
                 w.taint("hold_received");
@@ -1499,6 +1553,15 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             "KNOWN F-A: set_unlock_secs releases the locked rise at once",
         ));
     }
+    if pre.raw_capped()
+        && matches!(a, A::SetPrice(..) | A::ForcePrice(..))
+        && post.raw.zip(pre.raw).is_some_and(|(p1, p0)| p1 > p0)
+        && std::env::var("FUZZ_STRICT_ALL").is_err()
+    {
+        fx.exempt = Some(Exempt::Known(
+            "KNOWN F-C: a rise lifts the raw cap and releases the deferral at once",
+        ));
+    }
     if post.t > pre.t {
         // released over time: the unlock, the queue surplus, the deferred
         // fill differences (a positive one raises the value as it runs off,
@@ -1507,11 +1570,18 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             + (pre.held - post.held).max(0)
             + (pre.deferred - post.deferred).max(0)
             + 3;
-        fx.down += (post.deferred - pre.deferred).max(0) + 3;
+        // the held surplus can grow back as its cap (a tenth of gross)
+        // rises with time
+        fx.down += (post.deferred - pre.deferred).max(0) + (post.held - pre.held).max(0) + 3;
     }
-    if unit_delta < 0 {
-        // a price fall applies at once, by design
-        fx.down += -unit_delta + 1;
+    // a price fall applies at once, by design, to the unlocked valuation and
+    // to the raw cap on it
+    let raw_delta = match (&pre.unlock, &post.unlock) {
+        (Some(u0), Some(u1)) => val(pre.units, u1.target) - val(pre.units, u0.target),
+        _ => 0,
+    };
+    if unit_delta < 0 || raw_delta < 0 {
+        fx.down += (-unit_delta).max(-raw_delta) + 1;
     }
     check(w, &pre, &post, &fx)
 }
@@ -1558,9 +1628,94 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             format!("supply {} != sum balances {sb}", s.supply),
         ));
     }
-    // I5 adapter books
-    if s.adapter_usdc != s.available + s.unbooked
-        || s.available < 0
+    // I13 process_redeems against an exact model
+    let mut process_tol = 0;
+    if let Some((max, r)) = fx.processed {
+        let model = pre.ta.filter(|_| !pre.paused).map(|ta| {
+            let mut supply = pre.supply;
+            let mut total = ta;
+            let mut liquid = pre.liquid;
+            let mut done = 0u32;
+            let mut paid = 0u32;
+            let mut surplus = 0i128;
+            let mut credits = vec![0i128; n];
+            if !impaired(supply, total) {
+                let mut id = pre.head;
+                while id < pre.tail && done < max && paid < MAX_PAID_PER_CALL {
+                    let Some((_, req)) = pre.requests.iter().find(|(j, _)| *j == id) else {
+                        id += 1;
+                        done += 1;
+                        continue;
+                    };
+                    let worth = req.shares * (total + 1) / (supply + 1);
+                    let assets = worth.min(req.assets);
+                    if assets > liquid {
+                        break;
+                    }
+                    surplus += worth - assets;
+                    supply -= req.shares;
+                    total -= worth;
+                    liquid -= assets;
+                    if let Some(k) = w.users.iter().position(|x| *x == req.owner) {
+                        credits[k] += assets;
+                    }
+                    paid += 1;
+                    id += 1;
+                    done += 1;
+                }
+            }
+            (done, surplus, credits, paid)
+        });
+        match (model, r) {
+            (None, Some(_)) => {
+                return Err(fail(
+                    w,
+                    "I13 process",
+                    "process_redeems ran while paused or unvaluable".into(),
+                ))
+            }
+            (Some((done, ..)), None) => {
+                return Err(fail(
+                    w,
+                    "I13 process",
+                    format!("process_redeems reverted; model consumes {done}"),
+                ))
+            }
+            (Some((done, surplus, credits, paid)), Some(got)) => {
+                if got != done || s.head != pre.head + done as u64 {
+                    return Err(fail(
+                        w,
+                        "I13 process",
+                        format!(
+                            "consumed {got} (head {} -> {}), model {done}",
+                            pre.head, s.head
+                        ),
+                    ));
+                }
+                for (k, c) in credits.iter().enumerate() {
+                    let d = s.claimable[k] - pre.claimable[k];
+                    if d != *c {
+                        return Err(fail(
+                            w,
+                            "I13 process",
+                            format!("user {k} credited {d}, model {c}"),
+                        ));
+                    }
+                }
+                if surplus > 0 {
+                    w.hold_surplus(s.t, surplus);
+                }
+                obs_max("queue surplus held per process call (stroops)", surplus);
+                process_tol = paid as i128;
+            }
+            (None, None) => {}
+        }
+    }
+    // I5 adapter books: the USDC is idle + unbooked; a positive deferral is
+    // a gain still being released, kept on the adapter as cash
+    let idle = s.adapter_usdc - s.unbooked;
+    if idle < 0
+        || s.available != (idle - s.deferred.max(0)).max(0)
         || s.unbooked < 0
         || s.units < 0
         || s.in_transit < 0
@@ -1569,8 +1724,8 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             w,
             "I5 adapter",
             format!(
-                "usdc {} available {} unbooked {} units {} in_transit {}",
-                s.adapter_usdc, s.available, s.unbooked, s.units, s.in_transit
+                "usdc {} idle {idle} available {} deferred {} unbooked {} units {} in_transit {}",
+                s.adapter_usdc, s.available, s.deferred, s.unbooked, s.units, s.in_transit
             ),
         ));
     }
@@ -1582,11 +1737,10 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             format!("engine {:?} adapter {:?}", s.engine_tv, s.tenka_tv),
         ));
     }
-    // I7 total_assets = liquid + deployed - held surplus; the adapter's
-    // value = idle + in transit + units at the unlocked price - deferred
-    if s.held < 0 {
-        return Err(fail(w, "I7 held", format!("held surplus {}", s.held)));
-    }
+    // I7 total_assets = gross - held surplus, gross = liquid + deployed, the
+    // held surplus = min(the modelled release, gross / 10); the adapter's
+    // value = min(cash + units x unlocked - deferred, cash + units x raw),
+    // cash = idle + in transit
     if let Some(ta) = s.ta {
         let Some(tv) = s.engine_tv else {
             return Err(fail(
@@ -1595,20 +1749,26 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 "total_assets valued but the engine did not".into(),
             ));
         };
-        if ta != (s.liquid + tv - s.held).max(0) {
+        let gross = s.liquid + tv;
+        let raw_held = w.raw_held(s.t);
+        let held = raw_held.min(gross.max(0) / 10);
+        if s.held != held || ta != (gross - held).max(0) {
             return Err(fail(
                 w,
                 "I7 total",
                 format!(
-                    "ta {ta} != liquid {} + deployed {tv} - held {}",
-                    s.liquid, s.held
+                    "ta {ta}, held {} (model raw {} cap {}), liquid {} deployed {tv}",
+                    s.held,
+                    raw_held,
+                    gross / 10,
+                    s.liquid
                 ),
             ));
         }
-        let units_val = match (s.units, s.unlocked) {
-            (0, _) => 0,
-            (u, Some(p)) => val(u, p),
-            (_, None) => {
+        let (unl, raw) = match (s.units, s.unlocked, s.raw) {
+            (0, _, _) => (0, 0),
+            (u, Some(p), Some(r)) => (val(u, p), val(u, r)),
+            _ => {
                 return Err(fail(
                     w,
                     "I7 adapter(model)",
@@ -1616,16 +1776,23 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 ))
             }
         };
-        let expect = s.available + s.in_transit + units_val - s.deferred;
+        let cash = idle + s.in_transit;
+        let expect = (cash + unl - s.deferred).min(cash + raw);
         if tv != expect {
             return Err(fail(
                 w,
                 "I7 adapter(model)",
                 format!(
-                    "adapter value {tv} != idle {} + transit {} + units*unlocked {units_val} - deferred {}",
-                    s.available, s.in_transit, s.deferred
+                    "adapter value {tv} != min(cash {cash} + units*unlocked {unl} - deferred {}, cash + units*raw {raw})",
+                    s.deferred
                 ),
             ));
+        }
+        if unl - s.deferred > raw {
+            obs_max(
+                "raw cap binding: smoothed value above units x raw (stroops)",
+                unl - s.deferred - raw,
+            );
         }
     } else if s.engine_tv.is_some() {
         return Err(fail(
@@ -1634,22 +1801,11 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             "engine valued but total_assets failed".into(),
         ));
     }
-    // I14 with no release running, the units are at the raw price: nothing
-    // may still be added back on top of them (a fall applies at once)
-    if s.ta.is_some() && s.unlock_end <= s.t && s.deferred < 0 {
-        if std::env::var("FUZZ_STRICT_ALL").is_ok() {
-            return Err(fail(
-                w,
-                "I14 lagging fall",
-                format!(
-                    "no release running, yet {} still deferred (added to the value)",
-                    -s.deferred
-                ),
-            ));
-        }
+    let raw_held = w.raw_held(s.t);
+    if raw_held > 0 && s.ta.is_some() && s.held < raw_held {
         obs_max(
-            "KNOWN F-B: value above units x price with no release running (stroops)",
-            -s.deferred,
+            "held surplus cap binding: raw held - held (stroops)",
+            raw_held - s.held,
         );
     }
     // I11 unlocked <= raw; same availability; matches the unlock state
@@ -1748,93 +1904,6 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             ));
         }
     }
-    // I13 process_redeems against an exact model
-    let mut process_tol = 0;
-    if let Some((max, r)) = fx.processed {
-        let model = pre.ta.filter(|_| !pre.paused).map(|ta| {
-            let mut supply = pre.supply;
-            let mut total = ta;
-            let mut liquid = pre.liquid;
-            let mut done = 0u32;
-            let mut paid = 0u32;
-            let mut surplus = 0i128;
-            let mut credits = vec![0i128; n];
-            if !impaired(supply, total) {
-                let mut id = pre.head;
-                while id < pre.tail && done < max && paid < MAX_PAID_PER_CALL {
-                    let Some((_, req)) = pre.requests.iter().find(|(j, _)| *j == id) else {
-                        id += 1;
-                        done += 1;
-                        continue;
-                    };
-                    let worth = req.shares * (total + 1) / (supply + 1);
-                    let assets = worth.min(req.assets);
-                    if assets > liquid {
-                        break;
-                    }
-                    surplus += worth - assets;
-                    supply -= req.shares;
-                    total -= worth;
-                    liquid -= assets;
-                    if let Some(k) = w.users.iter().position(|x| *x == req.owner) {
-                        credits[k] += assets;
-                    }
-                    paid += 1;
-                    id += 1;
-                    done += 1;
-                }
-            }
-            (done, surplus, credits, paid)
-        });
-        match (model, r) {
-            (None, Some(_)) => {
-                return Err(fail(
-                    w,
-                    "I13 process",
-                    "process_redeems ran while paused or unvaluable".into(),
-                ))
-            }
-            (Some((done, ..)), None) => {
-                return Err(fail(
-                    w,
-                    "I13 process",
-                    format!("process_redeems reverted; model consumes {done}"),
-                ))
-            }
-            (Some((done, surplus, credits, paid)), Some(got)) => {
-                if got != done || s.head != pre.head + done as u64 {
-                    return Err(fail(
-                        w,
-                        "I13 process",
-                        format!(
-                            "consumed {got} (head {} -> {}), model {done}",
-                            pre.head, s.head
-                        ),
-                    ));
-                }
-                for (k, c) in credits.iter().enumerate() {
-                    let d = s.claimable[k] - pre.claimable[k];
-                    if d != *c {
-                        return Err(fail(
-                            w,
-                            "I13 process",
-                            format!("user {k} credited {d}, model {c}"),
-                        ));
-                    }
-                }
-                if s.held != pre.held + surplus {
-                    return Err(fail(
-                        w,
-                        "I13 surplus",
-                        format!("held {} -> {}, model surplus {surplus}", pre.held, s.held),
-                    ));
-                }
-                obs_max("queue surplus held per process call (stroops)", surplus);
-                process_tol = paid as i128;
-            }
-            (None, None) => {}
-        }
-    }
     // I8 loss budget: the views match the model; a charged fill fits it
     if let Some(f) = &fx.fill {
         if let Some((st, budget)) = f.charged {
@@ -1859,14 +1928,18 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             ));
         }
     }
-    let (st, used, prev, base) = w.loss.windows(s.t);
-    if s.loss_window != (st, used) || s.loss_carried != prev || s.loss_base != base {
+    let (st, used, prev, base, prev_base) = w.loss.windows(s.t);
+    if s.loss_window != (st, used)
+        || s.loss_carried != prev
+        || s.loss_base != base
+        || s.loss_prev_base != prev_base
+    {
         return Err(fail(
             w,
             "I8 loss-model",
             format!(
-                "views window {:?} carried {} base {}, model ({st}, {used}) {prev} {base}",
-                s.loss_window, s.loss_carried, s.loss_base
+                "views window {:?} carried {} base {} prev base {}, model ({st}, {used}) {prev} {base} {prev_base}",
+                s.loss_window, s.loss_carried, s.loss_base, s.loss_prev_base
             ),
         ));
     }
@@ -2195,8 +2268,8 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
 
 // ---------------------------------------------------------------- open findings
 //
-// PoCs for what the fuzzer found on the ninth-pass contracts. Each asserts
-// the behaviour the contracts document; they fail today, hence `ignore`.
+// PoCs for what the fuzzer found. Each asserts the behaviour the contracts
+// document; they fail on the current code, hence `ignore`.
 // Run: cargo test -p agama-integration-tests open_finding -- --ignored --nocapture
 
 /// F-A: `set_unlock_secs` rebases the running release at the price released
@@ -2235,17 +2308,14 @@ fn open_finding_fa_set_unlock_secs_releases_the_locked_rise_at_once() {
     assert!(profit <= 2, "Mallory profit {profit}");
 }
 
-/// F-B: a subscription filled during a release defers the locked part as a
-/// negative amount (value added back, run off until the release ends). A
-/// fall then applies at once to the units' price and ends the release, but
-/// the negative deferral keeps running off on its own schedule: the adapter
-/// stays valued above `units x price` for up to `unlock_secs`, so a holder
-/// who exits right after the fall is paid part of the loss, and those who
-/// stay absorb it as the deferral runs off. Falls are documented to apply
-/// at once.
+/// Was F-B (found on 1c4120d): a subscription filled during a release
+/// defers the locked part as a negative amount. A fall then ended the
+/// release, but the negative deferral kept running off on its own schedule:
+/// the adapter stayed valued above `units x price` for up to `unlock_secs`,
+/// so a holder exiting right after the fall was paid part of the loss.
+/// The value is now capped at `cash + units x raw`: the fall applies at once.
 #[test]
-#[ignore = "open finding F-B"]
-fn open_finding_fb_a_fall_after_a_deferred_subscription_lags() {
+fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let w = poc_world();
     let (alice, bob) = (w.users[0].clone(), w.users[1].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
@@ -2282,4 +2352,59 @@ fn open_finding_fb_a_fall_after_a_deferred_subscription_lags() {
         (bob_now - bob_later) / USDC
     );
     assert!(excess <= 2, "the fall has not fully reached the valuation");
+    assert!(
+        bob_now - bob_later <= 2,
+        "the value kept falling with no price move"
+    );
+}
+
+/// F-C: after a fall, the raw cap holds the adapter at `cash + units x raw`
+/// while the subscription's negative deferral is still running off. The
+/// next rise lifts the cap at once: `unlocked_price` restarts from the price
+/// released so far (no step there), but the value jumps by
+/// `min(deferral left, units x rise)` in the reporter's push. The push is
+/// public on Ethereum first, so a deposit placed just before it takes a
+/// pro-rata share of a step the unlock exists to prevent.
+#[test]
+#[ignore = "open finding F-C"]
+fn open_finding_fc_a_rise_after_a_capped_fall_releases_the_deferral_at_once() {
+    let w = poc_world();
+    let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
+    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
+    w.tenka.dispatch(&(2_000_000 * USDC));
+    // +0.4% step, a subscription at the raw price during its release
+    let t = w.now() + 600;
+    w.e.ledger().set_timestamp(t);
+    let raw = ONE * 1004 / 1000;
+    w.oracle.set_price(&w.reporter, &tkusd(), &raw, &t);
+    let units = 2_000_000 * USDC * 1_000_000 / raw;
+    w.tenka.confirm_subscription(&val(units, raw), &units);
+    // a day later the NAV falls 1%: the value is capped at units x raw
+    let t = w.now() + DAY;
+    w.e.ledger().set_timestamp(t);
+    w.oracle
+        .set_price(&w.reporter, &tkusd(), &(ONE * 994 / 1000), &t);
+    // a day later the NAV recovers 0.5%; Mallory deposits just before
+    let t = w.now() + DAY;
+    w.e.ledger().set_timestamp(t);
+    let d = 1_000_000 * USDC;
+    w.vault.deposit(&d, &mallory, &mallory, &mallory);
+    let ta0 = w.vault.total_assets();
+    let deferred = w.tenka.deferred();
+    w.oracle
+        .set_price(&w.reporter, &tkusd(), &(ONE * 999 / 1000), &t);
+    let ta1 = w.vault.total_assets();
+    let out = w.vault.max_withdraw(&mallory);
+    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
+    let profit = out + left - d;
+    std::println!(
+        "F-C: deferral left {deferred}; TA {ta0} -> {ta1} (+{} USDC) on one set_price; Mallory profit {profit} stroops ({} USDC) after 0 s",
+        (ta1 - ta0) / USDC,
+        profit / USDC
+    );
+    assert!(ta1 - ta0 <= 2, "a reporter push stepped the share price");
+    assert!(profit <= 2, "Mallory profit {profit}");
 }
