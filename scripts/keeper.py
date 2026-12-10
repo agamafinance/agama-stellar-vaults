@@ -9,12 +9,12 @@ Each round:
    (the per-share price, not the Tenka Oracle's fund-admin NAV) and pushes
    it to the `TKUSD` feed when it changed or when the last push is older
    than `--refresh`.
-2. Stablebond: reads the bond price from Etherfuse's SEP-40 aggregator on
-   Stellar mainnet and pushes it, with Etherfuse's own timestamp, when newer.
-3. Queue: if redemptions are pending, simulates `process_redeems` and sends
+2. Queue: if redemptions are pending, simulates `process_redeems` and sends
    it when at least one request can be processed.
-4. Health: simulates `total_assets`; a failure (stale price, missing feed)
+3. Health: simulates `total_assets`; a failure (stale price, missing feed)
    is reported as an alert.
+4. Storage: once a day, extends every contract instance's TTL (reads do not
+   extend it on-chain; an archived instance costs a restore before use).
 
 A move larger than the feed's deviation bound halts the feed on-chain (the
 vault freezes, claims still pay) until the owner pauses, books any write-off,
@@ -35,8 +35,6 @@ ONE = 10_000_000
 BPS = 10_000
 MAINNET_RPC = "https://mainnet.sorobanrpc.com"
 MAINNET_PASSPHRASE = "Public Global Stellar Network ; September 2015"
-ETHERFUSE_ORACLE = "CAVRP26CWW6IUEXBRA3Q2T2SHBUVBC2DF43M4E23LEZGW5ZEIB62HALS"
-ETHERFUSE_DECIMALS = 14
 SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
 TENKA_MASTER_VAULT = "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab"
 TKUSD = '{"Other":"TKUSD"}'
@@ -63,12 +61,11 @@ class Keeper:
         d = json.load(open(a.deployment))
         self.net = d["network"]
         self.c = d["contracts"]
-        self.bond_feed = json.dumps({"Stellar": d["bond"]}) if "bond" in d else None
-        self.bond_mainnet = a.bond_mainnet
         self.reporter_key = a.reporter
         self.reporter = sh(["stellar", "keys", "address", a.reporter])
         self.caller = a.caller
         self.refresh = a.refresh
+        self.last_ttl = 0.0
 
     def call(self, source, contract, fn, *args, send=True):
         cmd = ["stellar", "contract", "invoke", "--quiet", "--network", self.net, "--source", source,
@@ -125,17 +122,6 @@ class Keeper:
         price = int(res["result"], 16) * 10  # AUSD 6 dp -> 7 dp
         self.push(TKUSD, "tkUSD", price, int(time.time()) - 5)
 
-    def etherfuse(self):
-        if not self.bond_feed:
-            return
-        out = sh(["stellar", "contract", "invoke", "--quiet", "--rpc-url", MAINNET_RPC,
-                  "--network-passphrase", MAINNET_PASSPHRASE, "--source", self.caller,
-                  "--id", ETHERFUSE_ORACLE, "--send", "no", "--", "lastprice",
-                  "--asset", json.dumps({"Stellar": self.bond_mainnet})])
-        p = json.loads(out)
-        price = int(p["price"]) // 10 ** (ETHERFUSE_DECIMALS - 7)
-        self.push(self.bond_feed, "stablebond", price, min(int(p["timestamp"]), int(time.time()) - 5))
-
     def queue(self):
         pending = int(self.view(self.c["vault"], "pending_shares"))
         if pending == 0:
@@ -156,8 +142,17 @@ class Keeper:
         except RuntimeError as e:
             log("ALERT", f"vault valuation failing: {e}")
 
+    def ttl(self):
+        if time.time() - self.last_ttl < 86_400:
+            return
+        for name, cid in self.c.items():
+            sh(["stellar", "contract", "extend", "--network", self.net, "--source", self.caller,
+                "--id", cid, "--ledgers-to-extend", "1036800", "--ttl-ledger-only"])
+            log("INFO", f"ttl: extended {name} instance by 60 days")
+        self.last_ttl = time.time()
+
     def round(self):
-        for step in (self.tenka, self.etherfuse, self.queue, self.health):
+        for step in (self.tenka, self.queue, self.health, self.ttl):
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
@@ -169,8 +164,6 @@ def main():
     ap.add_argument("--deployment", default="deployments/testnet.json")
     ap.add_argument("--reporter", default="agv-reporter")
     ap.add_argument("--caller", default="agv-curator")
-    ap.add_argument("--bond-mainnet", default="CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV",
-                    help="Stablebond SAC on mainnet whose Etherfuse price is relayed (default CETES)")
     ap.add_argument("--refresh", type=int, default=6 * 3600,
                     help="re-push an unchanged price after this many seconds")
     ap.add_argument("--interval", type=int, default=300)
