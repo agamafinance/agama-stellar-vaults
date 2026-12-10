@@ -181,6 +181,12 @@ fn positive(e: &Env, amount: i128) {
     }
 }
 
+/// Bonds held as booked, never more than the adapter really has (an issuer
+/// clawback lowers the balance without telling the adapter).
+fn held(e: &Env, c: &Config) -> i128 {
+    get(e, &DataKey::BondsHeld).min(balance(e, &c.bond))
+}
+
 /// Value of `bonds` in vault-asset units at the oracle price.
 fn bonds_value(e: &Env, c: &Config, bonds: i128) -> i128 {
     if bonds == 0 {
@@ -322,7 +328,7 @@ impl EtherfuseAdapter {
         let c = config(e);
         c.operator.require_auth();
         positive(e, bonds);
-        let held = get(e, &DataKey::BondsHeld);
+        let held = held(e, &c);
         if bonds > held {
             panic_with_error!(e, AdapterError::InsufficientBonds);
         }
@@ -383,7 +389,7 @@ impl EtherfuseAdapter {
 
     /// Bonds held on the adapter, as booked.
     pub fn bonds(e: &Env) -> i128 {
-        get(e, &DataKey::BondsHeld)
+        held(e, &config(e))
     }
 
     /// Books bonds that reached the adapter outside `confirm_purchase` /
@@ -392,7 +398,7 @@ impl EtherfuseAdapter {
     #[only_owner]
     pub fn recognise_bonds(e: &Env, bonds: i128) {
         positive(e, bonds);
-        let held = get(e, &DataKey::BondsHeld);
+        let held = held(e, &config(e));
         if bonds > balance(e, &config(e).bond) - held {
             panic_with_error!(e, AdapterError::NoSurplusBonds);
         }
@@ -409,7 +415,7 @@ impl StrategyAdapter for EtherfuseAdapter {
 
     fn total_value(e: Env) -> i128 {
         let c = config(&e);
-        let bonds = get(&e, &DataKey::BondsHeld) + get(&e, &DataKey::BondsInTransit);
+        let bonds = held(&e, &c) + get(&e, &DataKey::BondsInTransit);
         balance(&e, &c.asset) + get(&e, &DataKey::UsdcInTransit) + bonds_value(&e, &c, bonds)
     }
 

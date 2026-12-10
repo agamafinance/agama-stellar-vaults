@@ -41,9 +41,15 @@ fn setup<'a>() -> S<'a> {
     let usdc = e
         .register_stellar_asset_contract_v2(owner.clone())
         .address();
-    let bond = e
-        .register_stellar_asset_contract_v2(owner.clone())
-        .address();
+    // Stablebonds are classic assets whose issuer may claw back.
+    let bond_sac = e.register_stellar_asset_contract_v2(owner.clone());
+    bond_sac
+        .issuer()
+        .set_flag(soroban_sdk::testutils::IssuerFlags::RevocableFlag);
+    bond_sac
+        .issuer()
+        .set_flag(soroban_sdk::testutils::IssuerFlags::ClawbackEnabledFlag);
+    let bond = bond_sac.address();
     // same shape as Etherfuse's aggregator: base USD, 14 decimals
     let oracle_id = e.register(
         AgamaOracle,
@@ -294,4 +300,21 @@ fn donated_bonds_change_nothing_until_recognised() {
     assert!(s.a.try_recognise_bonds(&18).is_err());
     s.a.recognise_bonds(&17);
     assert_eq!(s.a.bonds(), 17);
+}
+
+#[test]
+fn a_clawback_cannot_leave_phantom_bonds() {
+    // Review case: bonds clawed back by the issuer must not keep their value.
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(621 * USDC));
+    let bonds = 10_000 * BOND;
+    s.mint_bond.mint(&s.operator, &bonds);
+    s.a.confirm_purchase(&(621 * USDC), &bonds);
+    let v = s.a.total_value();
+    s.mint_bond.clawback(&s.a.address, &(bonds / 2));
+    assert_eq!(s.a.bonds(), bonds / 2);
+    assert!(s.a.total_value() < v);
+    // what remains can still be sold
+    s.a.dispatch_bonds(&(bonds / 2));
 }
