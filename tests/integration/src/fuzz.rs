@@ -31,12 +31,12 @@
 //!   action, except value that comes from outside (a donation, a fill above
 //!   the raw price) or goes outside (a fill below it, a price fall), time
 //!   releases, and owner repricing (write-off, hold/release of unbooked
-//!   USDC, forced fall); see `Exempt`. The open finding F-E (PoC at the
-//!   end) is exempt by default; `FUZZ_STRICT_ALL=1` checks it too
+//!   USDC, forced fall); see `Exempt`. Findings F-A to F-E are fixed and
+//!   checked strictly (regressions at the end)
 //! - I9: pro-rata ledger: no user gains more than their holdings' share
 //! - I11: unlocked price <= raw, released no faster than the schedule;
-//!   `set_unlock_secs` never speeds up a running release; every fall below
-//!   the released price is dated (`last_fall`)
+//!   `set_unlock_secs` never speeds up a running release; every drop of the
+//!   target is dated (`last_fall`)
 //! - I12: `max_*` never revert, are zero when paused / closed / unvaluable
 //! - I13: `process_redeems` matches an exact model (FIFO, capped at the
 //!   quote, surplus held)
@@ -1559,9 +1559,9 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
     w.log.push(res);
     let post = w.snap();
     // What time and prices moved in this step (I10 allowances).
-    // I11 a recorded price below what was released is a fall, dated now
+    // I11 a recorded price below the target is a drop, dated now (F-E)
     let fell = match (fx.wrote, &pre.unlock) {
-        (Some(p), Some(u)) => p < u.at(post.t),
+        (Some(p), Some(u)) => p < u.target,
         _ => false,
     };
     let expect_fall = if fell { post.t } else { pre.last_fall };
@@ -1595,19 +1595,6 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         // on, the same push is held to the strict rule.
         fx.up += unit_delta + 1;
         stat("note: unsmoothed rise (unlock_secs 0)".into());
-    }
-    if pre.raw_capped()
-        && fx.wrote.is_some()
-        && post
-            .unlock
-            .as_ref()
-            .zip(pre.unlock.as_ref())
-            .is_some_and(|(u1, u0)| u1.target > u0.target)
-        && std::env::var("FUZZ_STRICT_ALL").is_err()
-    {
-        fx.exempt = Some(Exempt::Known(
-            "KNOWN F-E: a rise lifts the raw cap a retracement left on a deferral",
-        ));
     }
     if post.t > pre.t {
         // released over time: the unlock, the queue surplus, the deferred
@@ -2537,15 +2524,14 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
 // hence `ignore`. Run:
 // cargo test -p agama-integration-tests open_finding -- --ignored --nocapture
 
-/// F-E: a lower push that stays above the price released so far (a partial
-/// retracement of a locked rise) is not a fall in `record_unlock`: no
-/// `last_fall`, so a subscription's negative deferral is not voided. It now
+/// F-E (fixed): a lower push that stays above the price released so far (a
+/// partial retracement of a locked rise) was not a fall in `record_unlock`: no
+/// `last_fall`, so a subscription's negative deferral was not voided. It now
 /// exceeds what the units can still gain, the raw cap binds, and the next
 /// rise lifts it at once: `min(cap gap, units x rise)` in one reporter push,
 /// as in F-C.
 #[test]
-#[ignore = "open finding F-E"]
-fn open_finding_fe_a_rise_after_a_partial_retracement_releases_the_deferral() {
+fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferral() {
     let w = poc_world();
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
@@ -2566,7 +2552,10 @@ fn open_finding_fe_a_rise_after_a_partial_retracement_releases_the_deferral() {
     let fall0 = w.oracle.last_fall(&tkusd());
     w.oracle
         .set_price(&w.reporter, &tkusd(), &(ONE * 1002 / 1000), &t);
-    assert_eq!(w.oracle.last_fall(&tkusd()), fall0, "not dated as a fall");
+    assert!(
+        w.oracle.last_fall(&tkusd()) > fall0,
+        "a target drop is dated"
+    );
     let deferred = w.tenka.deferred();
     // then the NAV is back at +0.5%; Mallory deposits just before the push
     let d = 1_000_000 * USDC;

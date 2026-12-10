@@ -149,7 +149,7 @@ enum DataKey {
     Halted(Asset),
     /// The feed's [`Unlock`] state, read by `unlocked_price`.
     Unlock(Asset),
-    /// Ledger time of the feed's last fall below its released price.
+    /// Ledger time the feed's target last dropped.
     LastFall(Asset),
 }
 
@@ -354,8 +354,10 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
             }
             let end = u.start.saturating_add(u.secs);
             let remaining = end.saturating_sub(now);
-            if price < cur {
-                // a fall below what is released applies at once
+            // Any drop of the target is dated, not only a fall below what is
+            // released: a partial retracement also leaves less to release
+            // than a subscription's deferral assumed (stateful fuzz F-E).
+            if price < u.target {
                 e.storage()
                     .persistent()
                     .set(&DataKey::LastFall(asset.clone()), &now);
@@ -364,6 +366,9 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
                     TTL_THRESHOLD,
                     TTL_EXTEND_TO,
                 );
+            }
+            if price < cur {
+                // a fall below what is released applies at once
                 Unlock {
                     base: price,
                     target: price,

@@ -411,7 +411,10 @@ fn changing_unlock_secs_continues_from_the_released_price() {
     c.set_unlock_secs(&tkusd(), &0);
     let log = std::format!("{:?}", e.events().all().events());
     assert!(log.contains("feed_config_set"));
-    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 10015 / 10000);
+    assert_eq!(
+        c.unlocked_price(&tkusd()).unwrap().price,
+        ONE * 10015 / 10000
+    );
     assert_eq!(c.feed_config(&tkusd()).unlock_secs, 0);
 }
 

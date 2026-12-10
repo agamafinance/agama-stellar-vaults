@@ -54,7 +54,7 @@ pub trait UnlockedPrice {
     /// Ledger time at which the running release ends (`unlocked_price`
     /// reaches `lastprice`); at or before now when none is running.
     fn unlock_end(e: Env, asset: Asset) -> u64;
-    /// Ledger time of the last fall below the released price (0 if none).
+    /// Ledger time the feed's target last dropped (0 if never).
     fn last_fall(e: Env, asset: Asset) -> u64;
 }
 
