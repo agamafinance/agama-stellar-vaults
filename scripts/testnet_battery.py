@@ -198,7 +198,9 @@ def invariants(users, tag):
     liquid = num(view(VAULT, "liquid_assets"))
     deployed = num(view(ENGINE, "total_value"))
     total = num(view(VAULT, "total_assets"))
-    check(total == liquid + deployed, f"[{tag}] total_assets {total} = liquid {liquid} + deployed {deployed}")
+    held = num(view(VAULT, "held_surplus"))
+    check(total == max(liquid + deployed - held, 0),
+          f"[{tag}] total_assets {total} = liquid {liquid} + deployed {deployed} - queue surplus held {held}")
     # one adapter: the engine's value is Tenka's, and Tenka's is its three buckets
     tv = num(view(TENKA, "total_value"))
     check(deployed == tv, f"[{tag}] engine value {deployed} = Tenka adapter value {tv}")
