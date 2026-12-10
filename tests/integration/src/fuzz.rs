@@ -440,17 +440,6 @@ impl Snap {
         self.unlock.as_ref().map(|u| u.at(self.t))
     }
     /// The raw price is readable and young enough for the adapter.
-    /// The adapter's value is held at `cash + units x raw` (below the
-    /// smoothed one), read from the unlock state so it holds while halted.
-    fn raw_capped(&self) -> bool {
-        match &self.unlock {
-            Some(u) if self.units > 0 => {
-                val(self.units, u.at(self.t)) - self.deferred > val(self.units, u.target)
-            }
-            _ => false,
-        }
-    }
-
     fn fresh(&self) -> bool {
         matches!(self.raw_ts, Some(ts) if self.t.saturating_sub(ts) <= self.max_age)
     }
