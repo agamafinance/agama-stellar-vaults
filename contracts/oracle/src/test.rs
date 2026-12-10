@@ -4,7 +4,7 @@ extern crate std;
 use agama_interfaces::{Asset, PriceData, Sep40OracleClient};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events as _, Ledger},
     Address, Env,
 };
 
@@ -198,4 +198,26 @@ fn a_move_across_a_window_boundary_is_bounded_once() {
     c.set_price(&rep, &tkusd(), &(ONE * 102 / 100), &(t0 + 86_399));
     e.ledger().set_timestamp(t0 + 86_401);
     assert!(halts(&c, &rep, ONE * 102 * 102 / 10_000, t0 + 86_401));
+}
+
+#[test]
+fn a_zero_resolution_is_refused() {
+    // Audit case: at 0 both anchors reset on every push, so the bound no
+    // longer limits a walk.
+    let e = Env::default();
+    let owner = Address::generate(&e);
+    let usdc = Address::generate(&e);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        e.register(AgamaOracle, (owner, Asset::Stellar(usdc), 7u32, 0u32))
+    }));
+    assert!(r.is_err());
+}
+
+#[test]
+fn feed_configuration_changes_are_events() {
+    let (e, _, _, c) = setup();
+    c.set_max_deviation(&tkusd(), &50);
+    let log = std::format!("{:?}", e.events().all().events());
+    assert!(log.contains("feed_config_set"));
+    assert_eq!(c.feed_config(&tkusd()).max_deviation_bps, 50);
 }

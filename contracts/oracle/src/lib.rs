@@ -53,6 +53,9 @@ pub enum OracleError {
     DeviationTooLarge = 4005,
     FeedExists = 4006,
     RenounceDisabled = 4007,
+    /// `resolution` must be positive: at 0 both anchors reset on every push
+    /// and the deviation bound no longer limits a walk.
+    InvalidResolution = 4010,
     /// A feed's first price is set by the owner (`force_price`).
     NoAnchor = 4008,
     /// The feed is halted; only the owner's `force_price` resumes it.
@@ -101,6 +104,14 @@ pub struct FeedHalted {
     pub last: i128,
     pub reported: i128,
     pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedConfigSet {
+    #[topic]
+    pub asset: Asset,
+    pub max_deviation_bps: u32,
 }
 
 #[contractevent]
@@ -308,6 +319,9 @@ impl AgamaOracle {
     /// `resolution` the window, in seconds, over which a feed's
     /// `max_deviation_bps` bounds the cumulative move (outside `force_price`).
     pub fn __constructor(e: &Env, owner: Address, base: Asset, decimals: u32, resolution: u32) {
+        if resolution == 0 {
+            panic_with_error!(e, OracleError::InvalidResolution);
+        }
         ownable::set_owner(e, &owner);
         let i = e.storage().instance();
         i.set(&DataKey::Base, &base);
@@ -329,18 +343,31 @@ impl AgamaOracle {
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         let mut assets: Vec<Asset> = e.storage().instance().get(&DataKey::Assets).unwrap();
-        assets.push_back(asset);
+        assets.push_back(asset.clone());
         e.storage().instance().set(&DataKey::Assets, &assets);
         bump(e);
+        FeedConfigSet {
+            asset,
+            max_deviation_bps,
+        }
+        .publish(e);
     }
 
     #[only_owner]
     pub fn set_max_deviation(e: &Env, asset: Asset, max_deviation_bps: u32) {
         feed(e, &asset);
-        let key = DataKey::Feed(asset);
+        let key = DataKey::Feed(asset.clone());
         e.storage()
             .persistent()
             .set(&key, &FeedConfig { max_deviation_bps });
+        e.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        FeedConfigSet {
+            asset,
+            max_deviation_bps,
+        }
+        .publish(e);
     }
 
     pub fn feed_config(e: &Env, asset: Asset) -> FeedConfig {
