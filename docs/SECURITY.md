@@ -9,12 +9,15 @@
 4. No capital leaves the vault beyond free liquidity (liquid USDC minus the current value of `pending_shares`).
 5. Synchronous exits never exceed free liquidity, and are zero while paused.
 6. A `process_redeems(max)` call reads at most `max` queue entries, cancelled or not, and always saves the head.
-   Nothing is processed while `total_assets` is zero with shares outstanding.
+   Nothing is processed, and nothing deposited, while the share price is below 1% of par (`IMPAIRED_PRICE_DEN`):
+   a bare zero test was reopened by donating one stroop. A real write-down is done with the vault paused, and
+   unpaused once the recovery is valued.
 7. After every `allocate`: free liquidity (liquid USDC minus what the queue is owed) ≥ floor, and each adapter /
    originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
    push an adapter's share above its cap without any allocation; the curator rebalances, nothing is forced.
 8. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
-9. A queued request is worth at least 1 USDC, unless it is the holder's whole balance.
+9. A queued request is worth at least 1 USDC, unless it is the holder's whole balance. This raises the cost of
+   queue spam (one account and one transaction per dust entry), it does not forbid it.
 10. Tenka `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
 
 ## Trust assumptions
@@ -65,14 +68,18 @@ fuzzing harness. Fixed, each with a regression test:
 - **Dust request blocking Tenka** (medium): any pending request, however small, blocked every `dispatch`. The adapter
   now holds back only the queue's shortfall (`queue_shortfall_given`, summed without re-entry).
 - **Dust bonds** (medium): bonds sent to the Etherfuse adapter by anyone changed its value and could make an empty
-  adapter depend on a stale price (freezing the vault). Held bonds are now an internal count; the owner can
-  `recognise_bonds` a real surplus.
-- **Oracle window boundary** (low): a reporter could move a price twice the bound in two seconds across a window
-  boundary. A push is now bounded against both the current and the previous window's anchor.
+  adapter depend on a stale price (freezing the vault). Held bonds are now an internal count, capped by the real
+  balance (an issuer clawback lowers it); the owner can `recognise_bonds` a real surplus. Bonds returned by plain
+  transfer are not counted until recognised, so check `bonds` against the balance before `remove_adapter`.
+- **Oracle window boundary** (low): a reporter could move a price 2x the bound upward across a window boundary
+  (3x peak to trough). A push is now bounded against both the current and the previous window's anchor: any
+  price is within `max_deviation_bps` of both, so the swing between two prices is at most 2x the bound, never a
+  compounding walk. Legitimate drift must stay under the bound over about 3 windows (tkUSD: ~0.1% vs 5%).
 - **Oracle first price** (low): a reporter could open a feed at any price. The first price is the owner's
   (`force_price`).
-- **CCTP fee** (low): `in_transit` is booked net of `max_fee`; the bridge fee may not exceed `max_slippage_bps`, and
-  finality must be 1000 or 2000.
+- **CCTP fee** (low): the bridge fee is now 0 (`MAX_BRIDGE_FEE_BPS = 0`, Stellar burns are attested at standard
+  finality without a fee). A fee booked net would make the price dip at dispatch and jump back at subscription, a
+  window a depositor could time. Finality must be 1000 or 2000.
 - **Reserve floor** (low): computed on free liquidity, not on USDC already owed to the queue.
 - **Dust blocking `remove_adapter`** (low): idle USDC is swept back to the vault before the emptiness check.
 - **Queue spam** (low): 1 USDC minimum per request (whole balance excepted); a processing call values the vault once.
