@@ -81,6 +81,43 @@ enum DataKey {
     JurisdictionCap(Symbol),
 }
 
+/// Every owner setting change is an event, so monitoring sees it.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CuratorSet {
+    pub curator: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveFloorSet {
+    pub bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdapterCapSet {
+    #[topic]
+    pub adapter: Address,
+    pub cap_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OriginatorCapSet {
+    #[topic]
+    pub originator: Symbol,
+    pub cap_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JurisdictionCapSet {
+    #[topic]
+    pub jurisdiction: Symbol,
+    pub cap_bps: u32,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Allocated {
@@ -190,12 +227,14 @@ impl AllocationEngine {
     #[only_owner]
     pub fn set_curator(e: &Env, curator: Address) {
         set(e, &DataKey::Curator, &curator);
+        CuratorSet { curator }.publish(e);
     }
 
     #[only_owner]
     pub fn set_reserve_floor(e: &Env, bps: u32) {
         check_bps(e, bps);
         set(e, &DataKey::ReserveFloorBps, &bps);
+        ReserveFloorSet { bps }.publish(e);
     }
 
     #[only_owner]
@@ -235,19 +274,30 @@ impl AllocationEngine {
         check_bps(e, cap_bps);
         let mut i = info(e, &adapter);
         i.cap_bps = cap_bps;
-        set(e, &DataKey::Adapter(adapter), &i);
+        set(e, &DataKey::Adapter(adapter.clone()), &i);
+        AdapterCapSet { adapter, cap_bps }.publish(e);
     }
 
     #[only_owner]
     pub fn set_originator_cap(e: &Env, originator: Symbol, cap_bps: u32) {
         check_bps(e, cap_bps);
-        set(e, &DataKey::OriginatorCap(originator), &cap_bps);
+        set(e, &DataKey::OriginatorCap(originator.clone()), &cap_bps);
+        OriginatorCapSet {
+            originator,
+            cap_bps,
+        }
+        .publish(e);
     }
 
     #[only_owner]
     pub fn set_jurisdiction_cap(e: &Env, jurisdiction: Symbol, cap_bps: u32) {
         check_bps(e, cap_bps);
-        set(e, &DataKey::JurisdictionCap(jurisdiction), &cap_bps);
+        set(e, &DataKey::JurisdictionCap(jurisdiction.clone()), &cap_bps);
+        JurisdictionCapSet {
+            jurisdiction,
+            cap_bps,
+        }
+        .publish(e);
     }
 
     /// Removes an adapter holding nothing.

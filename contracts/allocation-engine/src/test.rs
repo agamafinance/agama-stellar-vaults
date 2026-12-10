@@ -4,7 +4,7 @@ extern crate std;
 use agama_interfaces::{StrategyAdapter, VaultLiquidity};
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    testutils::Address as _,
+    testutils::{Address as _, Events as _},
     token::{StellarAssetClient, TokenClient},
     Address, Env, Symbol,
 };
@@ -286,4 +286,17 @@ fn only_curator_allocates() {
     let a = s.adapter(symbol_short!("A"), symbol_short!("X"), 10_000);
     s.e.set_auths(&[]);
     s.engine.allocate(&a, &1);
+}
+
+#[test]
+fn owner_settings_are_events() {
+    // Audit case: a stolen owner key lowering the floor or swapping the
+    // curator must show up in event monitoring.
+    let s = setup(100 * USDC);
+    s.engine.set_reserve_floor(&0);
+    let log = std::format!("{:?}", s.e.events().all().events());
+    assert!(log.contains("reserve_floor_set"));
+    s.engine.set_curator(&Address::generate(&s.e));
+    let log = std::format!("{:?}", s.e.events().all().events());
+    assert!(log.contains("curator_set"));
 }
