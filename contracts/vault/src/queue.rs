@@ -71,7 +71,9 @@ pub struct Claimed {
 }
 
 /// Smallest request the queue takes (1 USDC, 7 decimals), so dust cannot
-/// fill it: every entry costs a full valuation to process.
+/// fill it. No exception for a whole small balance: a contract can refill a
+/// 1-stroop balance and queue it again many times in one transaction. Smaller
+/// positions leave through `redeem` / `withdraw` or the agUSD/USDC pool.
 pub const MIN_REQUEST_ASSETS: i128 = 10_000_000;
 
 /// Most requests one `process_redeems` call pays. Each paid request emits
@@ -83,9 +85,7 @@ pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
     if shares <= 0 {
         panic_with_error!(e, VaultError::InvalidAmount);
     }
-    if shares < Base::balance(e, owner)
-        && AgamaVault::convert_to_assets_floor(e, shares) < MIN_REQUEST_ASSETS
-    {
+    if AgamaVault::convert_to_assets_floor(e, shares) < MIN_REQUEST_ASSETS {
         panic_with_error!(e, VaultError::RequestTooSmall);
     }
     let vault = e.current_contract_address();

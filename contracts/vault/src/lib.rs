@@ -65,8 +65,7 @@ pub enum VaultError {
     NoAssets = 3006,
     /// Ownership cannot be renounced: pause, engine and recovery need an owner.
     RenounceDisabled = 3007,
-    /// A queued request must be worth at least `MIN_REQUEST_ASSETS`, unless it
-    /// is the holder's whole balance.
+    /// A queued request must be worth at least `MIN_REQUEST_ASSETS`.
     RequestTooSmall = 3008,
 }
 

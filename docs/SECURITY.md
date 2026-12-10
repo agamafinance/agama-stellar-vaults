@@ -16,8 +16,8 @@
    originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
    push an adapter's share above its cap without any allocation; the curator rebalances, nothing is forced.
 8. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
-9. A queued request is worth at least 1 USDC, unless it is the holder's whole balance. This raises the cost of
-   queue spam (one account and one transaction per dust entry), it does not forbid it.
+9. A queued request is worth at least 1 USDC, with no exception: queue spam costs 1 USDC of locked value per
+   entry. Positions under 1 USDC leave through `redeem` / `withdraw` or the agUSD/USDC pool.
 10. Tenka `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
 
 ## Trust assumptions

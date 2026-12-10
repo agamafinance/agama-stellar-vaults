@@ -456,7 +456,7 @@ fn deposits_close_after_a_total_write_down() {
 }
 
 #[test]
-fn the_queue_refuses_dust_unless_it_is_the_whole_position() {
+fn the_queue_refuses_dust_even_as_a_whole_position() {
     let s = setup();
     let alice = s.user(100 * USDC);
     let bob = s.user(100 * USDC);
@@ -465,8 +465,12 @@ fn the_queue_refuses_dust_unless_it_is_the_whole_position() {
     // below 1 USDC: refused (every entry costs a full valuation to process)
     assert!(s.vault.try_request_redeem(&(USDC - 1), &alice).is_err());
     s.vault.request_redeem(&USDC, &alice);
-    // a position smaller than the minimum can still leave whole
-    s.vault.request_redeem(&(USDC / 2), &bob);
+    // Audit case: the whole-balance exception let one contract refill a
+    // 1-stroop balance and queue it ~30 times per transaction.
+    assert!(s.vault.try_request_redeem(&(USDC / 2), &bob).is_err());
+    assert!(s.vault.try_request_redeem(&1, &bob).is_err());
+    // a small position still leaves synchronously
+    s.vault.redeem(&(USDC / 2), &bob, &bob, &bob);
 }
 
 #[test]
