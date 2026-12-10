@@ -407,11 +407,11 @@ fn changing_unlock_secs_continues_from_the_released_price() {
         unlocked_at(&e, &c, t + WEEK / 2 + WEEK),
         ONE * 10015 / 10000
     );
-    // zero releases the rest at once
+    // zero applies to later rises: the running release keeps its pace
     c.set_unlock_secs(&tkusd(), &0);
     let log = std::format!("{:?}", e.events().all().events());
     assert!(log.contains("feed_config_set"));
-    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1002 / 1000);
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 10015 / 10000);
     assert_eq!(c.feed_config(&tkusd()).unlock_secs, 0);
 }
 
@@ -512,4 +512,27 @@ fn chained_small_rises_near_the_end_do_not_release_fast() {
     assert!(out < ONE + step + (p - ONE - step) / 100, "{out} of {p}");
     // a week later all of it is
     assert_eq!(unlocked_at(&e, &c, t + 50 + WEEK), p);
+}
+
+#[test]
+fn lowering_unlock_secs_never_speeds_up_a_running_release() {
+    // Stateful fuzz F-A: set_unlock_secs(0) during a release put the locked
+    // rise into valuations at once.
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE * 1004 / 1000, T0 + 10);
+    e.ledger().set_timestamp(T0 + 10 + WEEK / 2);
+    let mid = c.unlocked_price(&tkusd()).unwrap().price;
+    c.set_unlock_secs(&tkusd(), &0);
+    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, mid);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE * 1004 / 1000);
+}
+
+#[test]
+fn a_fall_is_dated() {
+    let (e, rep, c) = unlocking();
+    assert_eq!(c.last_fall(&tkusd()), 0);
+    push(&e, &c, &rep, ONE * 1002 / 1000, T0 + 10);
+    assert_eq!(c.last_fall(&tkusd()), 0);
+    push(&e, &c, &rep, ONE * 999 / 1000, T0 + 20);
+    assert_eq!(c.last_fall(&tkusd()), T0 + 20);
 }

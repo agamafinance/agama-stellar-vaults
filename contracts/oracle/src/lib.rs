@@ -149,6 +149,8 @@ enum DataKey {
     Halted(Asset),
     /// The feed's [`Unlock`] state, read by `unlocked_price`.
     Unlock(Asset),
+    /// Ledger time of the feed's last fall below its released price.
+    LastFall(Asset),
 }
 
 #[contractevent]
@@ -354,6 +356,14 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
             let remaining = end.saturating_sub(now);
             if price < cur {
                 // a fall below what is released applies at once
+                e.storage()
+                    .persistent()
+                    .set(&DataKey::LastFall(asset.clone()), &now);
+                e.storage().persistent().extend_ttl(
+                    &DataKey::LastFall(asset.clone()),
+                    TTL_THRESHOLD,
+                    TTL_EXTEND_TO,
+                );
                 Unlock {
                     base: price,
                     target: price,
@@ -548,6 +558,11 @@ impl AgamaOracle {
         cfg.unlock_secs = unlock_secs;
         if let Some(u) = unlock_state(e, &asset) {
             let now = e.ledger().timestamp();
+            // A running release never speeds up: lowering the setting (to 0
+            // included) applies to later rises only, or the locked part would
+            // reach valuations at once (stateful fuzz F-A). Raising it slows
+            // the running release down.
+            let remaining = u.start.saturating_add(u.secs).saturating_sub(now);
             set_unlock_state(
                 e,
                 &asset,
@@ -555,7 +570,7 @@ impl AgamaOracle {
                     base: u.at(now),
                     target: u.target,
                     start: now,
-                    secs: unlock_secs,
+                    secs: unlock_secs.max(remaining),
                 },
             );
         }
@@ -694,6 +709,13 @@ impl UnlockedPrice for AgamaOracle {
             price,
             timestamp: raw.timestamp,
         })
+    }
+
+    fn last_fall(e: Env, asset: Asset) -> u64 {
+        e.storage()
+            .persistent()
+            .get(&DataKey::LastFall(asset))
+            .unwrap_or(0)
     }
 
     fn unlock_end(e: Env, asset: Asset) -> u64 {
