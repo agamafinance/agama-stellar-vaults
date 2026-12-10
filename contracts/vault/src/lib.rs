@@ -67,6 +67,8 @@ pub enum VaultError {
     RenounceDisabled = 3007,
     /// A queued request must be worth at least `MIN_REQUEST_ASSETS`.
     RequestTooSmall = 3008,
+    /// Replacing a wired engine changes `total_assets` at once: pause first.
+    VaultNotPaused = 3009,
 }
 
 #[contractevent]
@@ -101,9 +103,14 @@ impl AgamaVaultContract {
     // ------------------------------------------------------------ admin
 
     /// Sets the Allocation Engine. It is the only address allowed to call
-    /// `release`, and its `total_value()` is part of `total_assets`.
+    /// `release`, and its `total_value()` is part of `total_assets`, so
+    /// replacing one moves the share price at once: allowed only while paused
+    /// (the first wiring excepted).
     #[only_owner]
     pub fn set_engine(e: &Env, engine: Address) {
+        if storage::engine(e).is_some() && !pausable::paused(e) {
+            soroban_sdk::panic_with_error!(e, VaultError::VaultNotPaused);
+        }
         storage::set_engine(e, &engine);
         EngineSet { engine }.publish(e);
     }

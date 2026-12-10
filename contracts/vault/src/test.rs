@@ -555,3 +555,14 @@ fn one_call_pays_at_most_forty_requests() {
     assert_eq!(s.vault.process_redeems(&100), 40);
     assert_eq!(s.vault.process_redeems(&100), 5);
 }
+
+#[test]
+fn replacing_the_engine_needs_a_pause() {
+    // Audit case: a new engine changes total_assets in one call.
+    let s = setup();
+    let other = Address::generate(&s.e);
+    assert!(s.vault.try_set_engine(&other).is_err());
+    s.vault.pause(&s.owner);
+    s.vault.set_engine(&other);
+    assert_eq!(s.vault.engine(), Some(other));
+}
