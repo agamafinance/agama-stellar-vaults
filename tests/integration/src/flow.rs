@@ -1,7 +1,6 @@
 extern crate std;
 
 use agama_allocation_engine::{AllocationEngine, AllocationEngineClient};
-use agama_etherfuse_adapter::{Config as EfConfig, EtherfuseAdapter, EtherfuseAdapterClient};
 use agama_interfaces::Asset;
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use agama_private_credit_adapter::{
@@ -30,10 +29,7 @@ struct System<'a> {
     vault: AgamaVaultContractClient<'a>,
     engine: AllocationEngineClient<'a>,
     oracle: AgamaOracleClient<'a>,
-    bond: Address,
-    mint_bond: StellarAssetClient<'a>,
     tenka: PrivateCreditAdapterClient<'a>,
-    bonds: EtherfuseAdapterClient<'a>,
 }
 
 fn tkusd() -> Asset {
@@ -78,17 +74,11 @@ fn deploy<'a>() -> System<'a> {
             DAY as u32,
         ),
     );
-    let bond_id = e
-        .register_stellar_asset_contract_v2(owner.clone())
-        .address();
-
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&tkusd(), &500);
-    oracle.add_feed(&Asset::Stellar(bond_id.clone()), &0);
     // A feed's first price comes from the owner; reporters follow.
     oracle.force_price(&tkusd(), &ONE, &(100 * DAY));
-    oracle.force_price(&Asset::Stellar(bond_id.clone()), &ONE, &(100 * DAY));
 
     let tenka_id = e.register(
         PrivateCreditAdapter,
@@ -106,22 +96,6 @@ fn deploy<'a>() -> System<'a> {
             },
         ),
     );
-    let bonds_id = e.register(
-        EtherfuseAdapter,
-        (
-            owner.clone(),
-            EfConfig {
-                engine: engine_id.clone(),
-                asset: usdc_id.clone(),
-                bond: bond_id.clone(),
-                operator: operator.clone(),
-                oracle: oracle_id.clone(),
-                feed: Asset::Stellar(bond_id.clone()),
-                max_age: 14 * DAY,
-                max_slippage_bps: 50,
-            },
-        ),
-    );
 
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
     vault.set_engine(&engine_id);
@@ -130,13 +104,7 @@ fn deploy<'a>() -> System<'a> {
         &tenka_id,
         &symbol_short!("TENKA"),
         &symbol_short!("LU"),
-        &7_000,
-    );
-    engine.register_adapter(
-        &bonds_id,
-        &symbol_short!("EFUSE"),
-        &symbol_short!("MX"),
-        &5_000,
+        &10_000,
     );
     engine.set_reserve_floor(&1_000);
 
@@ -149,10 +117,7 @@ fn deploy<'a>() -> System<'a> {
         vault,
         engine,
         oracle,
-        mint_bond: StellarAssetClient::new(&e, &bond_id),
-        bond: bond_id,
         tenka: PrivateCreditAdapterClient::new(&e, &tenka_id),
-        bonds: EtherfuseAdapterClient::new(&e, &bonds_id),
         e,
     }
 }
@@ -179,35 +144,22 @@ fn deposit_allocate_earn_queue_and_exit() {
     s.vault.deposit(&(400 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 2. Curator allocates: 600 to Tenka, 300 to bonds, 100 stays (floor 10%).
-    s.engine.allocate(&s.tenka.address, &(600 * USDC));
-    s.engine.allocate(&s.bonds.address, &(300 * USDC));
-    assert!(s.engine.try_allocate(&s.bonds.address, &1).is_err()); // floor
+    // 2. Curator allocates 900 to Tenka, 100 stays (floor 10%).
+    s.engine.allocate(&s.tenka.address, &(900 * USDC));
+    assert!(s.engine.try_allocate(&s.tenka.address, &1).is_err()); // floor
     assert_eq!(s.vault.liquid_assets(), 100 * USDC);
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 3a. Operator buys Stablebonds through Etherfuse and delivers them.
-    s.bonds.dispatch(&(300 * USDC));
-    s.mint_bond.mint(&s.operator, &(300 * ONE));
-    s.bonds.confirm_purchase(&(300 * USDC), &(300 * ONE));
+    // 3. Operator bridges to Tenka and books the tkUSD units.
+    s.tenka.dispatch(&(900 * USDC));
+    s.tenka.confirm_subscription(&(900 * USDC), &(900 * TK));
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 3b. Operator bridges to Tenka and books the tkUSD units.
-    s.tenka.dispatch(&(600 * USDC));
-    s.tenka.confirm_subscription(&(600 * USDC), &(600 * TK));
-    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
-
-    // 4. A week passes: tkUSD +0.3%, bonds +0.1%.
+    // 4. A week passes: tkUSD +0.3%.
     s.at(107 * DAY);
     s.oracle
         .set_price(&s.reporter, &tkusd(), &(ONE * 1003 / 1000), &(107 * DAY));
-    s.oracle.set_price(
-        &s.reporter,
-        &Asset::Stellar(s.bond.clone()),
-        &(ONE * 1001 / 1000),
-        &(107 * DAY),
-    );
-    let expected = 100 * USDC + 600 * USDC * 1003 / 1000 + 300 * USDC * 1001 / 1000;
+    let expected = 100 * USDC + 900 * USDC * 1003 / 1000;
     assert_eq!(s.vault.total_assets(), expected);
     let alice_value = s.vault.preview_redeem(&s.vault.balance(&alice));
     assert!(alice_value > 601 * USDC);
@@ -219,15 +171,10 @@ fn deposit_allocate_earn_queue_and_exit() {
     assert_eq!(s.vault.max_withdraw(&bob), 0); // liquidity is owed to the queue
     assert_eq!(s.vault.process_redeems(&5), 0); // not enough liquidity
 
-    // 6. The operator sells the bonds and Tenka redeems part; the curator
-    //    brings the USDC home.
-    s.bonds.dispatch_bonds(&(300 * ONE));
-    let proceeds = 300 * USDC * 1001 / 1000;
-    s.mint.mint(&s.operator, &proceeds);
-    s.bonds.settle_sale(&(300 * ONE), &proceeds);
-    s.engine.deallocate(&s.bonds.address, &proceeds);
-    let units = 300 * TK;
-    let back = 300 * USDC * 1003 / 1000;
+    // 6. Tenka redeems part of the position; the operator bridges the USDC
+    //    back and the curator brings it home.
+    let units = 600 * TK;
+    let back = 600 * USDC * 1003 / 1000;
     s.mint.mint(&s.operator, &back); // USDC bridged back from Ethereum
     s.tenka.settle_redemption(&units, &back);
     s.engine.deallocate(&s.tenka.address, &back);
@@ -262,12 +209,6 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
 
     s.oracle
         .set_price(&s.reporter, &tkusd(), &ONE, &(115 * DAY));
-    s.oracle.set_price(
-        &s.reporter,
-        &Asset::Stellar(s.bond.clone()),
-        &ONE,
-        &(115 * DAY),
-    );
     s.vault.deposit(&(10 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 110 * USDC);
 }

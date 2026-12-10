@@ -14,22 +14,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agama-etherfuse-adapter"
-version = "0.1.0"
-dependencies = [
- "agama-interfaces",
- "agama-oracle",
- "soroban-sdk",
- "stellar-access",
- "stellar-macros",
-]
-
-[[package]]
 name = "agama-integration-tests"
 version = "0.1.0"
 dependencies = [
  "agama-allocation-engine",
- "agama-etherfuse-adapter",
  "agama-interfaces",
  "agama-oracle",
  "agama-private-credit-adapter",

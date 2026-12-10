@@ -6,7 +6,7 @@
 //! `total_assets`.
 //!
 //! Every adapter speaks the same [`StrategyAdapter`] interface, so the engine
-//! is agnostic to what sits behind it (Tenka tkUSD, Etherfuse Stablebonds).
+//! is agnostic to what sits behind it (today one adapter: Tenka tkUSD).
 //!
 //! Every `allocate` is checked, against the values *after* the move, for:
 //!

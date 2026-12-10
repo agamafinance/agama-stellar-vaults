@@ -5,11 +5,10 @@
 //! the standard SEP-40 read interface (the one Reflector implements), so an
 //! adapter can read Reflector or this contract through the same client.
 //!
-//! Feeds are keyed by SEP-40 [`Asset`]. Typical feeds:
+//! Feeds are keyed by SEP-40 [`Asset`]. The one feed in use:
 //!
-//! - `Other("TKUSD")`: the Tenka tkUSD share price, relayed from the Tenka
-//!   Oracle (weekly fund NAV) on Ethereum.
-//! - `Stellar(<stablebond>)`: an Etherfuse Stablebond price.
+//! - `Other("TKUSD")`: the Tenka tkUSD share price in USDC, relayed from the
+//!   Tenka Master Vault on Ethereum (`convertToAssets(1e6)`).
 //!
 //! Writes:
 //!
