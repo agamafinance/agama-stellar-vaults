@@ -78,6 +78,8 @@ pub enum AdapterError {
     NoTransmitter = 6013,
     /// The CCTP message minted nothing to the adapter (wrong mint recipient).
     NothingReceived = 6014,
+    /// More than the USDC held unbooked, or than the idle USDC to hold.
+    ExceedsUnbooked = 6015,
 }
 
 #[contracttype]
@@ -186,6 +188,11 @@ enum DataKey {
     Transmitter,
     /// (USDC decimals, oracle decimals), cached on first use.
     Decimals,
+    /// USDC on the adapter that is not idle yet: redemption proceeds received
+    /// while the price could not be read, or set aside by the owner, waiting
+    /// to be booked against the units they paid for (`book_received`). Kept
+    /// out of `total_value` so the same money is never counted twice.
+    Unbooked,
 }
 
 #[contractevent]
@@ -254,6 +261,23 @@ pub struct RedemptionSettled {
     pub usdc: i128,
 }
 
+/// Proceeds minted to the adapter through CCTP (`receive_redemption`).
+/// `booked` is false when the price could not be read: the USDC is held
+/// unbooked until `book_received`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RedemptionReceived {
+    pub units: i128,
+    pub usdc: i128,
+    pub booked: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReceivedHeld {
+    pub usdc: i128,
+}
+
 #[contract]
 pub struct PrivateCreditAdapter;
 
@@ -277,7 +301,29 @@ fn put(e: &Env, k: &DataKey, v: i128) {
 }
 
 fn idle(e: &Env, c: &Config) -> i128 {
+    balance(e, c) - get(e, &DataKey::Unbooked)
+}
+
+fn balance(e: &Env, c: &Config) -> i128 {
     token::Client::new(e, &c.asset).balance(&e.current_contract_address())
+}
+
+/// The oracle value of `units`, or `None` while the feed is halted, missing
+/// or stale.
+fn try_units_value(e: &Env, c: &Config, units: i128) -> Option<i128> {
+    let oracle = Sep40OracleClient::new(e, &c.oracle);
+    let p = oracle.lastprice(&c.feed)?;
+    if e.ledger().timestamp().saturating_sub(p.timestamp) > c.max_age {
+        return None;
+    }
+    let (asset_decimals, oracle_decimals) = decimals(e, c, &oracle);
+    value_of(
+        units,
+        p.price,
+        c.unit_decimals,
+        oracle_decimals,
+        asset_decimals,
+    )
 }
 
 /// Hard ceiling on the fill tolerance the owner can configure.
@@ -572,19 +618,78 @@ impl PrivateCreditAdapter {
             .instance()
             .get(&DataKey::Transmitter)
             .unwrap_or_else(|| panic_with_error!(e, AdapterError::NoTransmitter));
-        let before = idle(e, &c);
+        let before = balance(e, &c);
         MessageTransmitterClient::new(e, &transmitter).receive_message(
             &e.current_contract_address(),
             &message,
             &attestation,
         );
-        let usdc = idle(e, &c) - before;
+        let usdc = balance(e, &c) - before;
         if usdc <= 0 {
             panic_with_error!(e, AdapterError::NothingReceived);
         }
+        // With a halted or stale price the mint must still complete (the
+        // queue is waiting for this USDC and the message expires): hold it
+        // unbooked, value-neutral, until `book_received` can check the fill.
+        if try_units_value(e, &c, units).is_none() {
+            put(e, &DataKey::Unbooked, get(e, &DataKey::Unbooked) + usdc);
+            RedemptionReceived {
+                units,
+                usdc,
+                booked: false,
+            }
+            .publish(e);
+            return;
+        }
         check_fill(e, &c, usdc, units);
         put(e, &DataKey::Units, held - units);
+        RedemptionReceived {
+            units,
+            usdc,
+            booked: true,
+        }
+        .publish(e);
+    }
+
+    /// Books unbooked USDC against the `units` it paid for, within the fill
+    /// bound: units go down, the USDC becomes idle.
+    pub fn book_received(e: &Env, units: i128, usdc: i128) {
+        let c = config(e);
+        c.operator.require_auth();
+        positive(e, units);
+        positive(e, usdc);
+        let held = get(e, &DataKey::Units);
+        if units > held {
+            panic_with_error!(e, AdapterError::ExceedsUnits);
+        }
+        let unbooked = get(e, &DataKey::Unbooked);
+        if usdc > unbooked {
+            panic_with_error!(e, AdapterError::ExceedsUnbooked);
+        }
+        check_fill(e, &c, usdc, units);
+        put(e, &DataKey::Unbooked, unbooked - usdc);
+        put(e, &DataKey::Units, held - units);
         RedemptionSettled { units, usdc }.publish(e);
+    }
+
+    /// Owner, vault paused: sets idle USDC aside as unbooked. For proceeds
+    /// that reached the adapter outside `receive_redemption` (a burn relayed
+    /// by a third party) while their units are still booked: counted twice
+    /// until then. The operator then books them with `book_received`.
+    #[only_owner]
+    pub fn hold_received(e: &Env, usdc: i128) {
+        let c = config(e);
+        positive(e, usdc);
+        require_vault_paused(e, &c.engine);
+        if usdc > idle(e, &c) {
+            panic_with_error!(e, AdapterError::ExceedsUnbooked);
+        }
+        put(e, &DataKey::Unbooked, get(e, &DataKey::Unbooked) + usdc);
+        ReceivedHeld { usdc }.publish(e);
+    }
+
+    pub fn unbooked(e: &Env) -> i128 {
+        get(e, &DataKey::Unbooked)
     }
 
     // ------------------------------------------------------------ views

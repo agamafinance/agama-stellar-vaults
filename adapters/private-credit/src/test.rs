@@ -770,3 +770,48 @@ fn only_owner_sets_the_transmitter() {
     s.e.set_auths(&[]);
     s.a.set_transmitter(&Some(id));
 }
+
+#[test]
+fn a_halted_feed_holds_received_proceeds_unbooked() {
+    // Audit case: a halted price used to block the CCTP mint itself, leaving
+    // the queue's USDC at Circle until the owner repriced.
+    let s = setup();
+    let _t = with_units(&s);
+    s.price(PRICE_ONE * 2, 101 * DAY); // past the bound: the feed halts
+    assert!(s.oracle.is_halted(&feed()));
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.unbooked(), 50 * USDC);
+    assert_eq!(s.a.units(), 100 * TK, "units stay booked");
+    assert_eq!(s.a.available(), 0, "held USDC is not idle");
+    // once repriced, the operator books it within the fill bound
+    s.oracle.force_price(&feed(), &PRICE_ONE, &(101 * DAY));
+    assert!(s.a.try_book_received(&(50 * TK), &(45 * USDC)).is_err());
+    assert!(s.a.try_book_received(&(50 * TK), &(51 * USDC)).is_err());
+    s.a.book_received(&(50 * TK), &(50 * USDC));
+    assert_eq!(s.a.unbooked(), 0);
+    assert_eq!(s.a.units(), 50 * TK);
+    assert_eq!(s.a.total_value(), 100 * USDC, "never counted twice");
+}
+
+#[test]
+fn proceeds_relayed_by_a_third_party_can_be_booked() {
+    // Audit case: USDC minted outside receive_redemption landed as idle while
+    // its units stayed booked, with no way to book it.
+    let s = setup();
+    let _t = with_units(&s);
+    s.mint.mint(&s.a.address, &(50 * USDC)); // the relayed mint
+    assert_eq!(s.a.total_value(), 150 * USDC, "counted twice");
+    assert!(
+        s.a.try_hold_received(&(50 * USDC)).is_err(),
+        "vault must be paused"
+    );
+    s.vault.set_paused(&true);
+    assert!(s.a.try_hold_received(&(51 * USDC)).is_err());
+    s.a.hold_received(&(50 * USDC));
+    assert_eq!(s.a.total_value(), 100 * USDC);
+    s.a.book_received(&(50 * TK), &(50 * USDC));
+    assert_eq!(s.a.total_value(), 100 * USDC);
+    assert_eq!(s.a.units(), 50 * TK);
+    assert_eq!(s.a.available(), 50 * USDC);
+}
