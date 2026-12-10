@@ -19,6 +19,7 @@ pub enum DataKey {
     QueueTail,
     /// Shares in custody for pending requests.
     PendingShares,
+    CancelDelay,
     /// USDC owed to processed requests.
     ReservedAssets,
     Request(u64),
@@ -47,6 +48,18 @@ pub fn engine(e: &Env) -> Option<Address> {
 pub fn set_engine(e: &Env, engine: &Address) {
     e.storage().instance().set(&DataKey::Engine, engine);
     bump_instance(e);
+}
+
+/// Ledgers a queued request waits before it can be cancelled.
+pub fn cancel_delay(e: &Env) -> u32 {
+    e.storage()
+        .instance()
+        .get(&DataKey::CancelDelay)
+        .unwrap_or(crate::queue::CANCEL_DELAY_LEDGERS)
+}
+
+pub fn set_cancel_delay(e: &Env, ledgers: u32) {
+    e.storage().instance().set(&DataKey::CancelDelay, &ledgers);
 }
 
 pub fn pending_shares(e: &Env) -> i128 {

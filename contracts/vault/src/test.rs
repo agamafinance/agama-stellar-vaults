@@ -601,3 +601,19 @@ fn a_queued_request_does_not_earn_while_it_waits() {
     // the yield stays with Bob
     assert!(s.vault.preview_redeem(&(100 * USDC)) >= 119 * USDC);
 }
+
+#[test]
+fn the_owner_sets_the_cancel_delay_within_a_day() {
+    let s = setup();
+    assert_eq!(s.vault.cancel_delay(), crate::queue::CANCEL_DELAY_LEDGERS);
+    assert!(s.vault.try_set_cancel_delay(&17_281).is_err());
+    s.vault.set_cancel_delay(&12);
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.engine.pull(&(100 * USDC));
+    let id = s.vault.request_redeem(&(10 * USDC), &alice);
+    s.e.ledger().with_mut(|l| l.sequence_number += 11);
+    assert!(s.vault.try_cancel_redeem(&id).is_err());
+    s.e.ledger().with_mut(|l| l.sequence_number += 1);
+    s.vault.cancel_redeem(&id);
+}

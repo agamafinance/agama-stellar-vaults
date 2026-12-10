@@ -69,14 +69,22 @@ pub enum VaultError {
     RequestTooSmall = 3008,
     /// Replacing a wired engine changes `total_assets` at once: pause first.
     VaultNotPaused = 3009,
-    /// A request can be cancelled only `CANCEL_DELAY_LEDGERS` after it was made.
+    /// A request can be cancelled only `cancel_delay` ledgers after it was made.
     RequestLocked = 3010,
+    /// Above `MAX_CANCEL_DELAY_LEDGERS`.
+    InvalidCancelDelay = 3011,
 }
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineSet {
     pub engine: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelDelaySet {
+    pub ledgers: u32,
 }
 
 #[contractevent]
@@ -108,6 +116,21 @@ impl AgamaVaultContract {
     /// `release`, and its `total_value()` is part of `total_assets`, so
     /// replacing one moves the share price at once: allowed only while paused
     /// (the first wiring excepted).
+    /// Ledgers a queued request waits before its owner can cancel it, at most
+    /// one day.
+    #[only_owner]
+    pub fn set_cancel_delay(e: &Env, ledgers: u32) {
+        if ledgers > queue::MAX_CANCEL_DELAY_LEDGERS {
+            soroban_sdk::panic_with_error!(e, VaultError::InvalidCancelDelay);
+        }
+        storage::set_cancel_delay(e, ledgers);
+        CancelDelaySet { ledgers }.publish(e);
+    }
+
+    pub fn cancel_delay(e: &Env) -> u32 {
+        storage::cancel_delay(e)
+    }
+
     #[only_owner]
     pub fn set_engine(e: &Env, engine: Address) {
         if storage::engine(e).is_some() && !pausable::paused(e) {

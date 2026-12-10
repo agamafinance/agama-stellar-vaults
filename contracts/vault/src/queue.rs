@@ -89,11 +89,14 @@ pub const MIN_REQUEST_ASSETS: i128 = 10_000_000;
 /// so 43 is the hard ceiling. Callers loop on the return value.
 pub const MAX_PAID_PER_CALL: u32 = 40;
 
-/// A request stays in the queue at least this long (about an hour at 5 s per
-/// ledger): a request/cancel loop would otherwise leave any number of dead
+/// Default for how long a request stays in the queue (about an hour at 5 s
+/// per ledger; the owner sets it within `MAX_CANCEL_DELAY_LEDGERS`): a request/cancel loop would otherwise leave any number of dead
 /// slots ahead of honest requests, and a large holder could reserve
 /// liquidity for free.
 pub const CANCEL_DELAY_LEDGERS: u32 = 720;
+
+/// Ceiling on the cancel delay: one day.
+pub const MAX_CANCEL_DELAY_LEDGERS: u32 = 17_280;
 
 pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
     if shares <= 0 {
@@ -133,7 +136,7 @@ pub fn cancel(e: &Env, id: u64) {
     let r = storage::request(e, id)
         .unwrap_or_else(|| panic_with_error!(e, VaultError::RequestNotFound));
     r.owner.require_auth();
-    if e.ledger().sequence() < r.ledger.saturating_add(CANCEL_DELAY_LEDGERS) {
+    if e.ledger().sequence() < r.ledger.saturating_add(storage::cancel_delay(e)) {
         panic_with_error!(e, VaultError::RequestLocked);
     }
     let vault = e.current_contract_address();
