@@ -1,0 +1,22 @@
+digraph G {
+  rankdir=LR; fontname="Helvetica"; node [shape=box style="rounded,filled" fillcolor="#f4f4f2" color="#9a9a90" fontname="Helvetica" fontsize=11]; edge [fontname="Helvetica" fontsize=9 color="#6b6b63"];
+  subgraph cluster_users { label="Untrusted"; style=dashed; color="#b0b0a8"; user [label="User wallet\n(any G/C address)"]; anyone [label="Anyone\n(keeper)"]; amm [label="Soroswap pool\nUSDC/agUSD"]; }
+  subgraph cluster_stellar { label="Stellar / Soroban (in audit scope)"; style=rounded; color="#4a72b8";
+    vault [label="Vault agUSD\nSEP-56 + FIFO queue" fillcolor="#dde6f4"];
+    engine [label="Allocation engine\ncaps + reserve floor" fillcolor="#dde6f4"];
+    oracle [label="Oracle (SEP-40)\ndeviation bound" fillcolor="#dde6f4"];
+    tenka [label="Private-credit adapter\n(Tenka, CCTP)" fillcolor="#dde6f4"];
+    ether [label="Etherfuse adapter\n(Stablebonds)" fillcolor="#dde6f4"];
+  }
+  subgraph cluster_priv { label="Privileged keys (off-chain)"; style=dashed; color="#c08a3e"; owner [label="Owner\n(multisig in prod)"]; curator [label="Curator"]; operator [label="Operator"]; reporter [label="Reporter(s)"]; }
+  subgraph cluster_ext { label="External systems (trusted dependencies)"; style=dashed; color="#b0b0a8"; cctp [label="Circle CCTP V2\nTokenMessenger + Iris"]; eth [label="Agama Safe (Ethereum)\n-> Tenka tkUSD"]; usdc [label="USDC SAC\n(Circle)"]; }
+  user -> vault [label="deposit / redeem /\nrequest / claim"]; vault -> user [label="agUSD / USDC"];
+  user -> amm [label="swap"]; anyone -> vault [label="process_redeems"];
+  vault -> engine [label="liquid USDC\n(engine pulls)"]; engine -> tenka [label="allocate"]; engine -> ether [label="allocate"];
+  tenka -> engine [label="deallocate"]; engine -> vault [label="return USDC"];
+  tenka -> cctp [label="dispatch: approve +\ndeposit_for_burn"]; cctp -> eth [label="mint USDC\n(domain 0)"];
+  eth -> operator [label="redeem tkUSD,\nCCTP back"]; operator -> tenka [label="cancel_transit /\nsettle_redemption"];
+  oracle -> tenka [label="tkUSD price"]; oracle -> ether [label="CETES price"]; reporter -> oracle [label="set_price"];
+  owner -> vault [style=dashed label="engine, pause"]; owner -> engine [style=dashed label="adapters, caps"]; owner -> tenka [style=dashed label="set_bridge,\noperator, write-off"]; owner -> oracle [style=dashed label="feeds, force_price"];
+  curator -> engine [label="allocate /\ndeallocate"];
+}
