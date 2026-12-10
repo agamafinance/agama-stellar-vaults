@@ -103,9 +103,10 @@ feed (Etherfuse publishes one on-chain: base USD, 14 decimals), refused when old
 
 SEP-40 read interface (`lastprice`, `price`, `prices`, `decimals`, `resolution`, `base`, `assets`), so
 adapters can read this contract or Reflector through the same client. Reporters push prices; the feed's
-`max_deviation_bps` bounds the move against the price at the start of the current `resolution` window (not the
-previous push), so chained small pushes cannot walk the price. A larger move needs the owner's `force_price`,
-which also resets the window's reference. Timestamps strictly increase and cannot be in
+`max_deviation_bps` bounds the move against the anchors of the current and the previous `resolution` window
+(not the previous push), so chained small pushes cannot walk the price. A push past the bound halts the feed:
+every read returns `None`, the vault freezes (claims still pay), and only the owner's `force_price` resumes it
+and resets the anchors. Timestamps strictly increase and cannot be in
 the future. Freshness is checked by each consumer.
 
 ## Roles

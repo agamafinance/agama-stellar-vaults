@@ -142,6 +142,11 @@ fn a_move_past_the_bound_halts_the_feed_until_the_owner_prices_it() {
     assert!(halts(&c, &rep, ONE * 80 / 100, 999_001));
     assert!(c.lastprice(&tkusd()).is_none(), "consumers stop pricing");
     assert!(
+        c.price(&tkusd(), &999_999).is_none(),
+        "history reads stop too"
+    );
+    assert!(c.prices(&tkusd(), &1).is_none());
+    assert!(
         c.try_set_price(&rep, &tkusd(), &ONE, &999_002).is_err(),
         "reporters cannot resume it"
     );

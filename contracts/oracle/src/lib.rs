@@ -14,9 +14,11 @@
 //! Writes:
 //!
 //! - Reporters (role `reporter`, granted by the owner) push prices.
-//!   A push that moves the price by more than the feed's `max_deviation_bps`
-//!   is refused; a bigger move has to be pushed by the owner with
-//!   `force_price`, which emits a distinct event.
+//!   A push is bounded by the feed's `max_deviation_bps`, measured against the
+//!   current and the previous window's anchor. A push past the bound is not
+//!   recorded: it halts the feed (`FeedHalted`), every read returns `None`
+//!   and consumers stop pricing until the owner sets a price with
+//!   `force_price`, which emits a distinct event and resumes the feed.
 //! - Timestamps must strictly increase and cannot be in the future.
 //!
 //! Freshness is the consumer's decision: every price carries its timestamp
@@ -48,6 +50,7 @@ pub enum OracleError {
     InvalidPrice = 4002,
     StaleTimestamp = 4003,
     FutureTimestamp = 4004,
+    /// Unused since a push past the bound halts the feed; kept so codes stay stable.
     DeviationTooLarge = 4005,
     FeedExists = 4006,
     RenounceDisabled = 4007,
@@ -365,7 +368,8 @@ impl AgamaOracle {
         e.storage().instance().has(&DataKey::Reporter(reporter))
     }
 
-    /// Pushes a price, bounded by the feed's deviation limit.
+    /// Pushes a price, bounded by the feed's deviation limit. A push past the
+    /// bound halts the feed instead of being recorded.
     pub fn set_price(e: &Env, reporter: Address, asset: Asset, price: i128, timestamp: u64) {
         reporter.require_auth();
         if !e.storage().instance().has(&DataKey::Reporter(reporter)) {
@@ -402,6 +406,9 @@ impl Sep40Oracle for AgamaOracle {
 
     /// The most recent record at or before `timestamp`, within history.
     fn price(e: Env, asset: Asset, timestamp: u64) -> Option<PriceData> {
+        if halted(&e, &asset) {
+            return None;
+        }
         let n = count(&e, &asset);
         let oldest = n.saturating_sub(HISTORY);
         let mut i = n;
@@ -418,6 +425,9 @@ impl Sep40Oracle for AgamaOracle {
 
     /// Up to `records` most recent records, newest first.
     fn prices(e: Env, asset: Asset, records: u32) -> Option<Vec<PriceData>> {
+        if halted(&e, &asset) {
+            return None;
+        }
         let n = count(&e, &asset);
         if n == 0 {
             return None;
