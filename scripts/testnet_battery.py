@@ -3,18 +3,23 @@
 
     python3 scripts/testnet_battery.py [--users 12]
 
-Reads deployments/testnet.json. Needs the stellar-cli keys used by
-scripts/deploy-testnet.sh: `agama` (owner), `agv-curator`, `agv-operator`,
-`agv-reporter`, and `agv-issuer` (issuer of the test USDC and CETES assets, admin of their
-SACs). Test users are generated and funded with friendbot.
+Reads deployments/testnet.json: vault, allocation engine, oracle (TKUSD feed)
+and the Tenka private-credit adapter, deployed by scripts/deploy-testnet.sh
+without a CCTP bridge (dispatch hands USDC to the operator) and with
+RESERVE_BPS=1000. Needs the stellar-cli keys used there: `agama` (owner),
+`agv-curator`, `agv-operator`, `agv-reporter`, and `agv-issuer` (issuer of the
+test USDC, admin of its SAC). Test users are generated and funded with
+friendbot.
 
 The tkUSD price pushed to the oracle is read live from Tenka's Sepolia
 staging Master Vault (`convertToAssets(1e6)`), the value the production
-reporter will relay.
+reporter will relay. The operator's side of the Tenka cycle (bridging,
+subscribing, redeeming on Ethereum) is stood in by test USDC.
 
 Every phase ends with the protocol invariants (docs/SECURITY.md). Expected
-failures (access control, caps, floor, deviation, staleness, pause) are
-asserted to fail. Exit code 0 means every check passed.
+failures (access control, caps, floor, deviation, staleness, pause,
+write-offs while unpaused) are asserted to fail, with the contract error
+code where one applies. Exit code 0 means every check passed.
 """
 
 import argparse
@@ -28,23 +33,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 NET = "testnet"
 USDC = 10_000_000  # 7 dp
-TK = 1_000_000  # tkUSD 6 dp
 ONE = 10_000_000  # oracle 7 dp
 SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
 TENKA_MASTER_VAULT = "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab"
-MAINNET_RPC = "https://mainnet.sorobanrpc.com"
-MAINNET_PASSPHRASE = "Public Global Stellar Network ; September 2015"
-# Etherfuse SEP-40 aggregator and the CETES SAC, Stellar mainnet
-ETHERFUSE_ORACLE = "CAVRP26CWW6IUEXBRA3Q2T2SHBUVBC2DF43M4E23LEZGW5ZEIB62HALS"
-CETES_MAINNET = "CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV"
 
 D = json.load(open("deployments/testnet.json"))
 C = D["contracts"]
 VAULT, ENGINE, ORACLE = C["vault"], C["allocationEngine"], C["oracle"]
-TENKA, BONDS = C["privateCreditAdapter"], C["etherfuseAdapter"]
-BOND = D["bond"]
+TENKA = C["privateCreditAdapter"]
 TKUSD = '{"Other":"TKUSD"}'
-BOND_FEED = json.dumps({"Stellar": BOND})
 
 checks = {"pass": 0, "fail": 0}
 log_lines = []
@@ -84,8 +81,8 @@ def addr(key):
 
 
 def invoke(source, contract, fn, *args, send=True):
-    cmd = ["stellar", "contract", "invoke", "--quiet", "--network", NET, "--source", source,
-           "--id", contract]
+    # not --quiet: it hides the error, which the retry filter and `fails` read
+    cmd = ["stellar", "contract", "invoke", "--network", NET, "--source", source, "--id", contract]
     if not send:
         cmd += ["--send", "no"]
     cmd += ["--", fn, *[str(a) for a in args]]
@@ -105,11 +102,23 @@ def view(contract, fn, *args):
     return v
 
 
-def fails(source, contract, fn, *args):
+CLI_MISUSE = ("unexpected argument", "Usage:", "required arguments were not provided",
+              "invalid value", "not found in contract spec")
+
+
+def fails(source, contract, fn, *args, code=None):
+    """True if the call is refused on-chain (and with contract error `code`, if
+    given). A malformed CLI call raises instead of counting as a refusal."""
     try:
         invoke(source, contract, fn, *args)
         return False
-    except RuntimeError:
+    except RuntimeError as e:
+        err = str(e)
+        if any(s in err for s in CLI_MISUSE):
+            raise RuntimeError(f"CLI misuse, not a contract refusal: {fn}: {err[-400:]}")
+        if code is not None and f"#{code})" not in err:
+            log(f"   (refused with another error than #{code}: {err.splitlines()[-1][:160] if err else ''})")
+            return False
         return True
 
 
@@ -129,20 +138,18 @@ def tenka_share_price():
     return int(res["result"], 16) * 10
 
 
-def etherfuse_cetes_price():
-    """CETES price from Etherfuse's mainnet SEP-40 aggregator, 14 dp -> 7 dp."""
-    out = sh(["stellar", "contract", "invoke", "--quiet", "--rpc-url", MAINNET_RPC,
-              "--network-passphrase", MAINNET_PASSPHRASE, "--source", "agama",
-              "--id", ETHERFUSE_ORACLE, "--send", "no", "--", "lastprice",
-              "--asset", json.dumps({"Stellar": CETES_MAINNET})])
-    p = json.loads(out)
-    age = int(time.time()) - int(p["timestamp"])
-    return int(p["price"]) // 10**7, age
+def tk_price_now():
+    return int(view(ORACLE, "lastprice", "--asset", TKUSD)["price"])
+
+
+def units_value(units, price):
+    """value_of(units 6 dp, price 7 dp) in USDC 7 dp, floored like the adapter."""
+    return units * price // 10**6
 
 
 # ---------------------------------------------------------------- setup
 
-def new_user(i, issuer):
+def new_user(i):
     name = f"agv-user-{i}"
     p = subprocess.run(["stellar", "keys", "address", name], capture_output=True, text=True)
     if p.returncode != 0:
@@ -172,6 +179,15 @@ def invariants(users, tag):
     deployed = num(view(ENGINE, "total_value"))
     total = num(view(VAULT, "total_assets"))
     check(total == liquid + deployed, f"[{tag}] total_assets {total} = liquid {liquid} + deployed {deployed}")
+    # one adapter: the engine's value is Tenka's, and Tenka's is its three buckets
+    tv = num(view(TENKA, "total_value"))
+    check(deployed == tv, f"[{tag}] engine value {deployed} = Tenka adapter value {tv}")
+    idle = usdc_balance(TENKA)
+    transit = num(view(TENKA, "in_transit"))
+    units = num(view(TENKA, "units"))
+    uv = units_value(units, tk_price_now()) if units else 0
+    check(tv == idle + transit + uv,
+          f"[{tag}] Tenka value = idle {idle} + in transit {transit} + {units} units x price ({uv})")
     reserved = num(view(VAULT, "reserved_assets"))
     claim_sum = sum(num(view(VAULT, "claimable", "--owner", addr(u))) for u in users)
     check(reserved == claim_sum, f"[{tag}] reserved {reserved} = sum of claimable {claim_sum}")
@@ -199,48 +215,51 @@ def main():
     owner, curator, operator, reporter = (addr(k) for k in
                                          ("agama", "agv-curator", "agv-operator", "agv-reporter"))
 
-    log("== phase 0: accounts")
+    log("== phase 0: accounts and deployment")
+    check(view(TENKA, "bridge") is None, "Tenka adapter has no bridge: dispatch pays the operator")
+    floor_bps = num(view(ENGINE, "reserve_floor_bps"))
+    check(floor_bps == 1000, f"reserve floor {floor_bps} bps (deployed with RESERVE_BPS=1000)")
+    check(view(ENGINE, "adapters") == [TENKA], "Tenka is the only registered adapter")
+    check(int(view(ENGINE, "adapter_info", "--adapter", TENKA)["cap_bps"]) == 10_000, "Tenka cap 100%")
     with ThreadPoolExecutor(6) as ex:
-        users = list(ex.map(lambda i: new_user(i, issuer), range(a.users)))
+        users = list(ex.map(new_user, range(a.users)))
     with ThreadPoolExecutor(6) as ex:
         list(ex.map(lambda k: trust(k, issuer), users + ["agama", "agv-operator"]))
-    trust("agv-operator", issuer, "CETES")
     for u in users:
         mint(addr(u), rng.randint(50, 2_000) * USDC)
     mint(owner, USDC)
     mint(operator, 10_000 * USDC)  # stands in for USDC bridged back from Ethereum
     log(f"   {len(users)} users funded")
 
-    log("== phase 1: prices (tkUSD relayed from Tenka Sepolia)")
+    log("== phase 1: oracle (tkUSD relayed from Tenka Sepolia)")
     tk_price = tenka_share_price()
     log(f"   Tenka Sepolia convertToAssets(1e6) -> tkUSD price {tk_price / ONE:.7f}")
     check(tk_price > 0, "Tenka Sepolia share price readable")
     now = int(time.time()) - 30
     check(fails("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
                 "--price", tk_price, "--timestamp", now - 1), "a reporter cannot open a feed")
+    check(fails("agv-curator", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price,
+                "--timestamp", now - 1), "only the owner forces a price")
     # A feed's first price is the owner's; reporters follow within the bound.
     invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price, "--timestamp", now - 1)
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
            "--price", tk_price, "--timestamp", now)
-    cetes, age = etherfuse_cetes_price()
-    log(f"   Etherfuse mainnet oracle: CETES {cetes / ONE:.7f} USD, {age}s old")
-    check(cetes > 0 and age < 3600, "Etherfuse SEP-40 CETES price readable and fresh")
-    invoke("agama", ORACLE, "force_price", "--asset", BOND_FEED, "--price", cetes, "--timestamp", now - 1)
-    invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", BOND_FEED,
-           "--price", cetes, "--timestamp", now)
     lp = view(ORACLE, "lastprice", "--asset", TKUSD)
     check(int(lp["price"]) == tk_price, "SEP-40 lastprice returns the relayed tkUSD price")
+    bound = int(view(ORACLE, "feed_config", "--asset", TKUSD)["max_deviation_bps"])
+    check(bound == 50, f"tkUSD feed bound {bound} bps per window")
     # A move past the bound halts the feed instead of being recorded.
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
-           "--price", tk_price * 2, "--timestamp", now + 1)
-    check(view(ORACLE, "is_halted", "--asset", TKUSD) is True, "a +100% push halts the tkUSD feed")
+           "--price", tk_price * 101 // 100, "--timestamp", now + 1)
+    check(view(ORACLE, "is_halted", "--asset", TKUSD) is True, "a +1% push (past 50 bps) halts the tkUSD feed")
     check(view(ORACLE, "lastprice", "--asset", TKUSD) is None, "a halted feed reads no price")
     check(fails("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
                 "--price", tk_price, "--timestamp", now + 2), "a reporter cannot resume a halted feed")
     invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price, "--timestamp", now + 3)
     check(view(ORACLE, "is_halted", "--asset", TKUSD) is False, "the owner resumes it")
+    check(tk_price_now() == tk_price, "resumed feed reads the owner's price")
     check(fails("agv-curator", ORACLE, "set_price", "--reporter", curator, "--asset", TKUSD,
-                "--price", tk_price, "--timestamp", now + 1), "non-reporter cannot push a price")
+                "--price", tk_price, "--timestamp", now + 4), "non-reporter cannot push a price")
 
     log("== phase 2: seed deposit and user deposits")
     invoke("agama", VAULT, "deposit", "--assets", USDC, "--receiver", owner, "--from", owner,
@@ -259,55 +278,101 @@ def main():
                 "--from", addr(users[0]), "--operator", addr(users[0])), "deposit above balance fails")
     invariants(users, "deposits")
 
-    log("== phase 3: allocation (caps, floor) and CETES purchase")
-    bonds_amt = total0 * 30 // 100
-    tenka_amt = total0 * 55 // 100
-    check(fails("agv-operator", ENGINE, "allocate", "--adapter", BONDS, "--amount", USDC),
+    log("== phase 3: allocation (cap, reserve floor)")
+    first = total0 * 30 // 100
+    second = total0 * 55 // 100
+    tenka_amt = first + second
+    check(fails("agv-operator", ENGINE, "allocate", "--adapter", TENKA, "--amount", USDC),
           "non-curator cannot allocate")
-    check(fails("agv-curator", ENGINE, "allocate", "--adapter", BONDS, "--amount", total0 * 51 // 100),
-          "bonds cap 50% enforced")
-    invoke("agv-curator", ENGINE, "allocate", "--adapter", BONDS, "--amount", bonds_amt)
-    # the operator buys CETES through Etherfuse (stood in by the test issuer)
-    invoke("agv-operator", BONDS, "dispatch", "--usdc", bonds_amt)
-    bonds = bonds_amt * ONE // cetes
-    invoke("agv-issuer", BOND, "mint", "--to", operator, "--amount", bonds)
-    check(fails("agv-operator", BONDS, "confirm_purchase", "--usdc", bonds_amt, "--bonds", bonds * 95 // 100),
-          "CETES purchase 5% short of the oracle price refused")
-    invoke("agv-operator", BONDS, "confirm_purchase", "--usdc", bonds_amt, "--bonds", bonds)
-    check(num(view(BONDS, "bonds")) == bonds, f"adapter holds {bonds / ONE:.2f} CETES on-chain")
-    bv = num(view(BONDS, "total_value"))
-    check(abs(bv - bonds_amt) <= bonds_amt // 10_000, f"CETES position value {bv} ~ {bonds_amt}")
+    check(fails("agv-curator", ENGINE, "set_adapter_cap", "--adapter", TENKA, "--cap_bps", 5_000),
+          "only the owner sets an adapter cap")
+    invoke("agama", ENGINE, "set_adapter_cap", "--adapter", TENKA, "--cap_bps", 5_000)
+    check(int(view(ENGINE, "adapter_info", "--adapter", TENKA)["cap_bps"]) == 5_000,
+          "Tenka cap lowered to 50%")
+    check(fails("agv-curator", ENGINE, "allocate", "--adapter", TENKA, "--amount", total0 * 51 // 100,
+                code=5008), "Tenka cap 50% enforced")
+    invoke("agv-curator", ENGINE, "allocate", "--adapter", TENKA, "--amount", first)
+    check(fails("agv-curator", ENGINE, "allocate", "--adapter", TENKA, "--amount", total0 * 21 // 100,
+                code=5008), "cap counts what Tenka already holds")
+    invoke("agama", ENGINE, "set_adapter_cap", "--adapter", TENKA, "--cap_bps", 10_000)
+    check(int(view(ENGINE, "adapter_info", "--adapter", TENKA)["cap_bps"]) == 10_000,
+          "Tenka cap restored to 100%")
     check(fails("agv-curator", ENGINE, "allocate", "--adapter", TENKA,
-                "--amount", total0 - bonds_amt - total0 * 9 // 100), "10% reserve floor enforced")
-    invoke("agv-curator", ENGINE, "allocate", "--adapter", TENKA, "--amount", tenka_amt)
-    check(fails("agv-curator", VAULT, "release", "--amount", USDC, "--to", curator),
+                "--amount", total0 - first - total0 * 9 // 100, code=5007), "10% reserve floor enforced")
+    invoke("agv-curator", ENGINE, "allocate", "--adapter", TENKA, "--amount", second)
+    check(num(view(TENKA, "total_value")) == tenka_amt, f"Tenka holds {tenka_amt / USDC:.2f} USDC idle")
+    check(num(view(VAULT, "liquid_assets")) == total0 - tenka_amt, "vault keeps the rest liquid")
+    check(fails("agv-curator", VAULT, "release", "--amount", USDC, "--to", curator, "--deployed", 0),
           "vault.release refuses anyone but the engine")
     invariants(users, "allocated")
 
-    log("== phase 4: Tenka cycle (operator)")
+    log("== phase 4: Tenka cycle through the operator")
     check(fails("agv-curator", TENKA, "dispatch", "--amount", USDC), "non-operator cannot dispatch")
+    op0 = usdc_balance(operator)
     invoke("agv-operator", TENKA, "dispatch", "--amount", tenka_amt)
-    check(num(view(TENKA, "in_transit")) == tenka_amt, "USDC in transit to Ethereum")
-    units = tenka_amt * ONE // tk_price // 10  # 7dp USDC -> 6dp tkUSD at price
-    check(fails("agv-operator", TENKA, "confirm_subscription", "--usdc", tenka_amt,
-                "--units", units * 90 // 100), "fill 10% off the oracle price refused")
-    invoke("agv-operator", TENKA, "confirm_subscription", "--usdc", tenka_amt, "--units", units)
+    check(num(view(TENKA, "in_transit")) == tenka_amt, "dispatched USDC is in transit")
+    check(usdc_balance(operator) == op0 + tenka_amt, "no bridge: the operator received the USDC")
+    check(usdc_balance(TENKA) == 0, "adapter idle is empty")
+    check(fails("agv-operator", TENKA, "dispatch", "--amount", USDC, code=6001),
+          "dispatch above idle USDC refused")
+    # part of the order cannot be placed: the operator sends it back
+    back = total0 * 5 // 100
+    check(fails("agv-curator", TENKA, "cancel_transit", "--amount", back), "non-operator cannot cancel transit")
+    check(fails("agv-operator", TENKA, "cancel_transit", "--amount", tenka_amt + 1, code=6002),
+          "cancel above in-transit refused")
+    invoke("agv-operator", TENKA, "cancel_transit", "--amount", back)
+    check(num(view(TENKA, "in_transit")) == tenka_amt - back, "cancel_transit lowers in-transit")
+    check(usdc_balance(TENKA) == back, "cancelled USDC is idle on the adapter again")
+    check(num(view(TENKA, "total_value")) == tenka_amt, "cancel_transit leaves the position value unchanged")
+    invoke("agv-operator", TENKA, "dispatch", "--amount", back)
+    # the operator subscribes all but `lost`, which a failed order loses
+    lost = 2 * USDC
+    sub = tenka_amt - lost
+    units = sub * ONE // tk_price // 10  # 7dp USDC -> 6dp tkUSD at price
+    check(fails("agv-operator", TENKA, "confirm_subscription", "--usdc", sub,
+                "--units", units * 90 // 100, code=6006), "fill 10% off the oracle price refused")
+    check(fails("agv-curator", TENKA, "confirm_subscription", "--usdc", sub, "--units", units),
+          "non-operator cannot confirm a subscription")
+    check(fails("agv-operator", TENKA, "confirm_subscription", "--usdc", tenka_amt + USDC,
+                "--units", (tenka_amt + USDC) * ONE // tk_price // 10, code=6002),
+          "subscription above in-transit refused")
+    invoke("agv-operator", TENKA, "confirm_subscription", "--usdc", sub, "--units", units)
+    check(num(view(TENKA, "units")) == units, f"adapter books {units / 1e6:.2f} tkUSD")
+    check(num(view(TENKA, "in_transit")) == lost, f"{lost / USDC:.0f} USDC still in transit")
     tv = num(view(TENKA, "total_value"))
     check(abs(tv - tenka_amt) <= tenka_amt // 1_000_000 + 10, f"Tenka position value {tv} ~ {tenka_amt}")
     invariants(users, "tenka subscribed")
 
-    log("== phase 5: yield")
+    log("== phase 5: write-off and engine rewiring (vault paused)")
+    check(fails("agama", TENKA, "write_off_transit", "--amount", lost, code=6012),
+          "write-off refused while the vault is not paused")
+    check(fails("agama", VAULT, "set_engine", "--engine", ENGINE, code=3009),
+          "replacing the engine refused while the vault is not paused")
+    invoke("agama", VAULT, "pause", "--caller", owner)
+    check(view(VAULT, "paused") is True, "vault paused")
+    invoke("agama", VAULT, "set_engine", "--engine", ENGINE)
+    check(view(VAULT, "engine") == ENGINE, "paused: the owner can rewire the engine")
+    check(fails("agv-operator", TENKA, "write_off_transit", "--amount", lost), "only the owner writes off")
+    check(fails("agama", TENKA, "write_off_transit", "--amount", lost + 1, code=6002),
+          "write-off above in-transit refused")
+    ta0 = num(view(VAULT, "total_assets"))
+    invoke("agama", TENKA, "write_off_transit", "--amount", lost)
+    check(num(view(TENKA, "in_transit")) == 0, "written-off USDC leaves in-transit")
+    check(num(view(VAULT, "total_assets")) == ta0 - lost, f"total assets down exactly {lost / USDC:.0f} USDC")
+    invoke("agama", VAULT, "unpause", "--caller", owner)
+    check(view(VAULT, "paused") is False, "vault unpaused")
+    invariants(users, "written off")
+
+    log("== phase 6: yield")
     before = num(view(VAULT, "convert_to_assets", "--shares", USDC))
     now = int(time.time()) - 5
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
            "--price", tk_price * 1003 // 1000, "--timestamp", now)
-    invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", BOND_FEED,
-           "--price", cetes * 1001 // 1000, "--timestamp", now)
     after = num(view(VAULT, "convert_to_assets", "--shares", USDC))
     check(after > before, f"agUSD price rose {before} -> {after}")
     invariants(users, "yield")
 
-    log("== phase 6: sync exits within liquidity")
+    log("== phase 7: sync exits within liquidity")
     small = users[1]
     mw = num(view(VAULT, "max_withdraw", "--owner", addr(small)))
     take = min(mw, 5 * USDC)
@@ -324,47 +389,63 @@ def main():
                 "--owner", addr(big), "--operator", addr(users[2])), "cannot redeem someone else's shares")
     invariants(users, "sync exits")
 
-    log("== phase 7: queue (big exits)")
+    log("== phase 8: queue (big exits)")
     dust = users[3]
-    check(fails(dust, VAULT, "request_redeem", "--shares", USDC // 2, "--owner", addr(dust)),
-          "a request under 1 USDC that is not the whole position is refused")
+    check(fails(dust, VAULT, "request_redeem", "--shares", USDC // 2, "--owner", addr(dust), code=3008),
+          "a request worth under 1 USDC is refused")
     queued = []
     for u in sorted(users, key=lambda u: -num(view(VAULT, "balance", "--account", addr(u))))[:4]:
         sh_ = num(view(VAULT, "balance", "--account", addr(u)))
         rid = num(invoke(u, VAULT, "request_redeem", "--shares", sh_, "--owner", addr(u)))
         queued.append((u, rid, sh_))
     log(f"   queued {[(q[0], q[1]) for q in queued]}")
-    check(num(view(VAULT, "max_withdraw", "--owner", addr(users[-1]))) == 0, "queue owed more than liquidity: sync exits closed")
-    check(fails("agv-curator", ENGINE, "allocate", "--adapter", BONDS, "--amount", USDC),
+    check(num(view(VAULT, "pending_shares")) == sum(q[2] for q in queued), "pending shares = queued shares")
+    check(num(view(VAULT, "max_withdraw", "--owner", addr(users[-1]))) == 0,
+          "queue owed more than liquidity: sync exits closed")
+    check(fails("agv-curator", ENGINE, "allocate", "--adapter", TENKA, "--amount", USDC),
           "no allocation while the queue is not covered")
-    # cancel the last one and requeue it
+    # cancel the last one and requeue it: it keeps its place at the tail
     cu, cid, csh = queued.pop()
     check(fails(users[0] if users[0] != cu else users[1], VAULT, "cancel_redeem", "--id", cid),
           "only the owner cancels")
     invoke(cu, VAULT, "cancel_redeem", "--id", cid)
     check(num(view(VAULT, "balance", "--account", addr(cu))) == csh, f"{cu} cancel returned the shares")
+    check(view(VAULT, "redeem_request", "--id", cid) is None, "cancelled request removed")
     rid = num(invoke(cu, VAULT, "request_redeem", "--shares", csh, "--owner", addr(cu)))
+    check(rid > max(q[1] for q in queued), "requeued request goes to the tail")
     queued.append((cu, rid, csh))
     processed = num(invoke("agv-curator", VAULT, "process_redeems", "--max", 10))
     log(f"   processed before unwinding: {processed}")
     invariants(users, "queued")
 
-    log("== phase 8: unwind (bonds on-chain, Tenka via operator) and process")
-    held_bonds = num(view(BONDS, "bonds"))
-    invoke("agv-operator", BONDS, "dispatch_bonds", "--bonds", held_bonds)
-    proceeds = held_bonds * (cetes * 1001 // 1000) // ONE
-    mint(operator, proceeds)  # Etherfuse pays the sale
-    invoke("agv-operator", BONDS, "settle_sale", "--bonds", held_bonds, "--usdc", proceeds)
-    invoke("agv-curator", ENGINE, "deallocate", "--adapter", BONDS, "--amount", proceeds)
-    check(num(view(BONDS, "total_value")) == 0, "CETES sold and USDC returned to the vault")
+    log("== phase 9: Tenka redemption through the operator, then process")
     held = num(view(TENKA, "units"))
-    price_now = int(view(ORACLE, "lastprice", "--asset", TKUSD)["price"])
-    redeem_units = held * 8 // 10
-    usdc_back = redeem_units * price_now * 10 // ONE
+    price_now = tk_price_now()
+    redeem_units = held * 9 // 10
+    usdc_back = units_value(redeem_units, price_now)
+    check(fails("agv-operator", TENKA, "settle_redemption", "--units", redeem_units,
+                "--usdc", usdc_back * 95 // 100, code=6006), "redemption paid 5% short refused")
+    check(fails("agv-operator", TENKA, "settle_redemption", "--units", held + 1,
+                "--usdc", units_value(held + 1, price_now), code=6003), "redemption above units held refused")
+    check(fails("agv-curator", TENKA, "settle_redemption", "--units", redeem_units, "--usdc", usdc_back),
+          "non-operator cannot settle a redemption")
+    op0 = usdc_balance(operator)
     invoke("agv-operator", TENKA, "settle_redemption", "--units", redeem_units, "--usdc", usdc_back)
+    check(num(view(TENKA, "units")) == held - redeem_units, "redeemed units removed")
+    check(usdc_balance(TENKA) == usdc_back and usdc_balance(operator) == op0 - usdc_back,
+          f"operator paid {usdc_back / USDC:.2f} USDC into the adapter")
+    check(fails("agv-operator", TENKA, "dispatch", "--amount", usdc_back, code=6010),
+          "dispatch refused while the queue waits for that USDC")
+    check(fails("agv-operator", ENGINE, "deallocate", "--adapter", TENKA, "--amount", usdc_back),
+          "non-curator cannot deallocate")
+    lq0 = num(view(VAULT, "liquid_assets"))
     invoke("agv-curator", ENGINE, "deallocate", "--adapter", TENKA, "--amount", usdc_back)
+    check(num(view(VAULT, "liquid_assets")) == lq0 + usdc_back, "deallocate returned the USDC to the vault")
     processed = num(invoke("agv-curator", VAULT, "process_redeems", "--max", 10))
     check(processed >= 1, f"processed {processed} queued redemptions")
+    order = [view(VAULT, "redeem_request", "--id", q[1]) is None for q in sorted(queued, key=lambda q: q[1])]
+    check(all(order[i] or not any(order[i + 1:]) for i in range(len(order))),
+          f"queue paid strictly in order (processed flags by id: {order})")
     invariants(users, "processed")
     paid = 0
     for u, rid, _ in queued:
@@ -377,25 +458,34 @@ def main():
             log(f"   {u}: deposited {deposits[u] / USDC:.2f}, got {c / USDC:.4f} ({gain / USDC:+.4f})")
             paid += 1
     check(paid >= 1, "queued holders paid")
+    check(fails(queued[0][0], VAULT, "claim", "--owner", addr(queued[0][0]), code=3005),
+          "a second claim has nothing to pay")
     invariants(users, "claimed")
 
-    log("== phase 9: pause")
+    log("== phase 10: pause")
     invoke("agama", VAULT, "pause", "--caller", owner)
     u = users[-1]
     check(num(view(VAULT, "max_deposit", "--receiver", addr(u))) == 0, "paused: max_deposit = 0")
     check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
                 "--operator", addr(u)), "paused: deposit fails")
+    check(fails(u, VAULT, "request_redeem", "--shares", USDC, "--owner", addr(u)), "paused: request_redeem fails")
+    check(fails("agv-curator", VAULT, "process_redeems", "--max", 1), "paused: process_redeems fails")
     check(fails("agv-curator", VAULT, "pause", "--caller", curator), "only owner pauses")
+    check(fails("agv-curator", VAULT, "unpause", "--caller", curator), "only owner unpauses")
     invoke("agama", VAULT, "unpause", "--caller", owner)
     invoke(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
            "--operator", addr(u))
     check(True, "unpaused: deposit works")
 
-    log("== phase 10: stale price freezes valuation")
+    log("== phase 11: stale price freezes valuation")
+    check(fails("agv-curator", TENKA, "set_limits", "--max_age", 1, "--max_slippage_bps", 100),
+          "only the owner sets adapter limits")
     invoke("agama", TENKA, "set_limits", "--max_age", 1, "--max_slippage_bps", 100)
     time.sleep(8)
     check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
-                "--operator", addr(u)), "stale tkUSD price: deposit refused")
+                "--operator", addr(u), code=6004), "stale tkUSD price: deposit refused")
+    check(fails(u, VAULT, "withdraw", "--assets", USDC, "--receiver", addr(u), "--owner", addr(u),
+                "--operator", addr(u), code=6004), "stale tkUSD price: withdraw refused")
     invoke("agama", TENKA, "set_limits", "--max_age", 14 * 86400, "--max_slippage_bps", 100)
     invoke(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
            "--operator", addr(u))
