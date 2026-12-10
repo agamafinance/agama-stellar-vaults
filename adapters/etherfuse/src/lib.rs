@@ -54,6 +54,9 @@ pub enum AdapterError {
     InvalidConfig = 7006,
     ExceedsInTransit = 7007,
     InsufficientBonds = 7008,
+    RenounceDisabled = 7009,
+    /// More bonds recognised than the adapter holds unaccounted.
+    NoSurplusBonds = 7010,
 }
 
 #[contracttype]
@@ -80,6 +83,16 @@ enum DataKey {
     Config,
     UsdcInTransit,
     BondsInTransit,
+    /// Bonds the adapter bought and still holds. Its own count, not the raw
+    /// token balance: a bond transfer from anyone must not change the value
+    /// (or make an empty adapter depend on a price).
+    BondsHeld,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondsRecognised {
+    pub bonds: i128,
 }
 
 #[contractevent]
@@ -298,6 +311,7 @@ impl EtherfuseAdapter {
         check_fill(e, &c, usdc, bonds);
         token::Client::new(e, &c.bond).transfer(&c.operator, e.current_contract_address(), &bonds);
         put(e, &DataKey::UsdcInTransit, t - usdc);
+        put(e, &DataKey::BondsHeld, get(e, &DataKey::BondsHeld) + bonds);
         Purchased { usdc, bonds }.publish(e);
     }
 
@@ -308,10 +322,12 @@ impl EtherfuseAdapter {
         let c = config(e);
         c.operator.require_auth();
         positive(e, bonds);
-        if bonds > balance(e, &c.bond) {
+        let held = get(e, &DataKey::BondsHeld);
+        if bonds > held {
             panic_with_error!(e, AdapterError::InsufficientBonds);
         }
         token::Client::new(e, &c.bond).transfer(&e.current_contract_address(), &c.operator, &bonds);
+        put(e, &DataKey::BondsHeld, held - bonds);
         put(
             e,
             &DataKey::BondsInTransit,
@@ -331,6 +347,7 @@ impl EtherfuseAdapter {
         }
         token::Client::new(e, &c.bond).transfer(&c.operator, e.current_contract_address(), &bonds);
         put(e, &DataKey::BondsInTransit, t - bonds);
+        put(e, &DataKey::BondsHeld, get(e, &DataKey::BondsHeld) + bonds);
         SaleCancelled { bonds }.publish(e);
     }
 
@@ -364,9 +381,23 @@ impl EtherfuseAdapter {
         get(e, &DataKey::BondsInTransit)
     }
 
-    /// Bonds held on the adapter.
+    /// Bonds held on the adapter, as booked.
     pub fn bonds(e: &Env) -> i128 {
-        balance(e, &config(e).bond)
+        get(e, &DataKey::BondsHeld)
+    }
+
+    /// Books bonds that reached the adapter outside `confirm_purchase` /
+    /// `cancel_sale` (a plain transfer back from the operator). Owner only:
+    /// it raises the vault's value.
+    #[only_owner]
+    pub fn recognise_bonds(e: &Env, bonds: i128) {
+        positive(e, bonds);
+        let held = get(e, &DataKey::BondsHeld);
+        if bonds > balance(e, &config(e).bond) - held {
+            panic_with_error!(e, AdapterError::NoSurplusBonds);
+        }
+        put(e, &DataKey::BondsHeld, held + bonds);
+        BondsRecognised { bonds }.publish(e);
     }
 }
 
@@ -378,7 +409,7 @@ impl StrategyAdapter for EtherfuseAdapter {
 
     fn total_value(e: Env) -> i128 {
         let c = config(&e);
-        let bonds = balance(&e, &c.bond) + get(&e, &DataKey::BondsInTransit);
+        let bonds = get(&e, &DataKey::BondsHeld) + get(&e, &DataKey::BondsInTransit);
         balance(&e, &c.asset) + get(&e, &DataKey::UsdcInTransit) + bonds_value(&e, &c, bonds)
     }
 
@@ -405,4 +436,10 @@ impl StrategyAdapter for EtherfuseAdapter {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for EtherfuseAdapter {}
+impl Ownable for EtherfuseAdapter {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        panic_with_error!(e, AdapterError::RenounceDisabled);
+    }
+}

@@ -59,7 +59,7 @@ fn setup<'a>() -> S<'a> {
     let feed = Asset::Stellar(bond.clone());
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&feed, &200);
-    oracle.set_price(&reporter, &feed, &CETES_PRICE, &(10 * DAY));
+    oracle.force_price(&feed, &CETES_PRICE, &(10 * DAY));
     let cfg = Config {
         engine: engine.clone(),
         asset: usdc.clone(),
@@ -276,4 +276,22 @@ fn slippage_tolerance_is_capped() {
     let s = setup();
     assert!(s.a.try_set_limits(&3_600, &501).is_err());
     s.a.set_limits(&3_600, &500);
+}
+
+#[test]
+fn donated_bonds_change_nothing_until_recognised() {
+    // Audit case: dust bonds sent by anyone used to make an empty adapter
+    // depend on a (possibly stale) price and freeze the vault.
+    let s = setup();
+    s.e.ledger().set_timestamp(12 * DAY); // feed stale
+    assert_eq!(s.a.total_value(), 0);
+    let attacker = Address::generate(&s.e);
+    s.mint_bond.mint(&attacker, &17);
+    s.bond.transfer(&attacker, &s.a.address, &17);
+    assert_eq!(s.a.total_value(), 0, "no price needed, no value added");
+    assert_eq!(s.a.bonds(), 0);
+    // the owner can book them on purpose
+    assert!(s.a.try_recognise_bonds(&18).is_err());
+    s.a.recognise_bonds(&17);
+    assert_eq!(s.a.bonds(), 17);
 }
