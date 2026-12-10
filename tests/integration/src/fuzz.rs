@@ -1621,6 +1621,11 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
     if unit_delta < 0 || raw_delta < 0 {
         fx.down += (-unit_delta).max(-raw_delta) + 1;
     }
+    if fell && fx.wrote.is_some() {
+        // a target drop is a fall: it voids a subscription's negative
+        // deferral (F-E), whose value is lost at once like any fall
+        fx.down += (-pre.deferred).max(0) + 1;
+    }
     check(w, &pre, &post, &fx)
 }
 

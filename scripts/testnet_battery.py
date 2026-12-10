@@ -454,9 +454,17 @@ def battery(a):
               f"total assets took {ta - ta_before} of the {full_step} step at once (< 10%)")
         check(fails("agv-curator", ORACLE, "set_unlock_secs", "--asset", TKUSD, "--unlock_secs", 0),
               "only the owner sets unlock_secs")
-        # release the rest now, so later phases read settled prices
+        # lowering the setting never speeds up a running release (fuzz F-A)
+        u0 = tk_unlocked_now()
         invoke("agama", ORACLE, "set_unlock_secs", "--asset", TKUSD, "--unlock_secs", 0)
-    check(tk_unlocked_now() == stepped, "with unlock_secs 0 the step is fully released")
+        check(tk_unlocked_now() < stepped and tk_unlocked_now() >= u0,
+              "unlock_secs 0 does not release the running step at once")
+        # settle prices for the later phases: the owner reprices down (a fall
+        # applies at once) and back up, which with unlock_secs 0 is immediate
+        now = int(time.time()) - 4
+        invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price, "--timestamp", now)
+        invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", stepped, "--timestamp", now + 1)
+    check(tk_unlocked_now() == stepped, "with unlock_secs 0 a new step is released at once")
     check(num(view(VAULT, "total_assets")) == ta_before + full_step,
           f"total assets up by the full step {full_step}")
     after = num(view(VAULT, "convert_to_assets", "--shares", USDC))
