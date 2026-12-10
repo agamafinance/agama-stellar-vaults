@@ -113,8 +113,9 @@ except RuntimeError as e:
     log(f"old vault not paused: {str(e)[-200:]}")
 
 retired = dict(old.get("retired", {}))
-retired.update({f"{k}V3": v for k, v in OC.items()})
-retired["soroswapPairV3"] = old["soroswap"]["pair"]
+tag = time.strftime("%Y%m%d%H%M")
+retired.update({f"{k}@{tag}": v for k, v in OC.items()})
+retired[f"soroswapPair@{tag}"] = old["soroswap"]["pair"]
 out = {
     "network": "testnet",
     "usdc": USDC,

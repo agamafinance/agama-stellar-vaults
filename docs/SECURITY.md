@@ -200,5 +200,16 @@ supply-chain run (`docs/threat-model/scout-triage.md`), and Certora Sunbeam spec
 - **Tooling**: Scout's clean result was an aborted run; it now analyses every crate. Toolchain and dependency
   versions are pinned, CI builds `--locked`.
 
-In progress: profit unlocking (price rises released linearly over 7 days, against NAV-step front-running) and a
-rolling loss budget on operator fills (against fill-band cycling).
+- **NAV-step front-running** (high): the weekly tkUSD step is visible on Ethereum before it is pushed; a
+  deposit just before and a redemption just after took up to ~95% of holders' yield, risk-free at a 0% reserve
+  (PoC: 500 USDC per 0.1% step on a 1M vault with a 1M deposit). The oracle now releases price rises linearly
+  over `unlock_secs` (7 days for TKUSD; falls apply at once) and the adapter values units at
+  `unlocked_price`. Same PoC: 0 USDC when exiting right after the push. Fills keep the raw price.
+- **Operator fill-band cycling** (high with a stolen operator key): each fill was bounded, cycles were not
+  (10 cycles took 18% of a 1M vault). Fill losses now count against a rolling 7-day budget, 10 bps of the
+  adapter's value by default (owner-set, at most 100). The CCTP message hash is in `RedemptionReceived`.
+- **Oracle feed list** (low, Scout): capped at 16 feeds.
+
+Residual, documented: a fill during an unlock moves the share price by at most the locked part of the step on
+that fill; the budget window is fixed, so up to twice the budget can be lost across a boundary; the budget must
+be sized to Tenka's real spreads before mainnet.
