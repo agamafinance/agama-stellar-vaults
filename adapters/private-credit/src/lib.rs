@@ -164,6 +164,8 @@ enum DataKey {
     Config,
     InTransit,
     Units,
+    /// (USDC decimals, oracle decimals), cached on first use.
+    Decimals,
 }
 
 #[contractevent]
@@ -262,6 +264,21 @@ fn validate(e: &Env, c: &Config) {
 }
 
 /// Value of `units` at the oracle price, refusing a missing or stale price.
+/// USDC and oracle decimals, read once and kept: both are fixed at their
+/// contracts' construction, and every valuation would otherwise pay two
+/// cross-contract calls for them.
+fn decimals(e: &Env, c: &Config, oracle: &Sep40OracleClient) -> (u32, u32) {
+    if let Some(d) = e.storage().instance().get(&DataKey::Decimals) {
+        return d;
+    }
+    let d = (
+        token::Client::new(e, &c.asset).decimals(),
+        oracle.decimals(),
+    );
+    e.storage().instance().set(&DataKey::Decimals, &d);
+    d
+}
+
 fn units_value(e: &Env, c: &Config, units: i128) -> i128 {
     if units == 0 {
         return 0;
@@ -273,12 +290,12 @@ fn units_value(e: &Env, c: &Config, units: i128) -> i128 {
     if e.ledger().timestamp().saturating_sub(p.timestamp) > c.max_age {
         panic_with_error!(e, AdapterError::StalePrice);
     }
-    let asset_decimals = token::Client::new(e, &c.asset).decimals();
+    let (asset_decimals, oracle_decimals) = decimals(e, c, &oracle);
     value_of(
         units,
         p.price,
         c.unit_decimals,
-        oracle.decimals(),
+        oracle_decimals,
         asset_decimals,
     )
     .unwrap_or_else(|| panic_with_error!(e, AdapterError::Overflow))
