@@ -4,3 +4,5 @@
 extern crate std;
 #[cfg(test)]
 mod flow;
+#[cfg(test)]
+mod fuzz;
