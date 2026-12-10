@@ -331,3 +331,43 @@ fn the_reserve_floor_does_not_count_usdc_owed_to_the_queue() {
         "floor still holds after the queue is paid"
     );
 }
+
+#[test]
+fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
+    // Audit case: the push was refused and the vault kept paying par for up
+    // to max_age while tkUSD had fallen 20%.
+    let s = deploy();
+    s.engine.set_reserve_floor(&0);
+    s.engine.set_adapter_cap(&s.tenka.address, &10_000);
+    let alice = s.user(1_000 * USDC);
+    let bob = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.vault.deposit(&(1_000 * USDC), &bob, &bob, &bob);
+    s.vault.request_redeem(&(100 * USDC), &bob);
+    s.vault.process_redeems(&5);
+    s.engine.allocate(&s.tenka.address, &(1_900 * USDC));
+    s.tenka.dispatch(&(1_900 * USDC));
+    s.tenka.confirm_subscription(&(1_900 * USDC), &(1_900 * TK));
+    s.at(100 * DAY + 600);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 8 / 10), &(100 * DAY + 600));
+    assert!(s.oracle.is_halted(&tkusd()));
+    let carol = s.user(500 * USDC);
+    assert!(
+        s.vault
+            .try_deposit(&(500 * USDC), &carol, &carol, &carol)
+            .is_err(),
+        "no entry at the old price"
+    );
+    assert!(
+        s.vault.try_redeem(&USDC, &alice, &alice, &alice).is_err(),
+        "no exit either"
+    );
+    // what was already processed stays payable
+    assert_eq!(s.vault.claim(&bob), 100 * USDC);
+    // the owner confirms the loss; the vault reopens at the new price
+    s.at(100 * DAY + 700);
+    s.oracle
+        .force_price(&tkusd(), &(ONE * 8 / 10), &(100 * DAY + 700));
+    assert!(s.vault.try_deposit(&USDC, &carol, &carol, &carol).is_ok());
+}
