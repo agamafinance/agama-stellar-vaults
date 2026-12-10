@@ -135,9 +135,10 @@ pub fn process(e: &Env, max: u32) -> u32 {
     let mut supply = total_supply(e);
     let mut total = AgamaVault::total_assets(e);
     let mut liquid = accounting::liquid_assets(e);
-    // Nothing is paid at a zero NAV: queued shares would burn for nothing and
-    // the remaining holders would take the recovery (deposits close too).
-    if supply > 0 && total <= 0 {
+    // Nothing is paid while the vault is written off: queued shares would
+    // burn for (almost) nothing and the remaining holders would take the
+    // recovery. Deposits close on the same test.
+    if accounting::impaired(supply, total) {
         return 0;
     }
 

@@ -116,8 +116,18 @@ fn check_deposit(e: &Env) {
     }
 }
 
-fn deposits_closed(e: &Env) -> bool {
-    total_supply(e) > 0 && AgamaVault::total_assets(e) <= 0
+/// Below this share price (assets per share, as a fraction) the vault counts as
+/// written off: deposits and queue processing close. A bare `total <= 0` test
+/// is reopened by donating one stroop; 1% of par is not cheap to fake, and a
+/// real write-down is done with the vault paused anyway.
+pub const IMPAIRED_PRICE_DEN: i128 = 100;
+
+pub fn deposits_closed(e: &Env) -> bool {
+    impaired(total_supply(e), AgamaVault::total_assets(e))
+}
+
+pub fn impaired(supply: i128, total: i128) -> bool {
+    supply > 0 && total.saturating_mul(IMPAIRED_PRICE_DEN) < supply
 }
 
 impl AgamaVault {

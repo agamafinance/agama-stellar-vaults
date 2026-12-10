@@ -501,3 +501,24 @@ fn the_owner_cannot_renounce() {
     let s = setup();
     assert!(s.vault.try_renounce_ownership().is_err());
 }
+
+#[test]
+fn a_one_stroop_donation_does_not_reopen_a_written_off_vault() {
+    // Review case: the zero-NAV guard used to reopen on any donation.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    let mallory = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &bob);
+    s.engine.set_value(&0);
+    s.usdc_admin.mint(&s.vault.address, &1);
+    assert_eq!(s.vault.process_redeems(&1), 0);
+    assert!(s
+        .vault
+        .try_deposit(&(10 * USDC), &mallory, &mallory, &mallory)
+        .is_err());
+    assert_eq!(s.vault.max_deposit(&mallory), 0);
+}
