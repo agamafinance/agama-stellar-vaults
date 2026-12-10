@@ -118,7 +118,7 @@ needed.
 ## 4. Did we do a good job?
 
 - **Has the data flow diagram been referenced since it was created?** Yes. It was redrawn for the 100% tkUSD
-  scope (the Stablebond adapter and its feed are gone; CCTP, Circle Iris, the Ethereum Safe, Tenka and the
+  scope (a single adapter and a single feed; CCTP, Circle Iris, the Ethereum Safe, Tenka and the
   keeper's RPC are now explicit nodes) and each row of section 2 is tied to a trust boundary TB1–TB5 on it.
 - **Did the STRIDE model reveal new design issues?** Yes. Walking the keeper ↔ oracle boundary showed that
   `max_age` checks the relay rather than Tenka's NAV (finding 4) and that a second reporter adds liveness, not
