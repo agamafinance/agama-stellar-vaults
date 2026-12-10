@@ -139,7 +139,11 @@ pub trait VaultQueue {
 }
 
 /// Ceiling on the CCTP fee the owner can allow, in bps of the amount burned.
-pub const MAX_BRIDGE_FEE_BPS: u32 = 100;
+/// Zero: Circle attests Stellar burns at standard finality, without a fee, and
+/// any fee would make the share price dip at dispatch and jump back at
+/// subscription, a window a depositor could time. The field stays in `Bridge`
+/// for a future route that needs one.
+pub const MAX_BRIDGE_FEE_BPS: u32 = 0;
 
 #[contracttype]
 #[derive(Clone)]
@@ -308,13 +312,6 @@ impl PrivateCreditAdapter {
         c.max_age = max_age;
         c.max_slippage_bps = max_slippage_bps;
         validate(e, &c);
-        // A bridged amount is booked net of the CCTP fee; if Circle keeps less,
-        // the surplus is absorbed by the subscription fill, inside slippage.
-        if let Some(b) = e.storage().instance().get::<_, Bridge>(&DataKey::Bridge) {
-            if b.max_fee_bps > max_slippage_bps {
-                panic_with_error!(e, AdapterError::InvalidConfig);
-            }
-        }
         e.storage().instance().set(&DataKey::Config, &c);
         bump(e);
         LimitsSet {
@@ -331,7 +328,6 @@ impl PrivateCreditAdapter {
     pub fn set_bridge(e: &Env, bridge: Option<Bridge>) {
         if let Some(b) = &bridge {
             if b.max_fee_bps > MAX_BRIDGE_FEE_BPS
-                || b.max_fee_bps > config(e).max_slippage_bps
                 || (b.min_finality != 1000 && b.min_finality != 2000)
                 || b.mint_recipient == BytesN::from_array(e, &[0; 32])
             {

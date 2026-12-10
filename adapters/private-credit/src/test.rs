@@ -322,7 +322,7 @@ fn with_bridge(s: &S) -> MockMessengerClient<'static> {
         token_messenger: id.clone(),
         domain: 0,
         mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
-        max_fee_bps: 10,
+        max_fee_bps: 0,
         min_finality: 1000,
     }));
     MockMessengerClient::new(&s.e, &id)
@@ -340,7 +340,7 @@ fn bridged_dispatch_burns_to_the_configured_account() {
     assert_eq!(b.amount, 600 * USDC);
     assert_eq!(b.domain, 0);
     assert_eq!(b.recipient, BytesN::from_array(&s.e, &[7; 32]));
-    assert_eq!(b.max_fee, 600 * USDC * 10 / 10_000);
+    assert_eq!(b.max_fee, 0);
     assert_eq!(b.finality, 1000);
     assert_eq!(
         s.usdc.balance(&m.address),
@@ -357,8 +357,8 @@ fn bridged_dispatch_burns_to_the_configured_account() {
         0,
         "no allowance left behind"
     );
-    // CCTP may keep up to max_fee: only what is sure to arrive is booked.
-    let fee = 600 * USDC * 10 / 10_000;
+    // No fee asked: what is burned is what arrives.
+    let fee = 0;
     assert_eq!(s.a.in_transit(), 600 * USDC - fee);
     assert_eq!(
         s.a.total_value(),
@@ -399,14 +399,14 @@ fn clearing_the_bridge_goes_back_to_the_operator() {
 
 #[test]
 #[should_panic(expected = "Error(Contract, #6008)")]
-fn bridge_fee_is_capped() {
+fn a_bridge_fee_is_refused() {
     let s = setup();
     let id = s.e.register(MockMessenger, ());
     s.a.set_bridge(&Some(Bridge {
         token_messenger: id,
         domain: 0,
         mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
-        max_fee_bps: 101,
+        max_fee_bps: 1,
         min_finality: 1000,
     }));
 }
@@ -420,7 +420,7 @@ fn bridge_needs_a_recipient() {
         token_messenger: id,
         domain: 0,
         mint_recipient: BytesN::from_array(&s.e, &[0; 32]),
-        max_fee_bps: 10,
+        max_fee_bps: 0,
         min_finality: 1000,
     }));
 }
@@ -435,7 +435,7 @@ fn only_owner_sets_the_bridge() {
         token_messenger: id,
         domain: 0,
         mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
-        max_fee_bps: 10,
+        max_fee_bps: 0,
         min_finality: 1000,
     }));
 }
@@ -474,43 +474,29 @@ fn dispatch_resumes_once_the_queue_is_paid() {
 }
 
 #[test]
-fn bridge_fee_is_whole_micro_usdc() {
+fn bridged_dispatch_asks_for_no_fee() {
     let s = setup();
     let m = with_bridge(&s);
     s.fund(1_000 * USDC);
     s.a.dispatch(&(123_456_780));
-    let b = m.last().unwrap();
-    assert_eq!(b.max_fee % 10, 0);
-    assert_eq!(b.max_fee, 123_456_780 * 10 / 10_000 / 10 * 10);
+    assert_eq!(m.last().unwrap().max_fee, 0);
+    assert_eq!(s.a.in_transit(), 123_456_780, "booked in full, no dip");
 }
 
 #[test]
-fn bridge_fee_cannot_exceed_slippage() {
+fn bridge_finality_must_be_standard_or_fast() {
     let s = setup();
     let id = s.e.register(MockMessenger, ());
-    let b = |fee: u32, fin: u32| {
+    let b = |fin: u32| {
         Some(Bridge {
             token_messenger: id.clone(),
             domain: 0,
             mint_recipient: BytesN::from_array(&s.e, &[7; 32]),
-            max_fee_bps: fee,
+            max_fee_bps: 0,
             min_finality: fin,
         })
     };
-    // setup: max_slippage_bps = 100
-    assert!(s.a.try_set_bridge(&b(100, 1000)).is_ok());
-    assert!(
-        s.a.try_set_limits(&3600, &50).is_err(),
-        "slippage below the bridge fee"
-    );
-    s.a.set_bridge(&b(0, 2000));
-    assert!(s.a.try_set_limits(&3600, &50).is_ok());
-    assert!(
-        s.a.try_set_bridge(&b(60, 1000)).is_err(),
-        "fee above slippage"
-    );
-    assert!(
-        s.a.try_set_bridge(&b(0, 1500)).is_err(),
-        "finality must be 1000 or 2000"
-    );
+    assert!(s.a.try_set_bridge(&b(2000)).is_ok());
+    assert!(s.a.try_set_bridge(&b(1000)).is_ok());
+    assert!(s.a.try_set_bridge(&b(1500)).is_err());
 }
