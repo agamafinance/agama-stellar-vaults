@@ -115,7 +115,11 @@ impl Unlock {
         if self.secs == 0 || elapsed >= self.secs || self.target <= self.base {
             return self.target;
         }
-        self.base + (self.target - self.base) * elapsed as i128 / self.secs as i128
+        // Checked: a rise too large to interpolate is released at once rather
+        // than trapping every valuation (only an absurd forced price gets here).
+        (self.target - self.base)
+            .checked_mul(elapsed as i128)
+            .map_or(self.target, |d| self.base + d / self.secs as i128)
     }
 }
 
@@ -327,13 +331,16 @@ fn set_unlock_state(e: &Env, asset: &Asset, u: &Unlock) {
 
 /// Updates the unlock state for a recorded `price`. A rise from the price
 /// released so far starts a new unlock from there (no jump, even mid-unlock);
-/// a fall applies at once; a forced price resets it. Re-pushing the current
+/// a fall applies at once; a forced price follows the same rules. Re-pushing the current
 /// target leaves the unlock running: a keeper refreshing an unchanged price
 /// would otherwise restart it every round and never finish it.
-fn record_unlock(e: &Env, asset: &Asset, price: i128, forced: bool, secs: u64) {
+fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
     let now = e.ledger().timestamp();
     let next = match unlock_state(e, asset) {
-        Some(u) if !forced => {
+        // A forced price follows the same rules as a push (full-review F2):
+        // re-forcing the current target keeps a running release, a forced
+        // rise is released over `unlock_secs`, a forced fall applies at once.
+        Some(u) => {
             let cur = u.at(now);
             if price == u.target {
                 e.storage().persistent().extend_ttl(
@@ -343,11 +350,29 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, forced: bool, secs: u64) {
                 );
                 return;
             }
-            Unlock {
-                base: if price >= cur { cur } else { price },
-                target: price,
-                start: now,
-                secs,
+            let end = u.start.saturating_add(u.secs);
+            let running = now < end && u.target > u.base;
+            // Keep the running unlock's end time for a move that stays within
+            // what is still locked, or adds at most 1 bp to it: rounding noise
+            // in the relayed price must not restart the release (it would
+            // never finish), and a stale read just below the target must not
+            // wipe it. A fall below the released price applies at once; a
+            // real new rise starts its own full release.
+            let small_rise = price > u.target && (price - u.target).saturating_mul(BPS) <= u.target;
+            if running && price >= cur && (price < u.target || small_rise) {
+                Unlock {
+                    base: cur,
+                    target: price,
+                    start: now,
+                    secs: end - now,
+                }
+            } else {
+                Unlock {
+                    base: if price >= cur { cur } else { price },
+                    target: price,
+                    start: now,
+                    secs,
+                }
             }
         }
         _ => Unlock {
@@ -425,7 +450,7 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
     p.extend_ttl(&rec_key, TTL_THRESHOLD, TTL_EXTEND_TO);
     p.extend_ttl(&count_key, TTL_THRESHOLD, TTL_EXTEND_TO);
     p.extend_ttl(&DataKey::Feed(asset.clone()), TTL_THRESHOLD, TTL_EXTEND_TO);
-    record_unlock(e, asset, price, forced, cfg.unlock_secs);
+    record_unlock(e, asset, price, cfg.unlock_secs);
     bump(e);
     PriceUpdated {
         asset: asset.clone(),

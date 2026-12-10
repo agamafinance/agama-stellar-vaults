@@ -299,21 +299,29 @@ fn unlocked_price_is_none_exactly_when_lastprice_is() {
     // the halting push was not recorded, nor unlocked
     e.ledger().set_timestamp(T0 + 30);
     c.force_price(&tkusd(), &(ONE * 1005 / 1000), &(T0 + 30));
-    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1005 / 1000);
+    assert_eq!(c.lastprice(&tkusd()).unwrap().price, ONE * 1005 / 1000);
+    assert!(c.unlocked_price(&tkusd()).unwrap().price <= ONE * 1005 / 1000);
 }
 
 #[test]
-fn force_price_resets_the_unlock() {
+fn force_price_follows_the_unlock_rules() {
+    // Full-review F2: forcing a price used to release a running unlock at
+    // once (the halt runbook re-forces the last price), and a forced rise
+    // past the bound went in at once: both a front-runnable jump.
     let (e, rep, c) = unlocking();
     push(&e, &c, &rep, ONE * 101 / 100, T0 + 10);
     e.ledger().set_timestamp(T0 + 100);
-    // owner repricing, up or down, applies at once
-    c.force_price(&tkusd(), &(ONE * 103 / 100), &(T0 + 100));
-    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 103 / 100);
-    let u = c.unlock_state(&tkusd()).unwrap();
-    assert_eq!((u.base, u.target), (ONE * 103 / 100, ONE * 103 / 100));
+    // re-forcing the current target keeps the release running
+    c.force_price(&tkusd(), &(ONE * 101 / 100), &(T0 + 100));
+    assert!(c.unlocked_price(&tkusd()).unwrap().price < ONE * 1001 / 1000);
+    // a forced rise is released over unlock_secs too
     e.ledger().set_timestamp(T0 + 200);
-    c.force_price(&tkusd(), &(ONE * 90 / 100), &(T0 + 200));
+    c.force_price(&tkusd(), &(ONE * 103 / 100), &(T0 + 200));
+    assert!(c.unlocked_price(&tkusd()).unwrap().price < ONE * 1001 / 1000);
+    assert_eq!(unlocked_at(&e, &c, T0 + 200 + WEEK), ONE * 103 / 100);
+    // a forced fall applies at once
+    e.ledger().set_timestamp(T0 + 200 + WEEK + 1);
+    c.force_price(&tkusd(), &(ONE * 90 / 100), &(T0 + 200 + WEEK + 1));
     assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 90 / 100);
 }
 
@@ -372,7 +380,9 @@ fn the_bound_and_halt_work_on_raw_prices_as_before() {
     e.ledger().set_timestamp(T0 + 40);
     c.force_price(&tkusd(), &(ONE * 1015 / 1000), &(T0 + 40));
     assert!(!c.is_halted(&tkusd()));
-    assert_eq!(c.unlocked_price(&tkusd()).unwrap().price, ONE * 1015 / 1000);
+    // resuming at the last price keeps its release running
+    assert!(c.unlocked_price(&tkusd()).unwrap().price < ONE * 1001 / 1000);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE * 1015 / 1000);
 }
 
 #[test]
@@ -457,4 +467,31 @@ fn an_absurd_push_halts_instead_of_trapping() {
         17_014_118_346_046_923_173_168_730_381_588_411,
         1_000_000
     ));
+}
+
+#[test]
+fn noise_does_not_restart_a_running_unlock() {
+    // Off-chain review: any tiny change in the relayed price restarted the
+    // 7-day release, so it never finished and depositors bought below fair.
+    let (e, rep, c) = unlocking();
+    let step = ONE / 1_000;
+    push(&e, &c, &rep, ONE + step, T0 + 10);
+    // rounding noise (+10 stroops) at half time keeps the end time
+    push(&e, &c, &rep, ONE + step + 10, T0 + 10 + WEEK / 2);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE + step + 10);
+    // a stale read just below the target does not wipe the release either
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE + step, T0 + 10);
+    push(&e, &c, &rep, ONE + step - 10, T0 + 10 + WEEK / 2);
+    assert!(unlocked_at(&e, &c, T0 + 10 + WEEK / 2 + 1) >= ONE + step / 2);
+    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE + step - 10);
+    // a real new step mid-release still starts its own full release
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE + step, T0 + 10);
+    push(&e, &c, &rep, ONE + 2 * step, T0 + 10 + WEEK / 2);
+    assert!(unlocked_at(&e, &c, T0 + 10 + WEEK) < ONE + 2 * step);
+    assert_eq!(
+        unlocked_at(&e, &c, T0 + 10 + WEEK / 2 + WEEK),
+        ONE + 2 * step
+    );
 }
