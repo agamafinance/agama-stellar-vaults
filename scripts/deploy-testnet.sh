@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# Deploys the Agama contracts to Stellar testnet and wires them together.
+# Deploys the Agama contracts to Stellar testnet and wires them together:
+# vault (agUSD), allocation engine, oracle (TKUSD feed) and the Tenka adapter,
+# which takes 100% of the capital.
 #
-#   SOURCE=<stellar keys alias> USDC=<USDC SAC id> BOND=<Stablebond SAC id> \
+#   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
-#   [TKUSD_MAX_AGE=<s>] [BOND_MAX_AGE=<s>] ./scripts/deploy-testnet.sh
+#   [RESERVE_BPS=0] [TKUSD_MAX_AGE=<s>] \
+#   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address>] \
+#   ./scripts/deploy-testnet.sh
 #
 # SOURCE is the owner. Roles default to the owner; on mainnet the owner is a
-# multisig and every role is a dedicated account. Addresses are written to
-# $OUT (default deployments/testnet.json).
+# multisig and every role is a dedicated account. With CCTP_* set, `dispatch`
+# burns USDC through Circle CCTP to CCTP_RECIPIENT on the given domain (0 =
+# Ethereum Sepolia) at standard finality and no fee; without them it hands
+# USDC to the operator. Addresses are written to $OUT (default
+# deployments/testnet.json).
 set -euo pipefail
 
 NET=testnet
 : "${SOURCE:?set SOURCE to a stellar keys alias}"
 : "${USDC:?set USDC to the testnet USDC contract id}"
-: "${BOND:?set BOND to the Stablebond (e.g. CETES) contract id}"
 ME=$(stellar keys address "$SOURCE")
 CURATOR=${CURATOR:-$ME}
 OPERATOR=${OPERATOR:-$ME}
@@ -21,8 +27,8 @@ REPORTER=${REPORTER:-$ME}
 W=target/wasm32v1-none/release
 DAY=86400
 OUT=${OUT:-deployments/testnet.json}
+RESERVE_BPS=${RESERVE_BPS:-0}
 TKUSD_MAX_AGE=${TKUSD_MAX_AGE:-$((14*DAY))}
-BOND_MAX_AGE=${BOND_MAX_AGE:-3600}
 
 stellar contract build --quiet 2>/dev/null || stellar contract build
 
@@ -43,38 +49,41 @@ ORACLE=$(deploy agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --de
 
 invoke "$ORACLE" set_reporter --reporter "$REPORTER" --allowed true
 invoke "$ORACLE" add_feed --asset '{"Other":"TKUSD"}' --max_deviation_bps 500
-invoke "$ORACLE" add_feed --asset "{\"Stellar\":\"$BOND\"}" --max_deviation_bps 200
 
 TENKA=$(deploy agama_private_credit_adapter --owner "$ME" --config "{
   \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"operator\":\"$OPERATOR\",\"oracle\":\"$ORACLE\",
   \"feed\":{\"Other\":\"TKUSD\"},\"unit_decimals\":6,\"max_age\":$TKUSD_MAX_AGE,\"max_slippage_bps\":100}")
-BONDS=$(deploy agama_etherfuse_adapter --owner "$ME" --config "{
-  \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"bond\":\"$BOND\",\"operator\":\"$OPERATOR\",
-  \"oracle\":\"$ORACLE\",\"feed\":{\"Stellar\":\"$BOND\"},\"max_age\":$BOND_MAX_AGE,\"max_slippage_bps\":100}")
+
+BRIDGE=null
+if [ -n "${CCTP_RECIPIENT:-}" ]; then
+  : "${CCTP_MESSENGER:?set CCTP_MESSENGER to the CCTP TokenMessengerMinter contract id}"
+  R=$(echo "$CCTP_RECIPIENT" | tr 'A-F' 'a-f' | sed 's/^0x//')
+  BRIDGE="{\"token_messenger\":\"$CCTP_MESSENGER\",\"domain\":${CCTP_DOMAIN:-0},\"mint_recipient\":\"000000000000000000000000$R\",\"max_fee_bps\":0,\"min_finality\":2000}"
+  invoke "$TENKA" set_bridge --bridge "$BRIDGE"
+fi
 
 invoke "$VAULT" set_engine --engine "$ENGINE"
-invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 7000
-invoke "$ENGINE" register_adapter --adapter "$BONDS" --originator EFUSE --jurisdiction MX --cap_bps 5000
-invoke "$ENGINE" set_reserve_floor --bps 1000
+invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 10000
+invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
 
 mkdir -p deployments
 cat > "$OUT" <<JSON
 {
   "network": "testnet",
   "usdc": "$USDC",
-  "bond": "$BOND",
   "owner": "$ME",
   "curator": "$CURATOR",
   "operator": "$OPERATOR",
   "reporter": "$REPORTER",
+  "reserveFloorBps": $RESERVE_BPS,
+  "tenkaBridge": $BRIDGE,
   "contracts": {
     "vault": "$VAULT",
     "allocationEngine": "$ENGINE",
     "oracle": "$ORACLE",
-    "privateCreditAdapter": "$TENKA",
-    "etherfuseAdapter": "$BONDS"
+    "privateCreditAdapter": "$TENKA"
   }
 }
 JSON
 cat "$OUT"
-echo "Next: seed the vault with a first deposit that is never redeemed, then push TKUSD and bond prices."
+echo "Next: the owner opens the TKUSD feed (force_price), then seeds the vault with a first deposit that is never redeemed."
