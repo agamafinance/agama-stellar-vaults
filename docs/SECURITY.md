@@ -152,6 +152,28 @@ scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed
 - **Loose price bound** (medium, configuration): the TKUSD bound is now 50 bps per one-day window (tkUSD moves
   about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts.
 
-Open: USDC returning through CCTP lands on the operator's Stellar account before `settle_redemption` pulls it
-(a custody gap; a CCTP mint recipient set to the adapter would close it); a single reporter (no quorum); if
-Circle ever requires a fee on Stellar burns, `dispatch` reverts and the fallback is `set_bridge(None)`.
+- **CCTP return custody gap** (medium, closed after this pass): USDC coming back from Ethereum was minted to the
+  operator's Stellar account (through Circle's forwarder) and pulled in by `settle_redemption`, so the operator
+  held the vault's money in between. Minting to the adapter with a public relay would not do either: `idle` is the
+  adapter's USDC balance, so USDC landing outside an accounting call would be counted twice (with the units still
+  booked), a NAV jump anyone could time by relaying the attestation. Now the burn on Ethereum names the adapter as
+  both `mintRecipient` and `destinationCaller`, and `receive_redemption(units, message, attestation)` (operator)
+  has the adapter call Circle's `MessageTransmitter.receive_message` itself, book its balance change (checked
+  against the oracle value of `units`) and remove the units in the same call. Circle's code (`circlefin/stellar-cctp`,
+  `message-transmitter-v2/src/storage.rs`) requires the caller's auth and compares its 32 bytes with
+  `destinationCaller`; a contract's auth exists only when it is the direct caller, so nobody else can complete the
+  mint. Verified on testnet (adapter `CBJ2WNF5CNGXW2YC53U367QZGGEOBXEIPNMCZ7AYGRBA6TYWIDVMRYCD`, two Sepolia burns
+  of 2 and 1 USDC with fast finality): the adapter received 1.9998 and 0.9999 USDC (2 and 1 units removed,
+  operator balance unchanged); a relayer calling as itself fails with `InvalidDestinationCaller` (#6906), naming
+  the adapter fails on auth (`Error(Auth, InvalidAction)`, tx `6803906a…3de2` failed on chain), Circle's forwarder
+  refuses the message (`InvalidMintRecipient`, #7301), a fill 11% off is refused (`SlippageTooHigh`). Unit tests:
+  `receive_books_the_minted_delta`, `the_fee_is_not_booked`, `a_third_party_cannot_complete_the_mint`,
+  `a_mint_elsewhere_books_nothing`, `receive_is_bound_by_units_and_fill`, `receive_needs_a_transmitter`.
+  Residual: the burn parameters are set off-chain by whoever signs on Ethereum (the Agama account / Safe); a burn
+  with `destinationCaller = 0` lets anyone relay it and the USDC lands untracked until booked, so the burn tooling
+  must always set the adapter, and the Ethereum leg itself is still operator custody. A message expires after
+  about a day of Stellar ledgers and must then be re-attested. `settle_redemption` keeps operator custody on the
+  no-bridge path.
+
+Open: a single reporter (no quorum); if Circle ever requires a fee on Stellar burns, `dispatch` reverts and the
+fallback is `set_bridge(None)`; the residuals of the CCTP return above.
