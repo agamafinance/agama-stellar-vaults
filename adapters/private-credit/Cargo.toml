@@ -17,5 +17,5 @@ stellar-macros = { workspace = true }
 agama-interfaces = { workspace = true }
 
 [dev-dependencies]
-soroban-sdk = { workspace = true, features = ["testutils"] }
+soroban-sdk = { workspace = true, features = ["testutils", "hazmat-address"] }
 agama-oracle = { path = "../../contracts/oracle" }

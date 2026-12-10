@@ -509,3 +509,264 @@ fn bridge_finality_must_be_standard_or_fast() {
     assert!(s.a.try_set_bridge(&b(1000)).is_ok());
     assert!(s.a.try_set_bridge(&b(1500)).is_err());
 }
+
+// ------------------------------------------------- CCTP return (receive_redemption)
+
+mod transmitter {
+    use soroban_sdk::{
+        address_payload::AddressPayload, contract, contractimpl, token, Address, Bytes, BytesN, Env,
+    };
+
+    /// Offsets in a CCTP V2 message: header, then the BurnMessageV2 body.
+    pub const NONCE: u32 = 12;
+    pub const DESTINATION_CALLER: u32 = 108;
+    pub const BODY: u32 = 148;
+    pub const MINT_RECIPIENT: u32 = BODY + 36;
+    pub const AMOUNT: u32 = BODY + 68;
+    pub const FEE_EXECUTED: u32 = BODY + 196;
+    pub const LEN: u32 = BODY + 260;
+
+    fn b32(m: &Bytes, at: u32) -> BytesN<32> {
+        m.slice(at..at + 32).try_into().unwrap()
+    }
+
+    fn u64_at(m: &Bytes, at: u32) -> i128 {
+        let mut v: i128 = 0;
+        for i in at + 24..at + 32 {
+            v = (v << 8) | m.get(i).unwrap() as i128;
+        }
+        v
+    }
+
+    /// Stands in for Circle's MessageTransmitter + TokenMessengerMinter on
+    /// Stellar, with the checks that matter here, as Circle's code does them:
+    /// `caller.require_auth()`, the destination caller compared with the
+    /// caller's 32 bytes, one use per nonce, the mint recipient always read as
+    /// a contract id, 6-decimal amounts scaled by 10, the fee kept back. The
+    /// attestation is a stand-in ("ok"); the USDC comes from a pre-funded
+    /// balance, as Circle's swap minter's does.
+    #[contract]
+    pub struct MockTransmitter;
+
+    #[contractimpl]
+    impl MockTransmitter {
+        pub fn __constructor(e: Env, usdc: Address) {
+            e.storage().instance().set(&0u32, &usdc);
+        }
+
+        pub fn receive_message(
+            e: Env,
+            caller: Address,
+            message: Bytes,
+            attestation: Bytes,
+        ) -> bool {
+            caller.require_auth();
+            assert!(
+                attestation == Bytes::from_slice(&e, b"ok"),
+                "bad attestation"
+            );
+            assert!(message.len() >= LEN, "bad format");
+            let dc = b32(&message, DESTINATION_CALLER);
+            if dc != BytesN::from_array(&e, &[0; 32]) {
+                let mine = match caller.to_payload().unwrap() {
+                    AddressPayload::ContractIdHash(h) => h,
+                    AddressPayload::AccountIdPublicKeyEd25519(k) => k,
+                };
+                assert!(dc == mine, "invalid destination caller");
+            }
+            let nonce = b32(&message, NONCE);
+            assert!(!e.storage().persistent().has(&nonce), "nonce used");
+            e.storage().persistent().set(&nonce, &true);
+            let recipient = Address::from_payload(
+                &e,
+                AddressPayload::ContractIdHash(b32(&message, MINT_RECIPIENT)),
+            );
+            let net = (u64_at(&message, AMOUNT) - u64_at(&message, FEE_EXECUTED)) * 10;
+            let usdc: Address = e.storage().instance().get(&0u32).unwrap();
+            token::Client::new(&e, &usdc).transfer(&e.current_contract_address(), &recipient, &net);
+            true
+        }
+    }
+}
+
+use soroban_sdk::{address_payload::AddressPayload, Bytes};
+use transmitter::{MockTransmitter, MockTransmitterClient};
+
+fn id32(a: &Address) -> [u8; 32] {
+    match a.to_payload().unwrap() {
+        AddressPayload::ContractIdHash(h) => h.to_array(),
+        AddressPayload::AccountIdPublicKeyEd25519(k) => k.to_array(),
+    }
+}
+
+/// A CCTP V2 burn message from Ethereum (domain 0) to Stellar (27).
+fn cctp_message(
+    e: &Env,
+    nonce: u8,
+    recipient: &Address,
+    caller: Option<&Address>,
+    amount6: u64,
+    fee6: u64,
+) -> Bytes {
+    use transmitter::*;
+    let mut m = [0u8; LEN as usize];
+    m[0..4].copy_from_slice(&1u32.to_be_bytes());
+    m[8..12].copy_from_slice(&27u32.to_be_bytes());
+    m[NONCE as usize + 31] = nonce;
+    if let Some(c) = caller {
+        m[DESTINATION_CALLER as usize..DESTINATION_CALLER as usize + 32].copy_from_slice(&id32(c));
+    }
+    m[MINT_RECIPIENT as usize..MINT_RECIPIENT as usize + 32].copy_from_slice(&id32(recipient));
+    m[AMOUNT as usize + 24..AMOUNT as usize + 32].copy_from_slice(&amount6.to_be_bytes());
+    m[FEE_EXECUTED as usize + 24..FEE_EXECUTED as usize + 32].copy_from_slice(&fee6.to_be_bytes());
+    Bytes::from_slice(e, &m)
+}
+
+fn ok(e: &Env) -> Bytes {
+    Bytes::from_slice(e, b"ok")
+}
+
+/// 100 units booked at price 1.0, a transmitter wired and funded.
+fn with_units(s: &S) -> MockTransmitterClient<'static> {
+    s.fund(100 * USDC);
+    s.a.dispatch(&(100 * USDC));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK));
+    let id = s.e.register(MockTransmitter, (s.usdc.address.clone(),));
+    s.mint.mint(&id, &(1_000 * USDC));
+    s.a.set_transmitter(&Some(id.clone()));
+    MockTransmitterClient::new(&s.e, &id)
+}
+
+#[test]
+fn receive_books_the_minted_delta() {
+    let s = setup();
+    let t = with_units(&s);
+    let operator_before = s.usdc.balance(&s.operator);
+    // a week of yield, then half redeemed: 50 tkUSD at 1.002 = 50.1 USDC (6 dp on Ethereum)
+    s.price(PRICE_ONE * 1002 / 1000, 107 * DAY);
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_100_000, 0);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.units(), 50 * TK);
+    assert_eq!(s.a.available(), 501_000_000, "6 dp scaled to 7 dp");
+    assert_eq!(s.a.total_value(), 100 * USDC * 1002 / 1000, "no jump");
+    assert_eq!(
+        s.usdc.balance(&s.operator),
+        operator_before,
+        "the operator never holds it"
+    );
+    assert_eq!(s.usdc.balance(&t.address), 1_000 * USDC - 501_000_000);
+}
+
+#[test]
+fn the_fee_is_not_booked() {
+    let s = setup();
+    with_units(&s);
+    // fast transfer: Circle keeps 0.01 USDC; 49.99 arrives for 50 units (0.02% off)
+    let m = cctp_message(
+        &s.e,
+        1,
+        &s.a.address,
+        Some(&s.a.address),
+        50_000_000,
+        10_000,
+    );
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.available(), 499_900_000);
+    assert_eq!(s.a.units(), 50 * TK);
+}
+
+#[test]
+fn a_third_party_cannot_complete_the_mint() {
+    let s = setup();
+    let t = with_units(&s);
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    // a relayer calling as itself fails the destination caller check
+    let relayer = Address::generate(&s.e);
+    assert!(t.try_receive_message(&relayer, &m, &ok(&s.e)).is_err());
+    // nor can it name the adapter as caller: that needs the adapter's auth
+    s.e.set_auths(&[]);
+    assert!(t.try_receive_message(&s.a.address, &m, &ok(&s.e)).is_err());
+    s.e.mock_all_auths();
+    assert_eq!(s.a.available(), 0);
+    // the adapter can
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.available(), 50 * USDC);
+    // once
+    assert!(s
+        .a
+        .try_receive_redemption(&(50 * TK), &m, &ok(&s.e))
+        .is_err());
+}
+
+#[test]
+#[should_panic]
+fn only_operator_receives() {
+    let s = setup();
+    with_units(&s);
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    s.e.set_auths(&[]);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+}
+
+#[test]
+fn a_mint_elsewhere_books_nothing() {
+    let s = setup();
+    with_units(&s);
+    // mint recipient is another contract (e.g. the forwarder): the adapter's balance does not move
+    let other = s.e.register(MockVault, ());
+    let m = cctp_message(&s.e, 1, &other, Some(&s.a.address), 50_000_000, 0);
+    assert_eq!(
+        s.a.try_receive_redemption(&(50 * TK), &m, &ok(&s.e)),
+        Err(Ok(crate::AdapterError::NothingReceived.into()))
+    );
+    assert_eq!(s.a.units(), 100 * TK);
+}
+
+#[test]
+fn receive_is_bound_by_units_and_fill() {
+    let s = setup();
+    let t = with_units(&s);
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    // more units than booked
+    assert_eq!(
+        s.a.try_receive_redemption(&(101 * TK), &m, &ok(&s.e)),
+        Err(Ok(crate::AdapterError::ExceedsUnits.into()))
+    );
+    // 50 USDC for 60 units at 1.0: 16% under fair value
+    assert_eq!(
+        s.a.try_receive_redemption(&(60 * TK), &m, &ok(&s.e)),
+        Err(Ok(crate::AdapterError::SlippageTooHigh.into()))
+    );
+    // nothing moved, the message is still usable
+    assert_eq!(s.usdc.balance(&t.address), 1_000 * USDC);
+    assert_eq!(s.a.units(), 100 * TK);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.units(), 50 * TK);
+    // zero units refused
+    let m2 = cctp_message(&s.e, 2, &s.a.address, Some(&s.a.address), 1_000_000, 0);
+    assert!(s.a.try_receive_redemption(&0, &m2, &ok(&s.e)).is_err());
+}
+
+#[test]
+fn receive_needs_a_transmitter() {
+    let s = setup();
+    let t = with_units(&s);
+    s.a.set_transmitter(&None);
+    assert_eq!(s.a.transmitter(), None);
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    assert_eq!(
+        s.a.try_receive_redemption(&(50 * TK), &m, &ok(&s.e)),
+        Err(Ok(crate::AdapterError::NoTransmitter.into()))
+    );
+    s.a.set_transmitter(&Some(t.address.clone()));
+    assert_eq!(s.a.transmitter(), Some(t.address.clone()));
+}
+
+#[test]
+#[should_panic]
+fn only_owner_sets_the_transmitter() {
+    let s = setup();
+    let id = s.e.register(MockTransmitter, (s.usdc.address.clone(),));
+    s.e.set_auths(&[]);
+    s.a.set_transmitter(&Some(id));
+}

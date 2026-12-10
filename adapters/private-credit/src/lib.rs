@@ -12,8 +12,8 @@
 //! ```text
 //!  idle USDC ──dispatch──▶ in transit ──confirm_subscription──▶ units
 //!      ▲                       │                                  │
-//!      └──────cancel_transit───┘          settle_redemption ◀─────┘
-//!      └────────────────────────────────────────┘ (USDC back, units burned)
+//!      └──────cancel_transit───┘   settle_redemption /    ◀─────┘
+//!      └─────────────────────────── receive_redemption ┘ (USDC back, units burned)
 //! ```
 //!
 //! - `dispatch` (operator): with a bridge configured, burns idle USDC through
@@ -21,8 +21,12 @@
 //!   tkUSD there; the USDC never passes through a Stellar account. Without a
 //!   bridge it sends the USDC to the operator, who bridges it.
 //! - `confirm_subscription` (operator): books the units received.
-//! - `settle_redemption` (operator): pays the USDC back into the adapter and
-//!   removes the units redeemed, in the same call.
+//! - `receive_redemption` (operator): completes the CCTP mint of redemption
+//!   proceeds burned on Ethereum with the adapter as both `mintRecipient` and
+//!   `destinationCaller`, so only the adapter can mint them, and books the
+//!   USDC that arrived against the units redeemed, in the same call.
+//! - `settle_redemption` (operator, no bridge): pays the USDC back into the
+//!   adapter from the operator and removes the units redeemed, in the same call.
 //!
 //! Valuation: `idle + in_transit + units × price`, where the price is the
 //! tkUSD share price read from a SEP-40 oracle, refused if older than
@@ -42,7 +46,7 @@ use agama_interfaces::{
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    panic_with_error, token, Address, BytesN, Env, Vec,
+    panic_with_error, token, Address, Bytes, BytesN, Env, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_macros::only_owner;
@@ -70,6 +74,10 @@ pub enum AdapterError {
     QueueWaiting = 6010,
     RenounceDisabled = 6011,
     VaultNotPaused = 6012,
+    /// `receive_redemption` needs Circle's MessageTransmitter configured.
+    NoTransmitter = 6013,
+    /// The CCTP message minted nothing to the adapter (wrong mint recipient).
+    NothingReceived = 6014,
 }
 
 #[contracttype]
@@ -124,6 +132,16 @@ pub trait TokenMessenger {
     );
 }
 
+/// The part of Circle's MessageTransmitter (CCTP V2 on Stellar) the adapter
+/// calls. It checks the attestation, requires `caller`'s auth, refuses the
+/// message unless its `destinationCaller` is zero or `caller`'s 32 bytes, and
+/// has the TokenMessengerMinter mint `amount × 10` (6 to 7 decimals) minus the
+/// executed fee to the message's `mintRecipient`, always read as a contract.
+#[contractclient(name = "MessageTransmitterClient")]
+pub trait MessageTransmitter {
+    fn receive_message(env: Env, caller: Address, message: Bytes, attestation: Bytes) -> bool;
+}
+
 /// The two views `dispatch` reads to see whether the vault's redeem queue is
 /// waiting: the engine names its vault, the vault reports its pending shares.
 #[contractclient(name = "EngineViewClient")]
@@ -164,6 +182,8 @@ enum DataKey {
     Config,
     InTransit,
     Units,
+    /// Circle's MessageTransmitter, for `receive_redemption`.
+    Transmitter,
     /// (USDC decimals, oracle decimals), cached on first use.
     Decimals,
 }
@@ -206,6 +226,12 @@ pub struct LimitsSet {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BridgeSet {
     pub bridge: Option<Bridge>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransmitterSet {
+    pub transmitter: Option<Address>,
 }
 
 #[contractevent]
@@ -370,6 +396,18 @@ impl PrivateCreditAdapter {
         BridgeSet { bridge }.publish(e);
     }
 
+    /// Sets or clears Circle's MessageTransmitter, which `receive_redemption`
+    /// calls to mint redemption proceeds straight to the adapter.
+    #[only_owner]
+    pub fn set_transmitter(e: &Env, transmitter: Option<Address>) {
+        match &transmitter {
+            Some(t) => e.storage().instance().set(&DataKey::Transmitter, t),
+            None => e.storage().instance().remove(&DataKey::Transmitter),
+        }
+        bump(e);
+        TransmitterSet { transmitter }.publish(e);
+    }
+
     /// Recognises a loss on USDC sent to the operator that will not come
     /// back (failed bridge, lost order): removes it from `total_value` so the
     /// loss is shared by every holder now instead of the last ones out.
@@ -511,6 +549,44 @@ impl PrivateCreditAdapter {
         RedemptionSettled { units, usdc }.publish(e);
     }
 
+    /// Completes the CCTP transfer of redemption proceeds and removes the
+    /// `units` they paid for, atomically. The burn on Ethereum names the
+    /// adapter (its 32-byte contract id) as both `mintRecipient` and
+    /// `destinationCaller`: the USDC can only be minted by this call, never
+    /// relayed by a third party, so it is never on the adapter while the units
+    /// it replaces are still booked, and never on an operator account.
+    ///
+    /// What is booked is the adapter's balance change across the mint (net of
+    /// any CCTP fee, already in 7 decimals), not a reported amount, and it must
+    /// be within `max_slippage_bps` of the oracle value of `units`.
+    pub fn receive_redemption(e: &Env, units: i128, message: Bytes, attestation: Bytes) {
+        let c = config(e);
+        c.operator.require_auth();
+        positive(e, units);
+        let held = get(e, &DataKey::Units);
+        if units > held {
+            panic_with_error!(e, AdapterError::ExceedsUnits);
+        }
+        let transmitter: Address = e
+            .storage()
+            .instance()
+            .get(&DataKey::Transmitter)
+            .unwrap_or_else(|| panic_with_error!(e, AdapterError::NoTransmitter));
+        let before = idle(e, &c);
+        MessageTransmitterClient::new(e, &transmitter).receive_message(
+            &e.current_contract_address(),
+            &message,
+            &attestation,
+        );
+        let usdc = idle(e, &c) - before;
+        if usdc <= 0 {
+            panic_with_error!(e, AdapterError::NothingReceived);
+        }
+        check_fill(e, &c, usdc, units);
+        put(e, &DataKey::Units, held - units);
+        RedemptionSettled { units, usdc }.publish(e);
+    }
+
     // ------------------------------------------------------------ views
 
     pub fn config(e: &Env) -> Config {
@@ -519,6 +595,10 @@ impl PrivateCreditAdapter {
 
     pub fn bridge(e: &Env) -> Option<Bridge> {
         e.storage().instance().get(&DataKey::Bridge)
+    }
+
+    pub fn transmitter(e: &Env) -> Option<Address> {
+        e.storage().instance().get(&DataKey::Transmitter)
     }
 
     pub fn in_transit(e: &Env) -> i128 {

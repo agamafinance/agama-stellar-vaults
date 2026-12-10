@@ -63,9 +63,21 @@ and calls `deposit_for_burn`: the USDC is burned on Stellar and minted on Ethere
 (`mint_recipient`, the Agama account that subscribes tkUSD at Tenka). It never passes through a Stellar account,
 so the operator can start a dispatch but cannot choose where it goes. CCTP carries 6-decimal USDC, so a bridged
 dispatch must be a multiple of 10 stroops (`NotBridgeable`); Circle may keep up to `max_fee_bps` (capped at 1%)
-as the fast-transfer fee. The way back is a CCTP transfer from Ethereum to the operator, who pays it into the
-adapter in the same call that books it (`settle_redemption`, or `cancel_transit` for USDC never subscribed).
-Without a bridge, `dispatch` sends the USDC to the operator as before.
+as the fast-transfer fee. Without a bridge, `dispatch` sends the USDC to the operator as before.
+
+The way back is a CCTP transfer from Ethereum straight to the adapter. The Agama account burns the redemption
+proceeds with `mintRecipient` and `destinationCaller` both set to the adapter's 32-byte contract id (Circle's
+Stellar contracts read every `mintRecipient` as a contract, so no forwarder is needed). Only the adapter can then
+complete the mint: Circle's MessageTransmitter (`set_transmitter`, owner) requires the caller's auth and compares
+its 32 bytes with `destinationCaller`, and a contract's auth exists only when it makes the call itself. The
+operator calls `receive_redemption(units, message, attestation)`; the adapter calls
+`receive_message(self, message, attestation)`, measures its own USDC balance across the call (net of any CCTP fee,
+already scaled from 6 to 7 decimals by Circle), checks it against the oracle value of `units` and removes the
+units, all in one transaction. The USDC is never on an operator account, and never on the adapter while the units
+it replaces are still booked, so nobody can relay the attestation early to inflate the NAV. Circle stamps an
+expiry on each message (about a day of Stellar ledgers on testnet): past it, the operator asks Iris to re-attest.
+`settle_redemption` (the operator pays in and books in one call) stays for the no-bridge path, and
+`cancel_transit` for USDC never subscribed.
 
 **Current allocation: 100% Tenka.** The testnet app deployment runs one adapter, Tenka, with a 100% cap and a 0%
 reserve floor (`scripts/migrate-tenka-only.py`). The curator allocates all the vault's cash and the adapter burns
@@ -75,7 +87,8 @@ through the redeem queue (paid when Tenka redemptions come back through CCTP) or
 ```
 idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶ units
     ▲                        │                                  │
-    └──────cancel_transit────┘           settle_redemption ◀────┘  (USDC in + units out, one call)
+    └──────cancel_transit────┘  receive_redemption (CCTP) /  ◀────┘  (USDC in + units out, one call)
+                                     settle_redemption (no bridge)
 ```
 
 `total_value = idle + in_transit + units × price(TKUSD)`, price from the SEP-40 oracle, refused if older than
@@ -98,7 +111,7 @@ the future. Freshness is checked by each consumer.
 | --- | --- | --- |
 | Owner (multisig) | all | configure, register adapters, caps, pause, force a price |
 | Curator | engine | allocate / deallocate |
-| Operator | private credit adapter | dispatch, confirm subscriptions, settle redemptions |
+| Operator | private credit adapter | dispatch, confirm subscriptions, receive / settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |
 | Anyone | vault | process the redemption queue |
 
