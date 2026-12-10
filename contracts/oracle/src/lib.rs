@@ -368,30 +368,26 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
                     start: now,
                     secs,
                 }
-            } else {
-                // A move while a release runs keeps its end time for what was
-                // already locked; any part above the old target gets at least
-                // its full share of `secs`: the release takes
-                // max(remaining, secs * new_part / locked_after). Rounding
-                // noise or a stale read below the target keeps the end time,
-                // while chained small rises near the end cannot release a
-                // step faster than `unlock_secs` would (full review, ninth
-                // pass).
-                let new_part = (price - u.target).max(0);
-                let locked = price - cur;
-                let span = if new_part == 0 || locked == 0 {
-                    remaining
-                } else {
-                    let share = (secs as i128)
-                        .checked_mul(new_part)
-                        .map_or(secs as i128, |v| v / locked);
-                    (remaining as i128).max(share) as u64
-                };
+            } else if price <= u.target {
+                // Within what is still locked (rounding noise, a stale read
+                // below the target): the running release keeps its end time.
                 Unlock {
                     base: cur,
                     target: price,
                     start: now,
-                    secs: span.min(secs).max(1),
+                    secs: remaining.min(secs).max(1),
+                }
+            } else {
+                // Any rise above the target restarts a full release of all
+                // that is locked: keeping the end time for part of it let a
+                // chain of rises release far faster than `unlock_secs`
+                // (ninth-pass review). Noise is filtered by the keeper (1 bp,
+                // two-round confirmation of falls).
+                Unlock {
+                    base: cur,
+                    target: price,
+                    start: now,
+                    secs,
                 }
             }
         }
@@ -698,6 +694,13 @@ impl UnlockedPrice for AgamaOracle {
             price,
             timestamp: raw.timestamp,
         })
+    }
+
+    fn unlock_end(e: Env, asset: Asset) -> u64 {
+        match unlock_state(&e, &asset) {
+            Some(u) if u.target > u.base => u.start.saturating_add(u.secs),
+            _ => 0,
+        }
     }
 }
 

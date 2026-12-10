@@ -51,6 +51,9 @@ pub trait Sep40Oracle {
 #[contractclient(name = "UnlockedPriceClient")]
 pub trait UnlockedPrice {
     fn unlocked_price(e: Env, asset: Asset) -> Option<PriceData>;
+    /// Ledger time at which the running release ends (`unlocked_price`
+    /// reaches `lastprice`); at or before now when none is running.
+    fn unlock_end(e: Env, asset: Asset) -> u64;
 }
 
 // ---------------------------------------------------------------- Adapters

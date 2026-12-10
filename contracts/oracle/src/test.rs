@@ -476,12 +476,9 @@ fn noise_does_not_restart_a_running_unlock() {
     let (e, rep, c) = unlocking();
     let step = ONE / 1_000;
     push(&e, &c, &rep, ONE + step, T0 + 10);
-    // rounding noise (+10 stroops) at half time keeps the end time
-    push(&e, &c, &rep, ONE + step + 10, T0 + 10 + WEEK / 2);
-    assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE + step + 10);
-    // a stale read just below the target does not wipe the release either
-    let (e, rep, c) = unlocking();
-    push(&e, &c, &rep, ONE + step, T0 + 10);
+    // (a rise above the target, however small, restarts a full release:
+    // the keeper filters moves under 1 bp; see the chained-rises test)
+    // a stale read just below the target does not wipe the release
     push(&e, &c, &rep, ONE + step - 10, T0 + 10 + WEEK / 2);
     assert!(unlocked_at(&e, &c, T0 + 10 + WEEK / 2 + 1) >= ONE + step / 2);
     assert_eq!(unlocked_at(&e, &c, T0 + 10 + WEEK), ONE + step - 10);
