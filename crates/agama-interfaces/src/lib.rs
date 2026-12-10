@@ -129,6 +129,9 @@ pub fn value_of(
 }
 
 #[cfg(test)]
+mod spec_props;
+
+#[cfg(test)]
 mod tests {
     use super::value_of;
 

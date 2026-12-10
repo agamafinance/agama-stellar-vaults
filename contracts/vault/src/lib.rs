@@ -30,9 +30,14 @@
 //! - no capital is released to the engine while redemptions are pending
 
 mod accounting;
+#[cfg(feature = "certora")]
+#[path = "../../../certora/specs/vault.rs"]
+pub mod certora_spec;
 #[cfg(test)]
 mod proptests;
 mod queue;
+#[cfg(test)]
+mod spec_props;
 mod storage;
 #[cfg(test)]
 mod test;

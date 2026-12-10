@@ -30,6 +30,11 @@
 //! linearly over that time and applies falls at once. The SEP-40 reads stay
 //! raw: fills, which compare against real trades, use them.
 
+#[cfg(feature = "certora")]
+#[path = "../../../certora/specs/oracle.rs"]
+pub mod certora_spec;
+#[cfg(test)]
+mod spec_props;
 #[cfg(test)]
 mod test;
 
