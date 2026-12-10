@@ -6,6 +6,7 @@
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
 #   [RESERVE_BPS=0] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] [TKUSD_UNLOCK_SECS=604800] \
+#   [CANCEL_DELAY=<ledgers, default 720>] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
 #    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
 #   ./scripts/deploy-testnet.sh
@@ -76,6 +77,10 @@ if [ -n "${CCTP_RECIPIENT:-}" ]; then
 fi
 
 invoke "$VAULT" set_engine --engine "$ENGINE"
+# Ledgers before a queued request can be cancelled (contract default 720, ~1 h).
+if [ -n "${CANCEL_DELAY:-}" ]; then
+  invoke "$VAULT" set_cancel_delay --ledgers "$CANCEL_DELAY"
+fi
 invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 10000
 invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
 

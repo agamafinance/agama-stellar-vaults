@@ -443,6 +443,12 @@ def main():
     cu, cid, csh = queued.pop()
     check(fails(users[0] if users[0] != cu else users[1], VAULT, "cancel_redeem", "--id", cid),
           "only the owner cancels")
+    check(fails("agv-curator", VAULT, "set_cancel_delay", "--ledgers", 12), "only the owner sets the cancel delay")
+    check(fails("agama", VAULT, "set_cancel_delay", "--ledgers", 17_281, code=3011), "cancel delay capped at a day")
+    check(fails(cu, VAULT, "cancel_redeem", "--id", cid, code=3010),
+          "a request cannot be cancelled within the default delay (720 ledgers)")
+    invoke("agama", VAULT, "set_cancel_delay", "--ledgers", 12)
+    time.sleep(75)  # past 12 ledgers
     invoke(cu, VAULT, "cancel_redeem", "--id", cid)
     check(num(view(VAULT, "balance", "--account", addr(cu))) == csh, f"{cu} cancel returned the shares")
     check(view(VAULT, "redeem_request", "--id", cid) is None, "cancelled request removed")

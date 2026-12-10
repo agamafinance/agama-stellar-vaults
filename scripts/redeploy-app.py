@@ -70,7 +70,7 @@ ME = addr("agama")
 # ---------------------------------------------------------------- 1. contracts
 tmp = DEP + ".new"
 env = dict(os.environ, SOURCE="agama", USDC=USDC, CURATOR=addr("agv-curator"),
-           OPERATOR=addr("agv-operator"), REPORTER=addr("agv-reporter"), RESERVE_BPS="0",
+           OPERATOR=addr("agv-operator"), REPORTER=addr("agv-reporter"), RESERVE_BPS="0", CANCEL_DELAY="12",
            OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"], CCTP_DOMAIN=str(BR["domain"]),
            CCTP_RECIPIENT=BR["recipient"],
            CCTP_TRANSMITTER=BR.get("messageTransmitter", "CBJ6MTCKKZG73PMDZCJMSFRD7DQEMI4FKDH7CGDSV4W6FHCRBCQAVVJY"))
