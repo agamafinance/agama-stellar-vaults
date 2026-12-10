@@ -278,3 +278,54 @@ pub fn unlock_secs_bounded(e: Env) {
     cvlr_assert!(cfg.unlock_secs == secs);
     cvlr_assert!(secs <= MAX_UNLOCK_SECS);
 }
+
+/// `set_unlock_secs` never speeds up a running release: from now on, the
+/// released price is never above what the old schedule would have released
+/// (lowering the setting, to 0 included, only applies to later rises), and
+/// the target is unchanged.
+#[rule]
+pub fn set_unlock_secs_never_speeds_up(e: Env) {
+    let asset = feed_asset();
+    let secs: u64 = nondet();
+    let before = unlock_state(&e, &asset);
+    cvlr_assume!(before.is_some());
+    let before = before.unwrap();
+    cvlr_assume!(before.base > 0 && before.base <= MAX_PRICE);
+    cvlr_assume!(before.target > 0 && before.target <= MAX_PRICE);
+    cvlr_assume!(before.secs <= MAX_UNLOCK_SECS);
+    cvlr_assume!(before.start <= e.ledger().timestamp());
+    AgamaOracle::set_unlock_secs(&e, asset.clone(), secs);
+    let after = unlock_state(&e, &asset).unwrap();
+    cvlr_assert!(after.target == before.target);
+    let t: u64 = nondet();
+    cvlr_assume!(t >= e.ledger().timestamp());
+    cvlr_assert!(after.at(t) <= before.at(t));
+}
+
+/// Any recorded push (reporter or owner) below the current target dates the
+/// drop in `last_fall`, so a subscription deferral made before it is voided
+/// by the adapter; a push at or above the target leaves `last_fall` as is.
+#[rule]
+pub fn target_drop_dates_last_fall(e: Env) {
+    let asset = feed_asset();
+    let price: i128 = nondet();
+    let ts: u64 = nondet();
+    let forced: bool = nondet();
+    let u = unlock_state(&e, &asset);
+    cvlr_assume!(u.is_some());
+    let target = u.unwrap().target;
+    let fall_before = AgamaOracle::last_fall(e.clone(), asset.clone());
+    let count_before = crate::count(&e, &asset);
+    if forced {
+        AgamaOracle::force_price(&e, asset.clone(), price, ts);
+    } else {
+        AgamaOracle::set_price(&e, nondet_address(), asset.clone(), price, ts);
+    }
+    let recorded = crate::count(&e, &asset) != count_before;
+    let fall_after = AgamaOracle::last_fall(e.clone(), asset);
+    if recorded && price < target {
+        cvlr_assert!(fall_after == e.ledger().timestamp());
+    } else {
+        cvlr_assert!(fall_after == fall_before);
+    }
+}

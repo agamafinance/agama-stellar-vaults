@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import subprocess
 import tempfile
 import sys
@@ -9,7 +10,10 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 # Command to run for compiling the rust project.
-COMMAND = "CARGO_TARGET_DIR=target/certora CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS='-C strip=none' stellar contract build --package agama-vault --features certora --optimize=false"
+# CERTORA_VACUITY=1 builds every rule with an `assert(false)` at its end
+# (cvlr's `vacuity` feature): a rule that still passes is vacuous.
+FEATURES = "certora-vacuity" if os.environ.get("CERTORA_VACUITY") else "certora"
+COMMAND = "CARGO_TARGET_DIR=target/certora CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS='-C strip=none' stellar contract build --package agama-vault --features " + FEATURES + " --optimize=false"
 
 # JSON FIELDS
 # Workspace root (this script lives in <root>/certora).

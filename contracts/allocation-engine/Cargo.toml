@@ -24,6 +24,8 @@ cvlr-soroban-derive = { workspace = true, optional = true }
 
 [features]
 certora = ["dep:cvlr", "dep:cvlr-soroban", "dep:cvlr-soroban-derive"]
+# Every rule ends with `assert(false)`: a rule that still passes is vacuous.
+certora-vacuity = ["certora", "cvlr/vacuity"]
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
