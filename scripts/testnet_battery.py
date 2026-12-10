@@ -40,10 +40,9 @@ from concurrent.futures import ThreadPoolExecutor
 NET = "testnet"
 USDC = 10_000_000  # 7 dp
 ONE = 10_000_000  # oracle 7 dp
-SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
-TENKA_MASTER_VAULT = "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab"
-
 D = json.load(open("deployments/testnet.json"))
+SEPOLIA_RPCS = D["tenka"]["rpcs"]
+TENKA_MASTER_VAULT = D["tenka"]["masterVault"]
 C = D["contracts"]
 VAULT, ENGINE, ORACLE = C["vault"], C["allocationEngine"], C["oracle"]
 TENKA = C["privateCreditAdapter"]
@@ -140,9 +139,17 @@ def tenka_share_price():
     data = "0x07a2d13a" + (1_000_000).to_bytes(32, "big").hex()
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
                        "params": [{"to": TENKA_MASTER_VAULT, "data": data}, "latest"]}).encode()
-    req = urllib.request.Request(SEPOLIA_RPC, body, {"Content-Type": "application/json"})
-    res = json.load(urllib.request.urlopen(req, timeout=20))
-    return int(res["result"], 16) * 10
+    got = set()
+    for rpc in SEPOLIA_RPCS:
+        try:
+            req = urllib.request.Request(rpc, body, {"Content-Type": "application/json",
+                                                     "User-Agent": "agama-battery"})
+            got.add(json.load(urllib.request.urlopen(req, timeout=20))["result"])
+        except Exception:
+            continue
+    if len(got) != 1:
+        raise RuntimeError(f"Tenka RPCs disagree or none answered: {sorted(got)}")
+    return int(got.pop(), 16) * 10
 
 
 def tk_price_now():
@@ -217,11 +224,58 @@ def invariants(users, tag):
 
 # ---------------------------------------------------------------- battery
 
+def snapshot():
+    """Settings the battery changes, read before it starts."""
+    return {"max_age": int(view(TENKA, "config")["max_age"]),
+            "max_slippage_bps": int(view(TENKA, "config")["max_slippage_bps"]),
+            "unlock_secs": int(view(ORACLE, "feed_config", "--asset", TKUSD).get("unlock_secs", 0)),
+            "cap_bps": int(view(ENGINE, "adapter_info", "--adapter", TENKA)["cap_bps"]),
+            "paused": view(VAULT, "paused") is True}
+
+
+def restore(orig):
+    """Puts back every setting a phase changes, whatever stopped the battery:
+    unpause, adapter max_age, feed unlock_secs, adapter cap. Each is checked
+    first and restored on its own, so one failure does not skip the rest."""
+    owner = addr("agama")
+    steps = [
+        ("unpause", lambda: view(VAULT, "paused") is True and not orig["paused"],
+         lambda: invoke("agama", VAULT, "unpause", "--caller", owner)),
+        ("max_age", lambda: int(view(TENKA, "config")["max_age"]) != orig["max_age"],
+         lambda: invoke("agama", TENKA, "set_limits", "--max_age", orig["max_age"],
+                        "--max_slippage_bps", orig["max_slippage_bps"])),
+        ("unlock_secs", lambda: int(view(ORACLE, "feed_config", "--asset", TKUSD).get("unlock_secs", 0))
+         != orig["unlock_secs"],
+         lambda: invoke("agama", ORACLE, "set_unlock_secs", "--asset", TKUSD, "--unlock_secs", orig["unlock_secs"])),
+        ("adapter cap", lambda: int(view(ENGINE, "adapter_info", "--adapter", TENKA)["cap_bps"]) != orig["cap_bps"],
+         lambda: invoke("agama", ENGINE, "set_adapter_cap", "--adapter", TENKA, "--cap_bps", orig["cap_bps"])),
+    ]
+    for name, changed, put_back in steps:
+        try:
+            if changed():
+                put_back()
+                log(f"   restored {name}")
+        except Exception as e:
+            log(f"   COULD NOT RESTORE {name}: {str(e)[-200:]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--users", type=int, default=12)
     ap.add_argument("--seed", type=int, default=7)
     a = ap.parse_args()
+    orig = snapshot()
+    try:
+        return battery(a)
+    finally:
+        # An abort mid-phase must not leave the deployment paused, with a 1 s
+        # max_age, a zero unlock or a lowered cap.
+        restore(orig)
+        with open("deployments/testnet-battery.log", "w") as f:
+            f.write("\n".join(log_lines) + "\n")
+
+
+def battery(a):
     rng = random.Random(a.seed)
 
     issuer = addr("agv-issuer")
@@ -511,6 +565,11 @@ def main():
                 "--operator", addr(u)), "paused: deposit fails")
     check(fails(u, VAULT, "request_redeem", "--shares", USDC, "--owner", addr(u)), "paused: request_redeem fails")
     check(fails("agv-curator", VAULT, "process_redeems", "--max", 1), "paused: process_redeems fails")
+    # The adapter refuses dispatch while the vault is paused (#6017); with no
+    # idle USDC on the adapter the idle check may refuse it first.
+    idle_now = usdc_balance(TENKA)
+    check(fails("agv-operator", TENKA, "dispatch", "--amount", min(idle_now, USDC) or USDC,
+                code=6017 if idle_now >= 10 else None), "paused: dispatch refused")
     check(fails("agv-curator", VAULT, "pause", "--caller", curator), "only owner pauses")
     check(fails("agv-curator", VAULT, "unpause", "--caller", curator), "only owner unpauses")
     invoke("agama", VAULT, "unpause", "--caller", owner)
@@ -542,8 +601,6 @@ def main():
     invariants(users, "final")
 
     log(f"== done: {checks['pass']} passed, {checks['fail']} failed")
-    with open("deployments/testnet-battery.log", "w") as f:
-        f.write("\n".join(log_lines) + "\n")
     return 0 if checks["fail"] == 0 else 1
 
 
