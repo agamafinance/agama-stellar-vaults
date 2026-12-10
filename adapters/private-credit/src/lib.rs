@@ -470,6 +470,14 @@ fn withdrawable(e: &Env, c: &Config) -> i128 {
 /// (a subscription), both front-runnable. It is released on the oracle's own
 /// schedule instead (stateful fuzz, ninth pass).
 fn deferred(e: &Env) -> i128 {
+    deferred_for(e, &config(e))
+}
+
+/// A negative (subscription) deferral stands for the part of the bought
+/// units' raw value the unlocked price has not reached yet. A fall after the
+/// fill makes the unlocked price snap to the raw one, so it is void from then
+/// on, for good (stateful fuzz F-C: kept, a later rise released it at once).
+fn deferred_for(e: &Env, c: &Config) -> i128 {
     let Some((amount, start, end)) = e
         .storage()
         .instance()
@@ -479,6 +487,9 @@ fn deferred(e: &Env) -> i128 {
     };
     let now = e.ledger().timestamp();
     if now >= end || end <= start {
+        return 0;
+    }
+    if amount < 0 && UnlockedPriceClient::new(e, &c.oracle).last_fall(&c.feed) > start {
         return 0;
     }
     // remaining fraction of the span

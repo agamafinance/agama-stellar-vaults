@@ -329,8 +329,11 @@ proptest! {
                 prop_assert!(used_before == 0 || now >= start + LOSS_WINDOW_SECS);
                 start = st;
                 // each window measures its budget afresh; the carried loss
-                // keeps the base of the window it was charged in
-                prev_max = max_value;
+                // keeps the base of the window it was charged in (a window
+                // the view reopens with no charge leaves that base alone)
+                if used_before > 0 {
+                    prev_max = max_value;
+                }
                 max_value = s.a.total_value();
             }
             max_value = max_value.max(s.a.total_value());

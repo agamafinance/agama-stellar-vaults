@@ -489,3 +489,36 @@ fn a_fall_after_a_subscription_reaches_the_value_at_once() {
     let fair = s.tenka.units() * USDC / TK; // units × 1.000
     assert!(s.tenka.total_value() <= fair + s.tenka.available() + 1);
 }
+
+#[test]
+fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
+    // Stateful fuzz F-C: after a fall the raw cap held the value down, and the
+    // next rise lifted the cap and released the negative deferral at once.
+    let s = fully_invested(WEEK);
+    let bob = s.user(2_000_000 * USDC);
+    s.vault.deposit(&(2_000_000 * USDC), &bob, &bob, &bob);
+    s.engine.allocate(&s.tenka.address, &(2_000_000 * USDC));
+    s.tenka.dispatch(&(2_000_000 * USDC));
+    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH + 60);
+    let units = 2_000_000 * TK * 1000 / 1004;
+    s.tenka.confirm_subscription(&(2_000_000 * USDC), &units);
+    s.at(T_PUSH + DAY);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
+    assert_eq!(
+        s.tenka.deferred(),
+        0,
+        "a fall voids the subscription deferral"
+    );
+    let before = s.vault.total_assets();
+    s.at(T_PUSH + 2 * DAY);
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * 995 / 1000),
+        &(T_PUSH + 2 * DAY),
+    );
+    let after = s.vault.total_assets();
+    assert!(after - before <= USDC, "{before} -> {after}");
+}
