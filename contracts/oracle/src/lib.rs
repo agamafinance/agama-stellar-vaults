@@ -53,6 +53,8 @@ pub enum OracleError {
     RenounceDisabled = 4007,
     /// A feed's first price is set by the owner (`force_price`).
     NoAnchor = 4008,
+    /// The feed is halted; only the owner's `force_price` resumes it.
+    FeedIsHalted = 4009,
 }
 
 #[contracttype]
@@ -83,6 +85,20 @@ enum DataKey {
     /// The previous window's anchor price: a push is bounded against both, so
     /// a move straddling a window boundary is still bounded once.
     PrevAnchor(Asset),
+    /// Set when a reporter pushed a move beyond the bound: the feed reads as
+    /// missing until the owner sets a price, so nothing is priced at a value
+    /// the market has already left.
+    Halted(Asset),
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedHalted {
+    #[topic]
+    pub asset: Asset,
+    pub last: i128,
+    pub reported: i128,
+    pub timestamp: u64,
 }
 
 #[contractevent]
@@ -130,6 +146,12 @@ fn record(e: &Env, asset: &Asset, index: u32) -> Option<PriceData> {
     e.storage()
         .persistent()
         .get(&DataKey::Record(asset.clone(), index % HISTORY))
+}
+
+fn halted(e: &Env, asset: &Asset) -> bool {
+    e.storage()
+        .persistent()
+        .has(&DataKey::Halted(asset.clone()))
 }
 
 fn last(e: &Env, asset: &Asset) -> Option<PriceData> {
@@ -211,6 +233,9 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
         panic_with_error!(e, OracleError::FutureTimestamp);
     }
     let cfg = feed(e, asset);
+    if !forced && halted(e, asset) {
+        panic_with_error!(e, OracleError::FeedIsHalted);
+    }
     let previous = last(e, asset);
     // A reporter cannot open a feed: its first price would be unbounded and
     // become the anchor every later push is measured against.
@@ -229,13 +254,32 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
             if !within_bound(price, anchor, cfg.max_deviation_bps)
                 || !within_bound(price, before, cfg.max_deviation_bps)
             {
-                panic_with_error!(e, OracleError::DeviationTooLarge);
+                // Refusing the push would leave the old price in force while
+                // the market has moved past the bound (holders could exit at it
+                // and new money would pay for the loss). The feed halts
+                // instead: consumers read no price and stop until the owner
+                // confirms one. The reported price is not recorded.
+                let key = DataKey::Halted(asset.clone());
+                let p = e.storage().persistent();
+                p.set(&key, &true);
+                p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+                FeedHalted {
+                    asset: asset.clone(),
+                    last: prev.price,
+                    reported: price,
+                    timestamp,
+                }
+                .publish(e);
+                return;
             }
         }
     }
     if forced {
         set_anchor(e, asset, price);
         set_prev_anchor(e, asset, price);
+        e.storage()
+            .persistent()
+            .remove(&DataKey::Halted(asset.clone()));
     }
     let n = count(e, asset);
     let rec_key = DataKey::Record(asset.clone(), n % HISTORY);
@@ -313,6 +357,10 @@ impl AgamaOracle {
         ReporterSet { reporter, allowed }.publish(e);
     }
 
+    pub fn is_halted(e: &Env, asset: Asset) -> bool {
+        halted(e, &asset)
+    }
+
     pub fn is_reporter(e: &Env, reporter: Address) -> bool {
         e.storage().instance().has(&DataKey::Reporter(reporter))
     }
@@ -384,7 +432,12 @@ impl Sep40Oracle for AgamaOracle {
         Some(out)
     }
 
+    /// `None` while the feed is halted: consumers stop pricing (the vault
+    /// freezes) instead of using a price the market has left.
     fn lastprice(e: Env, asset: Asset) -> Option<PriceData> {
+        if halted(&e, &asset) {
+            return None;
+        }
         last(&e, &asset)
     }
 }
