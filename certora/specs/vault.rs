@@ -4,10 +4,14 @@
 //! adds this module to the vault crate so the rules can reach crate-private
 //! items (`accounting::Snapshot`, `queue`, `storage`).
 //!
-//! Bounds: every amount is assumed in `[0, MAX_AMOUNT]`, 10^30 stroops
-//! (10^23 USDC), far above any real supply, so the I256 fallback of
-//! `mul_div_with_rounding` is never needed and no rule is vacuous because of
-//! an overflow panic.
+//! Bounds: every amount is assumed in `[0, MAX_AMOUNT]`, 10^17 stroops
+//! (10^10 USDC), above any real vault, and small enough that every product
+//! in `mul_div_with_rounding` fits in i128 (`<= ~10^20 x 10^18`), so its
+//! I256 fallback is never taken. The prover does not model the I256 host
+//! functions: with the earlier bound of 10^30 the fallback was reachable and
+//! produced spurious counterexamples (`withdraw_burns_at_least_fair_shares`,
+//! first cloud run). The I256 path is covered by the property tests up to
+//! 10^30.
 //!
 //! Rules on `Snapshot` model a vault state directly (liquid, deployed,
 //! supply, held): every entry point takes one `Snapshot` per call and prices
@@ -31,7 +35,7 @@ use crate::accounting::{impaired, Snapshot};
 use crate::queue::{self, MAX_CANCEL_DELAY_LEDGERS, MIN_REQUEST_ASSETS};
 use crate::{storage, AgamaVault, AgamaVaultContract};
 
-const MAX_AMOUNT: i128 = 1_000_000_000_000_000_000_000_000_000_000; // 10^30
+const MAX_AMOUNT: i128 = 100_000_000_000_000_000; // 10^17
 
 fn amount() -> i128 {
     let v: i128 = nondet();

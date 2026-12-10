@@ -79,7 +79,15 @@ certoraSorobanProver adapter.conf
 certoraSorobanProver engine.conf
 ```
 
-One rule: `certoraSorobanProver vault.conf --rule process_pays_at_most_quoted`.
+One rule: `certoraSorobanProver vault.conf --rule process_pays_at_most_quoted`
+(`--rule` takes several names; wildcards match nothing for Soroban). Add
+`--wait_for_results all` to get the results in the terminal. Needs
+certora-cli >= 8.20 and Java 21 on `PATH`.
+
+Vacuity check: `CERTORA_VACUITY=1 certoraSorobanProver <conf> --rule ...`
+builds with the `certora-vacuity` feature, which ends every rule with
+`assert(false)`. A rule that still passes never reaches its end: it is
+vacuous. (The CLI does not report the prover's own sanity check.)
 With `just`: `just -f certora/justfile check` (build only), `prove` (all
 confs), `smt`, `build`, `clean`.
 
@@ -95,9 +103,10 @@ cargo test --locked --workspace              # everything (CI)
 
 ## Rules
 
-Bounds: amounts are assumed in `[0, 10^30]` stroops (10^23 USDC) and
-prices in `(0, 10^25]`, far above any real value, so no rule is vacuous
-because of an overflow panic. A rule passes when every non-panicking path
+Bounds: vault amounts are assumed in `[0, 10^17]` stroops (10^10 USDC),
+so no product in `mul_div_with_rounding` leaves i128 (the prover does not
+model its I256 fallback); adapter amounts in `[0, 10^30]`; prices in
+`(0, 10^25]`. A rule passes when every non-panicking path
 satisfies its asserts; `cvlr_satisfy` rules are reachability checks that
 guard the others against vacuity. Rules that read the USDC balance, the
 engine or the oracle through a cross-contract call assume the prover returns
@@ -105,9 +114,12 @@ the same value for the same read when no state changed in between.
 
 ### Vault (`specs/vault.rs`, `confs/vault.conf`)
 
-Every entry point takes one `Snapshot` (liquid, deployed, supply) per call
-and prices every conversion and limit in that call with it, so the share
-math rules are stated on a `Snapshot`.
+Every entry point takes one `Snapshot` (liquid, deployed, supply, held) per
+call and prices every conversion and limit in that call with it, so the share
+math rules are stated on a `Snapshot`. `held` is the unreleased queue
+surplus capped at half the gross, `min(raw, gross / 2)`, for any `raw >= 0`;
+the deposit rules re-cap it on the gross after the deposit, as the contract
+does.
 
 | Rule | States |
 |---|---|
@@ -121,19 +133,21 @@ math rules are stated on a `Snapshot`.
 | `impaired_monotonic_in_total` | less assets, same supply: still impaired |
 | `impaired_monotonic_in_supply` | more supply, same assets: still impaired |
 | `deposit_never_impairs` | a deposit into a healthy vault leaves it healthy |
+| `held_surplus_capped` | **new**: `0 <= held_surplus <= max(gross, 0) / 2` |
 | `impaired_reachable` | (satisfy) the vault can be impaired |
 | `request_refuses_dust` | `request` refuses a request worth `< MIN_REQUEST_ASSETS` |
-| `request_updates_pending` | `request` adds exactly `shares` to `pending_shares` and records `assets` = the floor value of the shares at request time (the quote) and the ledger |
+| `request_updates_pending` | `request` adds exactly `shares` to `pending_shares` and records `assets` = the floor value of the shares at request time (the quote) and `unlock_ledger` = now + the cancel delay |
 | `process_never_pays_more_than_liquid` | one `process` call sets aside at most the liquid USDC it started with; liquid stays `>= 0` |
 | `process_keeps_pending_nonneg` | inductive step: `pending_shares >= 0` after `process` |
 | `cancel_keeps_pending_nonneg` | inductive step: `pending_shares >= 0` after `cancel` |
 | `process_pays_at_most_quoted` | **new**: the head request is paid at most its quoted `assets` and at most its shares' value at processing, all of it credited to its owner |
 | `process_can_pay_below_quote` | (satisfy) a request can be paid less than its quote (a loss reaches queued shares) |
-| `cancel_refused_before_delay` | **new**: `cancel` panics while `ledger < requested + cancel_delay` |
+| `cancel_refused_before_delay` | **new**: `cancel` panics while `ledger < unlock_ledger` |
 | `cancel_possible_after_delay` | (satisfy) a request can be cancelled |
 | `cancel_delay_bounded` | the owner cannot set a delay above `MAX_CANCEL_DELAY_LEDGERS` (one day) |
 | `max_views_zero_when_paused` | while paused, `max_deposit`, `max_mint`, `max_withdraw`, `max_redeem` return 0 |
 | `max_withdraw_within_free` | `max_withdraw` is `>= 0` and never above the snapshot's free liquidity (queue served first) |
+| `request_readable`, `request_reachable`, `cancel_reachable`, `process_pays_reachable` | (satisfy) vacuity guards: a stored request can be read, `request` / `cancel` can succeed, `process` can pay |
 
 ### Oracle (`specs/oracle.rs`, `confs/oracle.conf`)
 
@@ -152,6 +166,8 @@ math rules are stated on a `Snapshot`.
 | `push_fall_applies_at_once` | **new**: after any recorded push or forced price, `unlocked_price <= price`, and `== price` when the push is at or below the price released before it |
 | `add_feed_respects_max_feeds` | **new**: `add_feed` never takes the oracle past `MAX_FEEDS` |
 | `unlock_secs_bounded` | `set_unlock_secs` never stores more than `MAX_UNLOCK_SECS` |
+| `set_unlock_secs_never_speeds_up` | **new**: after `set_unlock_secs`, the released price at any later time is never above the old schedule's; target unchanged |
+| `target_drop_dates_last_fall` | **new**: a recorded push below the target sets `last_fall` to now; otherwise `last_fall` is unchanged |
 
 ### Adapter (`specs/adapter.rs`, `confs/adapter.conf`)
 
@@ -162,11 +178,12 @@ math rules are stated on a `Snapshot`.
 | `value_of_monotonic_in_units` | more units never value lower (and overflow is monotonic) |
 | `value_of_monotonic_in_price` | a higher price never values lower |
 | `value_of_rounds_down` | the value is the exact floor |
-| `total_value_excludes_unbooked` | **new**: `total_value = balance - unbooked + in_transit + units x unlocked price`, `available = balance - unbooked` |
+| `total_value_excludes_unbooked` | `total_value = min(cash + units x unlocked price - deferred, cash + units x raw price)` with `cash = balance - unbooked + in_transit`; `available = max(balance - unbooked - max(deferred, 0), 0)` |
 | `hold_received_lowers_value` | **new**: holding `x` unbooked lowers `total_value` by exactly `x` |
 | `book_received_moves_unbooked_to_idle` | **new**: booking moves `usdc` from unbooked to idle and removes the units, within the held amounts |
-| `withdraw_never_spends_unbooked` | **new**: the engine cannot withdraw more than idle (unbooked USDC is not withdrawable) |
-| `fill_respects_loss_budget` | **new**: every fill goes through `check_fill`; an accepted one keeps the window (same start) within `loss_budget_bps` of the value it was measured on, adds exactly its loss against the raw price, never nets a gain |
+| `withdraw_never_spends_unbooked` | the engine cannot withdraw more than `withdrawable` (idle less a positive deferral, never above idle: unbooked USDC is not withdrawable) |
+| `deferred_void_after_fall_or_end` | **new**: a subscription deferral is 0 once `last_fall > start`, any deferral is 0 after its end, and otherwise stays between 0 and its stored amount |
+| `fill_respects_loss_budget` | **new**: every fill goes through `check_fill`; an accepted one keeps `carried + window loss` within `loss_budget_bps` of its base (today's value less `uncounted`, at least the window's stored base, and the previous window's base while a loss is carried), same window start, adds exactly its loss against the raw price, never nets a gain |
 | `fill_loss_reachable` | (satisfy) a fill can book a loss |
 | `loss_budget_bounded` | the owner cannot set a budget above `MAX_LOSS_BUDGET_BPS` |
 
@@ -178,9 +195,118 @@ math rules are stated on a `Snapshot`.
 | `within_extremes` | a 100% cap admits everything up to the total, 0% only zero |
 | `within_monotonic` | a smaller value, a higher cap stay within |
 
+## Results
+
+First cloud runs: 2026-12-10, certora-cli 8.21.0 (prover 8.21.0), Java 21,
+from `audit/hardening` at `77a0697` plus the spec updates on
+`test/sunbeam-run`. Reports are private to the org that ran them.
+
+### Read this first: most contract-level rules are vacuous
+
+The prover cannot read or write a storage entry whose key is a
+`#[contracttype]` enum variant with a name of 9 characters or fewer
+(a `SymbolSmall` inside the key `Vec`), as generated by soroban-sdk 28:
+the path is dropped as if it reverted. Probes (job
+`9867659f-e509-4e81-b82b-a09eb921034e`): `set(&Key::Short, ..)` and
+`set(&Key::ShortU(n), ..)` unreachable, `set(&Key::LongerThanNine, ..)`,
+`set(&Key::LongerThanNineU(n), ..)` and a bare `symbol_short!` key reachable.
+Nearly every key of the four contracts is short (`Config`, `Feed`, `Request`,
+`Engine`, `QueueHead`, `Claimable`, `Paused`, token `Balance`, ...), so every
+rule that touches them only checks the paths where nothing is read or
+written: they "pass" without proving anything. The vacuity build
+(`CERTORA_VACUITY=1`) confirms it rule by rule, and the `cvlr_satisfy`
+guards (`request_readable`, `request_reachable`, `cancel_reachable`,
+`process_pays_reachable`, `push_can_halt`, `fill_loss_reachable`,
+`process_can_pay_below_quote`, `cancel_possible_after_delay`) are all
+unsatisfiable. This is a prover limitation, not a contract property; it
+needs a Certora fix (or keys longer than 9 characters, a contract change not
+made here). Those rules stay covered by the property tests.
+
+Other prover settings found on the way: `precise_bitwise_ops` makes every
+i128 multiplication rule time out (now off in all confs); a folded i128
+constant `10^20` crashed the prover ("Expected 100000000000000 to be an
+Int", now a pinned nondet); the vault bound was lowered to 10^17 because
+the prover does not model the I256 fallback of `mul_div_with_rounding`
+(with 10^30, `to_shares_floor_le_ceil` and
+`withdraw_burns_at_least_fair_shares` got spurious counterexamples).
+
+Legend: **verified** = passed and not vacuous (the vacuity build reaches the
+end); **vacuous** = passed, but the vacuity build shows no path reaches the
+end; **unsat** = a `cvlr_satisfy` guard with no witness; **timeout** = no
+answer within the prover's 600 s per rule (z3 and property tests cover it).
+
+### Allocation Engine
+
+| Rule | Result | Report |
+|---|---|---|
+| `within_matches_division` | verified | [982a811c](https://app.certora.com/orgs/l9g9lv2372/jobs/982a811c-cff7-4432-b933-70cbe56de75d/report), vacuity [05dfd02d](https://app.certora.com/orgs/l9g9lv2372/jobs/05dfd02d-eb11-4341-b548-6d0ae8983a8e/report) |
+| `within_extremes` | verified | same |
+| `within_monotonic` | verified | same |
+
+(With `precise_bitwise_ops` all three timed out:
+[04dfcca3](https://app.certora.com/orgs/l9g9lv2372/jobs/04dfcca3-63b5-424e-a144-f3e658b50ea4/report).)
+
+### Vault
+
+| Rule | Result | Report |
+|---|---|---|
+| `to_shares_floor_le_ceil`, `to_assets_floor_le_ceil` | verified | [0f7c0c07](https://app.certora.com/orgs/l9g9lv2372/jobs/0f7c0c07-40ef-4e62-8d85-0a8cd565a814/report), vacuity [b273623e](https://app.certora.com/orgs/l9g9lv2372/jobs/b273623e-1767-4dad-a084-5d1529c251b9/report) |
+| `withdraw_burns_at_least_fair_shares` | verified | same |
+| `held_surplus_capped` | verified | same |
+| `impaired_monotonic_in_total`, `impaired_monotonic_in_supply` | verified | same, vacuity [b58c6d79](https://app.certora.com/orgs/l9g9lv2372/jobs/b58c6d79-9d6a-45a2-923f-10b6548bb8a8/report) |
+| `impaired_reachable` | satisfied | [0f7c0c07](https://app.certora.com/orgs/l9g9lv2372/jobs/0f7c0c07-40ef-4e62-8d85-0a8cd565a814/report) |
+| `deposit_never_impairs` | **violated** (real, see below) | same |
+| `round_trip_shares_never_grows` | verified | same |
+| `round_trip_assets_never_grows` | timeout | same |
+| `deposit_then_redeem_never_profits`, `mint_then_redeem_never_profits` | timeout | same |
+| `request_updates_pending`, `process_never_pays_more_than_liquid`, `process_keeps_pending_nonneg`, `cancel_keeps_pending_nonneg`, `process_pays_at_most_quoted`, `cancel_delay_bounded`, `max_views_zero_when_paused`, `max_withdraw_within_free` | vacuous | [76d0ab7e](https://app.certora.com/orgs/l9g9lv2372/jobs/76d0ab7e-2516-42d3-9eca-a53c8a10fda2/report), vacuity [b58c6d79](https://app.certora.com/orgs/l9g9lv2372/jobs/b58c6d79-9d6a-45a2-923f-10b6548bb8a8/report) |
+| `request_refuses_dust`, `cancel_refused_before_delay` | passed, not meaningful (must-revert rules whose setup reads short keys) | [76d0ab7e](https://app.certora.com/orgs/l9g9lv2372/jobs/76d0ab7e-2516-42d3-9eca-a53c8a10fda2/report) |
+| `process_can_pay_below_quote`, `cancel_possible_after_delay`, `request_readable`, `request_reachable`, `cancel_reachable`, `process_pays_reachable` | unsat | [76d0ab7e](https://app.certora.com/orgs/l9g9lv2372/jobs/76d0ab7e-2516-42d3-9eca-a53c8a10fda2/report), [d3ea8cab](https://app.certora.com/orgs/l9g9lv2372/jobs/d3ea8cab-2031-4596-8bb4-6b7f7be19183/report) |
+
+**`deposit_never_impairs` counterexample** (checked on the real `Snapshot`
+code with a unit test): liquid 100, deployed 0, raw held surplus 100, supply
+5,000. Held = min(100, 100/2) = 50, total 50, not impaired (50 x 100 =
+5,000, not < 5,000). Deposit 100: 9,805 shares minted. After: gross 200,
+held re-capped to min(100, 200/2) = 100, total 100, supply 14,805, and
+100 x 100 < 14,805: impaired. Cause: while the `gross / 2` cap binds, a
+deposit of `a` raises the held surplus by `a / 2`, so total assets rise by
+only half the deposit while shares are minted at the old price. Reachable
+only with the share price near the 1% impairment line and the cap binding
+(a held surplus above half the gross, i.e. after a large queued exit with a
+gain followed by a loss); the impairment then lifts as the surplus is
+released. The same mechanism makes such a depositor's shares worth less
+right after the deposit (about half of it, regained over the release).
+Low severity; the contract was not changed.
+
+### Oracle
+
+| Rule | Result | Report |
+|---|---|---|
+| `within_bound_overflow_is_out_of_bound` | verified | [47ef93b6](https://app.certora.com/orgs/l9g9lv2372/jobs/47ef93b6-4a35-4f8e-aac3-e1f4baa4bf20/report), vacuity [f7a15ecc](https://app.certora.com/orgs/l9g9lv2372/jobs/f7a15ecc-02d9-4230-892b-c889bd32efc4/report) |
+| `within_bound_means_relative_move`, `unlock_between_base_and_target` | timeout (with and without precise bitwise ops) | [47ef93b6](https://app.certora.com/orgs/l9g9lv2372/jobs/47ef93b6-4a35-4f8e-aac3-e1f4baa4bf20/report), [cba4aead](https://app.certora.com/orgs/l9g9lv2372/jobs/cba4aead-f277-40db-aa48-4c23a0ea9ed7/report) |
+| `reporter_push_bounded_or_halts`, `halted_feed_reads_none`, `reporter_never_unhalts`, `overflowing_push_halts`, `unlocked_le_raw`, `add_feed_respects_max_feeds`, `unlock_secs_bounded`, `set_unlock_secs_never_speeds_up`, `target_drop_dates_last_fall` | vacuous | [47ef93b6](https://app.certora.com/orgs/l9g9lv2372/jobs/47ef93b6-4a35-4f8e-aac3-e1f4baa4bf20/report), vacuity [f7a15ecc](https://app.certora.com/orgs/l9g9lv2372/jobs/f7a15ecc-02d9-4230-892b-c889bd32efc4/report), [8de5f61b](https://app.certora.com/orgs/l9g9lv2372/jobs/8de5f61b-ba88-47a3-b52a-06ffe74974ea/report) |
+| `reporter_cannot_write_halted_feed` | passed, not meaningful (must-revert, reads short keys) | [47ef93b6](https://app.certora.com/orgs/l9g9lv2372/jobs/47ef93b6-4a35-4f8e-aac3-e1f4baa4bf20/report) |
+| `push_can_halt` | unsat | same |
+| `push_fall_applies_at_once` | not run: exceeds the prover's 1,000,000 command limit (and 100,000 blocks without the conf's `maxBlockCount`) | [8de5f61b](https://app.certora.com/orgs/l9g9lv2372/jobs/8de5f61b-ba88-47a3-b52a-06ffe74974ea/report) |
+
+### Adapter
+
+| Rule | Result | Report |
+|---|---|---|
+| `value_of_no_overflow_realistic`, `value_of_no_overflow_realistic_14dp`, `value_of_rounds_down` | verified | [982f8e3a](https://app.certora.com/orgs/l9g9lv2372/jobs/982f8e3a-4388-4e33-85c7-0faae89093c4/report), vacuity [168cf375](https://app.certora.com/orgs/l9g9lv2372/jobs/168cf375-2e12-457e-a70a-e16c808147ff/report) |
+| `loss_budget_bounded` | verified | same |
+| `value_of_monotonic_in_units`, `value_of_monotonic_in_price` | inconclusive: violated with bitwise ops over-approximated (the `checked_mul` overflow flag is then free, so `Some`/`None` can disagree), timeout with them precise | [982f8e3a](https://app.certora.com/orgs/l9g9lv2372/jobs/982f8e3a-4388-4e33-85c7-0faae89093c4/report), [65f68334](https://app.certora.com/orgs/l9g9lv2372/jobs/65f68334-d024-4c21-8f49-cbe7b7c1c0f5/report) |
+| `total_value_excludes_unbooked`, `hold_received_lowers_value`, `book_received_moves_unbooked_to_idle`, `deferred_void_after_fall_or_end`, `fill_respects_loss_budget` | vacuous | [982f8e3a](https://app.certora.com/orgs/l9g9lv2372/jobs/982f8e3a-4388-4e33-85c7-0faae89093c4/report), vacuity [168cf375](https://app.certora.com/orgs/l9g9lv2372/jobs/168cf375-2e12-457e-a70a-e16c808147ff/report) |
+| `withdraw_never_spends_unbooked` | passed, not meaningful (must-revert, reads `Config`) | [982f8e3a](https://app.certora.com/orgs/l9g9lv2372/jobs/982f8e3a-4388-4e33-85c7-0faae89093c4/report) |
+| `fill_loss_reachable` | unsat | same |
+
+The monotonicity of `value_of` is proved by z3 (`smt/prove.py`) at any
+scale and by the property tests; the violation is read as a modelling
+artifact, not a finding.
+
 ## What was proved locally
 
-The prover itself was not run (no `CERTORAKEY`). Locally:
+Before the first cloud run (see Results below for the prover). Locally:
 
 - **Sunbeam build**: all four confs pass `certoraSorobanProver <conf>
   --compilation_steps_only`; every rule is exported from its Wasm.
@@ -225,12 +351,9 @@ No property fails on the current code.
 
 ### Notes (not failures)
 
-- `Unlock::at` (`contracts/oracle/src/lib.rs:118`) computes
-  `(target - base) * elapsed` unchecked: with a rise above ~6.5e31 (a 7 dp
-  price of ~6.5e24 USDC, reachable only after an owner `force_price` that
-  large) it overflows and `unlocked_price` traps instead of returning a
-  price. The effect is the same as a halt (valuation stops). The rules and
-  tests bound prices to 10^25.
+- `Unlock::at` now computes `(target - base) * elapsed` checked: a rise too
+  large to interpolate is released at once instead of trapping (only an
+  absurd forced price gets there). The rules and tests bound prices to 10^25.
 - The loss window is a fixed 7-day window opened by the first fill after
   the previous one closed (`adapters/private-credit/src/lib.rs:469`), not a
   sliding one: fills just before and just after a window boundary can lose
