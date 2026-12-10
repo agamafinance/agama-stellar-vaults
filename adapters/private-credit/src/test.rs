@@ -60,6 +60,12 @@ mod mocks {
         pub fn queue_shortfall_given(e: Env, _deployed: i128) -> i128 {
             e.storage().instance().get(&0u32).unwrap_or(0)
         }
+        pub fn set_paused(e: Env, paused: bool) {
+            e.storage().instance().set(&1u32, &paused);
+        }
+        pub fn paused(e: Env) -> bool {
+            e.storage().instance().get(&1u32).unwrap_or(false)
+        }
     }
 }
 use mocks::{MockEngine, MockVault, MockVaultClient};
@@ -242,6 +248,9 @@ fn owner_writes_off_lost_transit() {
     let s = setup();
     s.fund(100 * USDC);
     s.a.dispatch(&(100 * USDC));
+    // only with the vault paused
+    assert!(s.a.try_write_off_transit(&(40 * USDC)).is_err());
+    s.vault.set_paused(&true);
     assert!(s.a.try_write_off_transit(&(101 * USDC)).is_err());
     s.a.write_off_transit(&(40 * USDC));
     assert_eq!(s.a.in_transit(), 60 * USDC);

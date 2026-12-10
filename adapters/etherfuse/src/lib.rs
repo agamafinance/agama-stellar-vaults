@@ -31,8 +31,8 @@ mod test;
 
 use agama_interfaces::{value_of, Asset, Sep40OracleClient, StrategyAdapter, BPS};
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
-    Address, Env,
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
+    panic_with_error, token, Address, Env,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_macros::only_owner;
@@ -54,6 +54,7 @@ pub enum AdapterError {
     InvalidConfig = 7006,
     ExceedsInTransit = 7007,
     InsufficientBonds = 7008,
+    VaultNotPaused = 7011,
     RenounceDisabled = 7009,
     /// More bonds recognised than the adapter holds unaccounted.
     NoSurplusBonds = 7010,
@@ -181,6 +182,24 @@ fn positive(e: &Env, amount: i128) {
     }
 }
 
+#[contractclient(name = "EngineViewClient")]
+pub trait EngineView {
+    fn vault(env: Env) -> Address;
+}
+
+#[contractclient(name = "VaultPauseClient")]
+pub trait VaultPause {
+    fn paused(env: Env) -> bool;
+}
+
+/// Write-offs move the share price down at once: done with the vault paused.
+fn require_vault_paused(e: &Env, engine: &Address) {
+    let vault = EngineViewClient::new(e, engine).vault();
+    if !VaultPauseClient::new(e, &vault).paused() {
+        panic_with_error!(e, AdapterError::VaultNotPaused);
+    }
+}
+
 /// Bonds held as booked, never more than the adapter really has (an issuer
 /// clawback lowers the balance without telling the adapter).
 fn held(e: &Env, c: &Config) -> i128 {
@@ -251,6 +270,7 @@ impl EtherfuseAdapter {
     #[only_owner]
     pub fn write_off_transit(e: &Env, usdc: i128) {
         positive(e, usdc);
+        require_vault_paused(e, &config(e).engine);
         let t = get(e, &DataKey::UsdcInTransit);
         if usdc > t {
             panic_with_error!(e, AdapterError::ExceedsInTransit);
@@ -263,6 +283,7 @@ impl EtherfuseAdapter {
     #[only_owner]
     pub fn write_off_sale(e: &Env, bonds: i128) {
         positive(e, bonds);
+        require_vault_paused(e, &config(e).engine);
         let t = get(e, &DataKey::BondsInTransit);
         if bonds > t {
             panic_with_error!(e, AdapterError::ExceedsInTransit);

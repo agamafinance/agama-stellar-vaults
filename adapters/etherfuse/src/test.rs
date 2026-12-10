@@ -11,6 +11,36 @@ use soroban_sdk::{
 
 use crate::{Config, EtherfuseAdapter, EtherfuseAdapterClient};
 
+mod mocks {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    /// The engine as write-offs see it: it names its vault.
+    #[contract]
+    pub struct MockEngine;
+    #[contractimpl]
+    impl MockEngine {
+        pub fn __constructor(e: Env, vault: Address) {
+            e.storage().instance().set(&0u32, &vault);
+        }
+        pub fn vault(e: Env) -> Address {
+            e.storage().instance().get(&0u32).unwrap()
+        }
+    }
+
+    #[contract]
+    pub struct MockVault;
+    #[contractimpl]
+    impl MockVault {
+        pub fn set_paused(e: Env, paused: bool) {
+            e.storage().instance().set(&0u32, &paused);
+        }
+        pub fn paused(e: Env) -> bool {
+            e.storage().instance().get(&0u32).unwrap_or(false)
+        }
+    }
+}
+use mocks::{MockEngine, MockEngineClient, MockVault, MockVaultClient};
+
 const USDC: i128 = 10_000_000; // 7 dp
 const BOND: i128 = 10_000_000; // 7 dp, like CETES
 /// CETES ≈ 0.0621 USD, Etherfuse publishes 14 decimals.
@@ -36,7 +66,8 @@ fn setup<'a>() -> S<'a> {
     e.mock_all_auths();
     e.ledger().set_timestamp(10 * DAY);
     let owner = Address::generate(&e);
-    let engine = Address::generate(&e);
+    let vault = e.register(MockVault, ());
+    let engine = e.register(MockEngine, (vault.clone(),));
     let operator = Address::generate(&e);
     let usdc = e
         .register_stellar_asset_contract_v2(owner.clone())
@@ -271,6 +302,9 @@ fn owner_writes_off_lost_transit_and_sales() {
     let s = setup();
     s.fund(100 * USDC);
     s.a.dispatch(&(100 * USDC));
+    // only with the vault paused
+    assert!(s.a.try_write_off_transit(&(100 * USDC)).is_err());
+    MockVaultClient::new(&s.e, &MockEngineClient::new(&s.e, &s.engine).vault()).set_paused(&true);
     assert!(s.a.try_write_off_transit(&(101 * USDC)).is_err());
     s.a.write_off_transit(&(100 * USDC));
     assert_eq!(s.a.total_value(), 0);

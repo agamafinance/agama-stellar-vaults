@@ -69,6 +69,7 @@ pub enum AdapterError {
     /// Redemptions are queued: idle USDC goes back to the vault first.
     QueueWaiting = 6010,
     RenounceDisabled = 6011,
+    VaultNotPaused = 6012,
 }
 
 #[contracttype]
@@ -136,6 +137,17 @@ pub trait VaultQueue {
     /// USDC the redeem queue is owed beyond the vault's liquid assets, given
     /// the engine's deployed value.
     fn queue_shortfall_given(env: Env, deployed: i128) -> i128;
+    fn paused(env: Env) -> bool;
+}
+
+/// Write-offs move the share price down at once: done with the vault paused,
+/// so nobody exits at the old price or enters at the new one before every
+/// related correction is booked.
+fn require_vault_paused(e: &Env, engine: &Address) {
+    let vault = EngineViewClient::new(e, engine).vault();
+    if !VaultQueueClient::new(e, &vault).paused() {
+        panic_with_error!(e, AdapterError::VaultNotPaused);
+    }
 }
 
 /// Ceiling on the CCTP fee the owner can allow, in bps of the amount burned.
@@ -347,6 +359,7 @@ impl PrivateCreditAdapter {
     #[only_owner]
     pub fn write_off_transit(e: &Env, amount: i128) {
         positive(e, amount);
+        require_vault_paused(e, &config(e).engine);
         let in_transit = get(e, &DataKey::InTransit);
         if amount > in_transit {
             panic_with_error!(e, AdapterError::ExceedsInTransit);
