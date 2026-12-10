@@ -42,3 +42,11 @@ debug-assertions = false
 panic = "abort"
 codegen-units = 1
 lto = true
+
+# The stateful fuzzer (tests/integration) runs the contracts natively through
+# the Soroban host: unoptimised, a sequence takes seconds.
+[profile.test]
+opt-level = 2
+debug = 0
+debug-assertions = true
+overflow-checks = true
