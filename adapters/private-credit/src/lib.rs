@@ -29,20 +29,26 @@
 //!   adapter from the operator and removes the units redeemed, in the same call.
 //!
 //! Valuation: `idle + in_transit + units × price`, where the price is the
-//! tkUSD share price read from a SEP-40 oracle, refused if older than
-//! `max_age`. A stale price makes `total_value` panic, which stops vault
+//! Agama oracle's `unlocked_price` for tkUSD: each NAV rise released linearly
+//! over the feed's `unlock_secs`, falls at once, so a deposit timed around a
+//! known weekly step earns only the part of it released while it is held.
+//! A price older than `max_age` makes `total_value` panic, which stops vault
 //! entries and exits instead of letting them happen at a wrong price.
 //!
 //! Trust: the operator reports unit counts it controls off-chain. Every
-//! subscription and redemption is checked against the oracle price within
-//! `max_slippage_bps`, so a misreport is bounded, and every report is an
-//! event that can be reconciled against Ethereum.
+//! subscription and redemption is checked against the raw oracle price (the
+//! one real trades happen at) within `max_slippage_bps`, so a misreport is
+//! bounded, and every report is an event that can be reconciled against
+//! Ethereum. What fills lose against that price is also summed over a 7-day
+//! window and capped at `loss_budget_bps` of the position's value, so fills
+//! repeated at the edge of the band cannot compound into a large loss.
 
 #[cfg(test)]
 mod test;
 
 use agama_interfaces::{
-    value_of, Asset, Sep40OracleClient, StrategyAdapter, StrategyAdapterClient, BPS,
+    value_of, Asset, PriceData, Sep40OracleClient, StrategyAdapter, StrategyAdapterClient,
+    UnlockedPriceClient, BPS,
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
@@ -80,6 +86,9 @@ pub enum AdapterError {
     NothingReceived = 6014,
     /// More than the USDC held unbooked, or than the idle USDC to hold.
     ExceedsUnbooked = 6015,
+    /// The fill would take the window's realised fill loss past
+    /// `loss_budget_bps` of the position's value.
+    LossBudgetExceeded = 6016,
 }
 
 #[contracttype]
@@ -193,7 +202,18 @@ enum DataKey {
     /// to be booked against the units they paid for (`book_received`). Kept
     /// out of `total_value` so the same money is never counted twice.
     Unbooked,
+    /// Most fills may lose against the oracle per window, in bps of value.
+    LossBudget,
+    /// The current loss window: (start, loss booked in it).
+    LossWindow,
 }
+
+/// Length of the fill-loss window.
+pub const LOSS_WINDOW_SECS: u64 = 7 * 86_400;
+/// `loss_budget_bps` until the owner sets one: 0.1% of value a week.
+pub const DEFAULT_LOSS_BUDGET_BPS: u32 = 10;
+/// Ceiling on `loss_budget_bps`: 1% of value a week.
+pub const MAX_LOSS_BUDGET_BPS: u32 = 100;
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -231,6 +251,12 @@ pub struct LimitsSet {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LossBudgetSet {
+    pub loss_budget_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BridgeSet {
     pub bridge: Option<Bridge>,
 }
@@ -263,13 +289,15 @@ pub struct RedemptionSettled {
 
 /// Proceeds minted to the adapter through CCTP (`receive_redemption`).
 /// `booked` is false when the price could not be read: the USDC is held
-/// unbooked until `book_received`.
+/// unbooked until `book_received`. `message_hash` is the SHA-256 of the CCTP
+/// message, to match each booking with its burn on Ethereum.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RedemptionReceived {
     pub units: i128,
     pub usdc: i128,
     pub booked: bool,
+    pub message_hash: BytesN<32>,
 }
 
 #[contractevent]
@@ -335,7 +363,6 @@ fn validate(e: &Env, c: &Config) {
     }
 }
 
-/// Value of `units` at the oracle price, refusing a missing or stale price.
 /// USDC and oracle decimals, read once and kept: both are fixed at their
 /// contracts' construction, and every valuation would otherwise pay two
 /// cross-contract calls for them.
@@ -351,14 +378,28 @@ fn decimals(e: &Env, c: &Config, oracle: &Sep40OracleClient) -> (u32, u32) {
     d
 }
 
-fn units_value(e: &Env, c: &Config, units: i128) -> i128 {
+/// Which oracle read prices `units`: the raw last price for fills (real trades
+/// happen at it), the unlocked one for the valuation.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    Raw,
+    Unlocked,
+}
+
+fn read_price(e: &Env, c: &Config, read: Read) -> Option<PriceData> {
+    match read {
+        Read::Raw => Sep40OracleClient::new(e, &c.oracle).lastprice(&c.feed),
+        Read::Unlocked => UnlockedPriceClient::new(e, &c.oracle).unlocked_price(&c.feed),
+    }
+}
+
+/// Value of `units` at the oracle price, refusing a missing or stale price.
+fn units_value(e: &Env, c: &Config, units: i128, read: Read) -> i128 {
     if units == 0 {
         return 0;
     }
     let oracle = Sep40OracleClient::new(e, &c.oracle);
-    let p = oracle
-        .lastprice(&c.feed)
-        .unwrap_or_else(|| panic_with_error!(e, AdapterError::NoPrice));
+    let p = read_price(e, c, read).unwrap_or_else(|| panic_with_error!(e, AdapterError::NoPrice));
     if e.ledger().timestamp().saturating_sub(p.timestamp) > c.max_age {
         panic_with_error!(e, AdapterError::StalePrice);
     }
@@ -373,12 +414,71 @@ fn units_value(e: &Env, c: &Config, units: i128) -> i128 {
     .unwrap_or_else(|| panic_with_error!(e, AdapterError::Overflow))
 }
 
-/// `usdc` must be within `max_slippage_bps` of the oracle value of `units`.
-fn check_fill(e: &Env, c: &Config, usdc: i128, units: i128) {
-    let fair = units_value(e, c, units);
+/// The position's value: `idle + in_transit + units × unlocked price`.
+fn value(e: &Env, c: &Config) -> i128 {
+    idle(e, c)
+        + get(e, &DataKey::InTransit)
+        + units_value(e, c, get(e, &DataKey::Units), Read::Unlocked)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fill {
+    /// `usdc` paid for `units`.
+    Subscription,
+    /// `units` sold for `usdc`.
+    Redemption,
+}
+
+/// `usdc` must be within `max_slippage_bps` of the raw oracle value of
+/// `units`, and what the fill loses against that value must fit in the
+/// window's loss budget. `uncounted` is USDC already on the adapter for this
+/// fill whose units are still booked (`receive_redemption`), taken out of the
+/// value the budget is measured on.
+fn check_fill(e: &Env, c: &Config, usdc: i128, units: i128, fill: Fill, uncounted: i128) {
+    let fair = units_value(e, c, units, Read::Raw);
     if (usdc - fair).abs() * BPS > fair * c.max_slippage_bps as i128 {
         panic_with_error!(e, AdapterError::SlippageTooHigh);
     }
+    let loss = match fill {
+        Fill::Subscription => usdc - fair,
+        Fill::Redemption => fair - usdc,
+    };
+    if loss > 0 {
+        charge_loss(e, c, loss, uncounted);
+    }
+}
+
+fn loss_budget_bps(e: &Env) -> u32 {
+    e.storage()
+        .instance()
+        .get(&DataKey::LossBudget)
+        .unwrap_or(DEFAULT_LOSS_BUDGET_BPS)
+}
+
+/// The current window, reset once `LOSS_WINDOW_SECS` have passed.
+fn loss_window(e: &Env) -> (u64, i128) {
+    let now = e.ledger().timestamp();
+    match e
+        .storage()
+        .instance()
+        .get::<_, (u64, i128)>(&DataKey::LossWindow)
+    {
+        Some((start, loss)) if now < start.saturating_add(LOSS_WINDOW_SECS) => (start, loss),
+        _ => (now, 0),
+    }
+}
+
+/// Adds a fill's loss to the window, refusing it past the budget. Gains are
+/// never netted: a fill better than fair does not buy room for a worse one.
+fn charge_loss(e: &Env, c: &Config, loss: i128, uncounted: i128) {
+    let (start, used) = loss_window(e);
+    let budget = (value(e, c) - uncounted) * loss_budget_bps(e) as i128 / BPS;
+    if used + loss > budget {
+        panic_with_error!(e, AdapterError::LossBudgetExceeded);
+    }
+    e.storage()
+        .instance()
+        .set(&DataKey::LossWindow, &(start, used + loss));
 }
 
 fn positive(e: &Env, amount: i128) {
@@ -405,6 +505,20 @@ impl PrivateCreditAdapter {
         e.storage().instance().set(&DataKey::Config, &c);
         bump(e);
         OperatorSet { operator }.publish(e);
+    }
+
+    /// Most the fills may lose against the oracle in a 7-day window, in bps
+    /// of the position's value, at most `MAX_LOSS_BUDGET_BPS`.
+    #[only_owner]
+    pub fn set_loss_budget(e: &Env, loss_budget_bps: u32) {
+        if loss_budget_bps > MAX_LOSS_BUDGET_BPS {
+            panic_with_error!(e, AdapterError::InvalidConfig);
+        }
+        e.storage()
+            .instance()
+            .set(&DataKey::LossBudget, &loss_budget_bps);
+        bump(e);
+        LossBudgetSet { loss_budget_bps }.publish(e);
     }
 
     #[only_owner]
@@ -572,7 +686,7 @@ impl PrivateCreditAdapter {
         if usdc > in_transit {
             panic_with_error!(e, AdapterError::ExceedsInTransit);
         }
-        check_fill(e, &c, usdc, units);
+        check_fill(e, &c, usdc, units, Fill::Subscription, 0);
         put(e, &DataKey::InTransit, in_transit - usdc);
         put(e, &DataKey::Units, get(e, &DataKey::Units) + units);
         SubscriptionConfirmed { usdc, units }.publish(e);
@@ -589,7 +703,7 @@ impl PrivateCreditAdapter {
         if units > held {
             panic_with_error!(e, AdapterError::ExceedsUnits);
         }
-        check_fill(e, &c, usdc, units);
+        check_fill(e, &c, usdc, units, Fill::Redemption, 0);
         token::Client::new(e, &c.asset).transfer(&c.operator, e.current_contract_address(), &usdc);
         put(e, &DataKey::Units, held - units);
         RedemptionSettled { units, usdc }.publish(e);
@@ -618,6 +732,7 @@ impl PrivateCreditAdapter {
             .instance()
             .get(&DataKey::Transmitter)
             .unwrap_or_else(|| panic_with_error!(e, AdapterError::NoTransmitter));
+        let message_hash = e.crypto().sha256(&message).to_bytes();
         let before = balance(e, &c);
         MessageTransmitterClient::new(e, &transmitter).receive_message(
             &e.current_contract_address(),
@@ -637,16 +752,19 @@ impl PrivateCreditAdapter {
                 units,
                 usdc,
                 booked: false,
+                message_hash,
             }
             .publish(e);
             return;
         }
-        check_fill(e, &c, usdc, units);
+        // The minted USDC is already idle while its units are still booked.
+        check_fill(e, &c, usdc, units, Fill::Redemption, usdc);
         put(e, &DataKey::Units, held - units);
         RedemptionReceived {
             units,
             usdc,
             booked: true,
+            message_hash,
         }
         .publish(e);
     }
@@ -666,7 +784,7 @@ impl PrivateCreditAdapter {
         if usdc > unbooked {
             panic_with_error!(e, AdapterError::ExceedsUnbooked);
         }
-        check_fill(e, &c, usdc, units);
+        check_fill(e, &c, usdc, units, Fill::Redemption, 0);
         put(e, &DataKey::Unbooked, unbooked - usdc);
         put(e, &DataKey::Units, held - units);
         RedemptionSettled { units, usdc }.publish(e);
@@ -713,6 +831,15 @@ impl PrivateCreditAdapter {
     pub fn units(e: &Env) -> i128 {
         get(e, &DataKey::Units)
     }
+
+    pub fn loss_budget_bps(e: &Env) -> u32 {
+        loss_budget_bps(e)
+    }
+
+    /// The current fill-loss window: (start, loss booked in it).
+    pub fn loss_window(e: &Env) -> (u64, i128) {
+        loss_window(e)
+    }
 }
 
 #[contractimpl]
@@ -722,8 +849,7 @@ impl StrategyAdapter for PrivateCreditAdapter {
     }
 
     fn total_value(e: Env) -> i128 {
-        let c = config(&e);
-        idle(&e, &c) + get(&e, &DataKey::InTransit) + units_value(&e, &c, get(&e, &DataKey::Units))
+        value(&e, &config(&e))
     }
 
     fn available(e: Env) -> i128 {
