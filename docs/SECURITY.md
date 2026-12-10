@@ -329,3 +329,29 @@ was caught within 150 sequences. Its first long runs (about 240,000 steps) found
 After the fixes the fuzzer runs with no known-finding exemption: about 240,000 strict steps (agent run) plus
 900 sequences of 200 steps locally, clean. Testnet: battery 192/192, app e2e 93/93.
 
+## Twelfth pass (Certora Sunbeam on the cloud, fuzzer follow-up)
+
+The Sunbeam rules ran on the Certora cloud for the first time (results and report links in
+`certora/README.md`). The arithmetic rules are proven: share conversions and their rounding, withdraw burning at
+least the fair shares, round trips never profiting (shares), impairment monotonicity, the held-surplus cap, the
+engine's bound checks, `value_of` rounding and overflow, and the loss-budget bound. A vacuity mode
+(`CERTORA_VACUITY=1`) checks that each passing rule reaches its end.
+
+**Prover limitation, stated plainly.** The prover cannot reach storage entries whose `#[contracttype]` key
+variant has a name of 9 characters or fewer (probe job in the README), and most keys here are that short. The
+end-to-end contract rules (queue, pause, limits, oracle pushes, adapter fills) therefore pass vacuously and prove
+nothing; those properties rest on the unit, property and stateful-fuzz tests. Renaming keys only for the prover
+was not done.
+
+Findings:
+
+- **F-F** (low, Sunbeam `deposit_never_impairs`): while the held-surplus cap (half the gross) binds, a deposit
+  raised the cap, so the held part grew by half the deposit and the depositor read as worth about half of it
+  until the release. Fixed: a deposit or mint first pins the stored surplus to what is held now (same end), so
+  the deposit's own assets cannot lift it; nothing is released by the pin.
+- **F-G** (low, stateful fuzzer): merging a redemption's and a subscription's deferrals over different spans
+  could leave a negative remainder after the feed's release ended; the raw cap then bound and the next rise
+  lifted it at once (dust-sized in the run, 499 stroops). Fixed: a negative deferral is kept within the room the
+  held units have left to unlock (`units x (raw - unlocked)`) and ends with the feed's current release, so both
+  run off together and the raw cap never binds on a deferral.
+

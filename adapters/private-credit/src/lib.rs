@@ -499,29 +499,52 @@ fn deferred_for(e: &Env, c: &Config) -> i128 {
 }
 
 /// Defers the raw-versus-unlocked difference of `units` just traded.
+///
+/// A negative (subscription) deferral stands for value the held units have
+/// not unlocked yet, so it is kept within that room: it never exceeds
+/// `units x (raw - unlocked)` of the units held after the fill, and it ends
+/// with the feed's current release. Both then run off to 0 together, so the
+/// raw cap never binds on a deferral and a later rise cannot lift it at once
+/// (stateful fuzz: merging a redemption's and a subscription's deferrals over
+/// different spans left a negative remainder past the release).
 fn defer(e: &Env, c: &Config, units: i128, fill: Fill) {
-    let raw = units_value(e, c, units, Read::Raw);
-    let unlocked = units_value(e, c, units, Read::Unlocked);
-    let gap = raw - unlocked;
-    if gap <= 0 {
-        return;
-    }
+    let gap =
+        (units_value(e, c, units, Read::Raw) - units_value(e, c, units, Read::Unlocked)).max(0);
     let now = e.ledger().timestamp();
     let feed_end = UnlockedPriceClient::new(e, &c.oracle).unlock_end(&c.feed);
-    if feed_end <= now {
-        return;
-    }
-    let signed = match fill {
-        Fill::Redemption => gap,
-        Fill::Subscription => -gap,
+    let signed = if feed_end <= now {
+        0
+    } else {
+        match fill {
+            Fill::Redemption => gap,
+            Fill::Subscription => -gap,
+        }
     };
-    let old_end = e
+    let stored = e
         .storage()
         .instance()
-        .get::<_, (i128, u64, u64)>(&DataKey::Deferred)
-        .map_or(0, |d| d.2);
-    let end = feed_end.max(old_end);
-    let amount = deferred(e) + signed;
+        .get::<_, (i128, u64, u64)>(&DataKey::Deferred);
+    if stored.is_none() && signed == 0 {
+        return;
+    }
+    let held: i128 = get(e, &DataKey::Units);
+    let after = match fill {
+        Fill::Subscription => held + units,
+        Fill::Redemption => held - units,
+    };
+    let mut amount = deferred(e) + signed;
+    let end = if amount < 0 {
+        let room =
+            (units_value(e, c, after, Read::Raw) - units_value(e, c, after, Read::Unlocked)).max(0);
+        amount = amount.max(-room);
+        feed_end
+    } else {
+        feed_end.max(stored.map_or(0, |d| d.2))
+    };
+    if amount == 0 || end <= now {
+        e.storage().instance().remove(&DataKey::Deferred);
+        return;
+    }
     e.storage()
         .instance()
         .set(&DataKey::Deferred, &(amount, now, end));

@@ -776,7 +776,7 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
     }
     let unlocked = pre.unlocked.unwrap();
     let gap = val(units, raw) - val(units, unlocked);
-    let defer = if gap > 0 && pre.unlock_end > pre.t {
+    let signed = if gap > 0 && pre.unlock_end > pre.t {
         match fill {
             Fill::Redemption => gap,
             Fill::Subscription => -gap,
@@ -784,6 +784,21 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
     } else {
         0
     };
+    // a negative merged deferral stays within the room the held units have
+    // left to unlock, and ends with the feed's release
+    let after = match fill {
+        Fill::Subscription => pre.units + units,
+        Fill::Redemption => pre.units - units,
+    };
+    let mut merged = pre.deferred + signed;
+    if merged < 0 {
+        let room = (val(after, raw) - val(after, unlocked)).max(0);
+        merged = merged.max(-room);
+        if pre.unlock_end <= pre.t {
+            merged = 0;
+        }
+    }
+    let defer = merged - pre.deferred;
     Ok(FillOk {
         loss: loss.max(0),
         gain: (-loss).max(0),
