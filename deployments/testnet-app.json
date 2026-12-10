@@ -75,7 +75,8 @@
       "https://ethereum-sepolia-rpc.publicnode.com",
       "https://1rpc.io/sepolia",
       "https://sepolia.gateway.tenderly.co",
-      "https://sepolia.rpc.thirdweb.com"
+      "https://sepolia.rpc.thirdweb.com",
+      "https://ethereum-sepolia.gateway.tatum.io"
     ],
     "minRpcs": 3,
     "confirmations": 3,
