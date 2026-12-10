@@ -443,11 +443,24 @@ fn units_value(e: &Env, c: &Config, units: i128, read: Read) -> i128 {
 
 /// The position's value: `idle + in_transit + units × unlocked price`, less
 /// what is still deferred.
+///
+/// Capped at the raw price: a subscription's negative deferral is only valid
+/// while the unlocked price still rises towards the raw one; after a fall (or
+/// a restarted release) it must not hold the value above what the units are
+/// worth now (tenth-pass review).
 fn value(e: &Env, c: &Config) -> i128 {
-    idle(e, c)
-        + get(e, &DataKey::InTransit)
-        + units_value(e, c, get(e, &DataKey::Units), Read::Unlocked)
-        - deferred(e)
+    let units = get(e, &DataKey::Units);
+    let cash = idle(e, c) + get(e, &DataKey::InTransit);
+    let smoothed = cash + units_value(e, c, units, Read::Unlocked) - deferred(e);
+    smoothed.min(cash + units_value(e, c, units, Read::Raw))
+}
+
+/// Idle USDC the engine can take back: a positive deferral is a gain still
+/// being released, held as cash on the adapter, so withdrawing it would leave
+/// the adapter's value negative (tenth-pass review).
+/// No price read: it must work while the feed is halted.
+fn withdrawable(e: &Env, c: &Config) -> i128 {
+    (idle(e, c) - deferred(e).max(0)).max(0)
 }
 
 /// The part of past fills' raw-versus-unlocked difference not released yet.
@@ -563,48 +576,51 @@ fn loss_budget_bps(e: &Env) -> u32 {
 /// window's first loss is charged (0 until then): a large redemption shrinks
 /// the position, and measuring later fills on what is left would block every
 /// redemption after it for the rest of the window.
-fn loss_windows(e: &Env) -> (u64, i128, i128, i128) {
+fn loss_windows(e: &Env) -> (u64, i128, i128, i128, i128) {
+    // The fifth field is the previous window's own base: its carried loss is
+    // judged against the value it was measured on (a large redemption must not
+    // block the next window), but that base is never carried further, so a
+    // stale high base cannot outlive the position (ninth and tenth passes).
     let now = e.ledger().timestamp();
     let stored = e
         .storage()
         .instance()
-        .get::<_, (u64, i128, i128, i128)>(&DataKey::LossWindow);
+        .get::<_, (u64, i128, i128, i128, i128)>(&DataKey::LossWindow);
     match stored {
         Some(w) if now < w.0.saturating_add(LOSS_WINDOW_SECS) => w,
-        // the carried loss counts, but the base is measured afresh: a stale
-        // high base must not outlive the position (ninth-pass review)
-        Some((start, loss, _, _)) if now < start.saturating_add(2 * LOSS_WINDOW_SECS) => {
-            (now, 0, loss, 0)
+        Some((start, loss, _, base, _)) if now < start.saturating_add(2 * LOSS_WINDOW_SECS) => {
+            (now, 0, loss, 0, base)
         }
-        _ => (now, 0, 0, 0),
+        _ => (now, 0, 0, 0, 0),
     }
 }
 
 fn loss_window(e: &Env) -> (u64, i128) {
-    let (start, loss, _, _) = loss_windows(e);
+    let (start, loss, _, _, _) = loss_windows(e);
     (start, loss)
 }
 
 /// Adds a fill's loss to the window, refusing it past the budget. Gains are
 /// never netted: a fill better than fair does not buy room for a worse one.
 fn charge_loss(e: &Env, c: &Config, loss: i128, uncounted: i128) -> Result<(), AdapterError> {
-    let (start, used, prev, stored_base) = loss_windows(e);
+    let (start, used, prev, stored_base, prev_base) = loss_windows(e);
     let now_value = value(e, c) - uncounted;
-    // A fresh budget measures on today's value; while losses are counted
-    // (this window's or the carried one's), on the larger of that and the
-    // value the first of them was measured on.
+    // This window's base: today's value at its first loss, then the larger of
+    // that and today's. The carried loss may use its own window's base.
     let base = if used == 0 {
         now_value
     } else {
         now_value.max(stored_base)
     };
-    let budget = base * loss_budget_bps(e) as i128 / BPS;
+    let limit = if prev > 0 { base.max(prev_base) } else { base };
+    let budget = limit * loss_budget_bps(e) as i128 / BPS;
     if prev + used + loss > budget {
         return Err(AdapterError::LossBudgetExceeded);
     }
-    e.storage()
-        .instance()
-        .set(&DataKey::LossWindow, &(start, used + loss, prev, base));
+    e.storage().instance().set(
+        &DataKey::LossWindow,
+        &(start, used + loss, prev, base, prev_base),
+    );
     Ok(())
 }
 
@@ -1010,6 +1026,11 @@ impl PrivateCreditAdapter {
     pub fn loss_base(e: &Env) -> i128 {
         loss_windows(e).3
     }
+
+    /// Base the carried loss was measured on (0 when nothing is carried).
+    pub fn loss_prev_base(e: &Env) -> i128 {
+        loss_windows(e).4
+    }
 }
 
 #[contractimpl]
@@ -1023,7 +1044,7 @@ impl StrategyAdapter for PrivateCreditAdapter {
     }
 
     fn available(e: Env) -> i128 {
-        idle(&e, &config(&e))
+        withdrawable(&e, &config(&e))
     }
 
     /// USDC is already on the adapter (sent by the vault); it stays idle
@@ -1037,7 +1058,7 @@ impl StrategyAdapter for PrivateCreditAdapter {
         let c = config(&e);
         c.engine.require_auth();
         positive(&e, amount);
-        if amount > idle(&e, &c) {
+        if amount > withdrawable(&e, &c) {
             panic_with_error!(&e, AdapterError::InsufficientIdle);
         }
         token::Client::new(&e, &c.asset).transfer(&e.current_contract_address(), &to, &amount);

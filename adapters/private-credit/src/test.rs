@@ -1105,3 +1105,27 @@ fn a_fill_during_an_unlock_does_not_move_the_value() {
     s.e.ledger().set_timestamp(101 * DAY + WEEK);
     assert_eq!(s.a.deferred(), 0);
 }
+
+#[test]
+fn a_carried_loss_is_judged_on_its_own_base() {
+    // Tenth-pass review: with the next window's budget measured on what a
+    // large redemption left, the carried loss blocked every fill for a week.
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(1_000 * USDC));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.mint.mint(&s.operator, &(1_000 * USDC));
+    let paid = 900 * USDC - 8 * USDC / 10;
+    s.a.settle_redemption(&(900 * TK), &paid);
+    let vault = Address::generate(&s.e);
+    s.a.withdraw(&paid, &vault);
+    s.price(PRICE_ONE, 100 * DAY + crate::LOSS_WINDOW_SECS + 1);
+    s.a.settle_redemption(&(10 * TK), &(10 * USDC - 1));
+    // the next window carries this window's own (small) base, not the old one
+    s.price(PRICE_ONE, 100 * DAY + 2 * crate::LOSS_WINDOW_SECS + 3);
+    assert!(
+        s.a.loss_prev_base() < 200 * USDC,
+        "{}",
+        s.a.loss_prev_base()
+    );
+}

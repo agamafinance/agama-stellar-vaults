@@ -430,3 +430,62 @@ fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
     assert_eq!(s.usdc.balance(&s.tenka.address), 0);
     assert_eq!(s.vault.total_assets(), before);
 }
+
+/// +`bp_tenths`/10 % pushed at `t`, released over a week.
+fn rise_at(s: &System, bp_tenths: i128, t: u64) {
+    s.at(t);
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * (1000 + bp_tenths) / 1000),
+        &t,
+    );
+}
+
+#[test]
+fn a_full_exit_during_an_unlock_keeps_the_adapter_value_non_negative() {
+    // Tenth-pass review: the deferred gain is cash on the adapter; taking it
+    // all home left the adapter at minus the deferral.
+    let s = fully_invested(WEEK);
+    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH + 60);
+    let paid = 1_000_000 * USDC * 1004 / 1000;
+    s.mint.mint(&s.operator, &paid);
+    s.tenka.settle_redemption(&(1_000_000 * TK), &paid);
+    let d = s.tenka.deferred();
+    assert!(d > 3_900 * USDC);
+    s.engine.deallocate(&s.tenka.address, &s.tenka.available());
+    assert!(s.tenka.total_value() >= 0);
+    assert!(s.tenka.available() == 0);
+    // released on schedule, it can then come home
+    s.at(T_PUSH + WEEK + 1);
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * 1004 / 1000),
+        &(T_PUSH + WEEK + 1),
+    );
+    assert_eq!(s.tenka.deferred(), 0);
+    s.engine.deallocate(&s.tenka.address, &s.tenka.available());
+    s.engine.remove_adapter(&s.tenka.address);
+}
+
+#[test]
+fn a_fall_after_a_subscription_reaches_the_value_at_once() {
+    // Tenth-pass review: a subscription's negative deferral kept the value
+    // above units × the new price after a fall, bleeding the rest over a week.
+    let s = fully_invested(WEEK);
+    let bob = s.user(1_000_000 * USDC);
+    s.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    s.engine.allocate(&s.tenka.address, &(1_000_000 * USDC));
+    s.tenka.dispatch(&(1_000_000 * USDC));
+    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH + 60);
+    let units = 1_000_000 * TK * 1000 / 1004;
+    s.tenka.confirm_subscription(&(1_000_000 * USDC), &units);
+    s.at(T_PUSH + DAY);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &ONE, &(T_PUSH + DAY));
+    let fair = s.tenka.units() * USDC / TK; // units × 1.000
+    assert!(s.tenka.total_value() <= fair + s.tenka.available() + 1);
+}

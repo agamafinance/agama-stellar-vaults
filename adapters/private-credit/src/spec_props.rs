@@ -20,10 +20,15 @@ fn check_value(s: &S) {
     );
     let price = s.oracle.unlocked_price(&feed()).unwrap().price;
     let units = s.a.units() * price / TK;
-    assert_eq!(s.a.available(), bal - unbooked);
+    let raw_units = s.a.units() * raw(s) / TK;
+    assert_eq!(
+        s.a.available(),
+        (bal - unbooked - s.a.deferred().max(0)).max(0)
+    );
+    let cash = bal - unbooked + s.a.in_transit();
     assert_eq!(
         s.a.total_value(),
-        bal - unbooked + s.a.in_transit() + units - s.a.deferred()
+        (cash + units - s.a.deferred()).min(cash + raw_units)
     );
 }
 
@@ -99,7 +104,12 @@ impl Model {
         } else {
             now_value.max(s.a.loss_base())
         };
-        let budget = base * s.a.loss_budget_bps() as i128 / BPS;
+        let limit = if carried > 0 {
+            base.max(s.a.loss_prev_base())
+        } else {
+            base
+        };
+        let budget = limit * s.a.loss_budget_bps() as i128 / BPS;
         match f() {
             Ok(()) => {
                 let (start2, used2) = s.a.loss_window();
@@ -217,7 +227,10 @@ impl Model {
                 }
                 let before = s.a.total_value();
                 s.vault.set_paused(&true);
-                assert!(s.a.try_hold_received(&(s.a.available() + 1)).is_err());
+                assert!(s
+                    .a
+                    .try_hold_received(&(s.usdc.balance(&s.a.address) - s.a.unbooked() + 1))
+                    .is_err());
                 s.a.hold_received(&usdc);
                 s.vault.set_paused(&false);
                 assert_eq!(s.a.total_value(), before - usdc);
@@ -228,7 +241,8 @@ impl Model {
                 if usdc <= 0 || units <= 0 {
                     return;
                 }
-                let (unbooked, held, idle) = (s.a.unbooked(), s.a.units(), s.a.available());
+                let (unbooked, held) = (s.a.unbooked(), s.a.units());
+                let idle = s.usdc.balance(&s.a.address) - unbooked;
                 let mut ok = false;
                 Self::fill(s, usdc, units, true, 0, || {
                     let r = err(s.a.try_book_received(&units, &usdc));
@@ -238,7 +252,7 @@ impl Model {
                 if ok {
                     assert_eq!(s.a.unbooked(), unbooked - usdc);
                     assert_eq!(s.a.units(), held - units);
-                    assert_eq!(s.a.available(), idle + usdc);
+                    assert_eq!(s.usdc.balance(&s.a.address) - s.a.unbooked(), idle + usdc);
                 }
             }
             Op::Relay(usdc) => s.mint.mint(&s.a.address, &usdc),
@@ -303,6 +317,7 @@ proptest! {
         let bps = s.a.loss_budget_bps() as i128;
         let (mut start, mut used_before) = s.a.loss_window();
         let mut max_value = s.a.total_value();
+        let mut prev_max = 0i128;
         for (pct, off, dt) in offs {
             let now = s.e.ledger().timestamp() + dt + 1;
             s.price(raw(&s), now);
@@ -313,7 +328,9 @@ proptest! {
                 prop_assert_eq!(used, 0);
                 prop_assert!(used_before == 0 || now >= start + LOSS_WINDOW_SECS);
                 start = st;
-                // each window measures its budget afresh
+                // each window measures its budget afresh; the carried loss
+                // keeps the base of the window it was charged in
+                prev_max = max_value;
                 max_value = s.a.total_value();
             }
             max_value = max_value.max(s.a.total_value());
@@ -328,9 +345,10 @@ proptest! {
             // the carried loss was measured on its own window's value; it
             // only bounds this window once a loss is charged in it
             let carried = if used > 0 { s.a.loss_carried() } else { 0 };
+            let limit = if carried > 0 { max_value.max(prev_max) } else { max_value };
             prop_assert!(
-                (used + carried) * BPS <= max_value * bps,
-                "{} lost in a window, budget of {}", used, max_value
+                (used + carried) * BPS <= limit * bps,
+                "{} lost in a window, budget of {}", used, limit
             );
         }
     }
