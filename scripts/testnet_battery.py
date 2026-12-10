@@ -216,11 +216,16 @@ def main():
     log(f"   Tenka Sepolia convertToAssets(1e6) -> tkUSD price {tk_price / ONE:.7f}")
     check(tk_price > 0, "Tenka Sepolia share price readable")
     now = int(time.time()) - 30
+    check(fails("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
+                "--price", tk_price, "--timestamp", now - 1), "a reporter cannot open a feed")
+    # A feed's first price is the owner's; reporters follow within the bound.
+    invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price, "--timestamp", now - 1)
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
            "--price", tk_price, "--timestamp", now)
     cetes, age = etherfuse_cetes_price()
     log(f"   Etherfuse mainnet oracle: CETES {cetes / ONE:.7f} USD, {age}s old")
     check(cetes > 0 and age < 3600, "Etherfuse SEP-40 CETES price readable and fresh")
+    invoke("agama", ORACLE, "force_price", "--asset", BOND_FEED, "--price", cetes, "--timestamp", now - 1)
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", BOND_FEED,
            "--price", cetes, "--timestamp", now)
     lp = view(ORACLE, "lastprice", "--asset", TKUSD)
@@ -313,6 +318,9 @@ def main():
     invariants(users, "sync exits")
 
     log("== phase 7: queue (big exits)")
+    dust = users[3]
+    check(fails(dust, VAULT, "request_redeem", "--shares", USDC // 2, "--owner", addr(dust)),
+          "a request under 1 USDC that is not the whole position is refused")
     queued = []
     for u in sorted(users, key=lambda u: -num(view(VAULT, "balance", "--account", addr(u))))[:4]:
         sh_ = num(view(VAULT, "balance", "--account", addr(u)))

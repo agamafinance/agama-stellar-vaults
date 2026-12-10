@@ -53,7 +53,7 @@ def sh(args):
             return p.stdout.strip()
         err = p.stderr.strip()
         if not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN")):
-            raise RuntimeError(err.splitlines()[-1] if err else "failed")
+            raise RuntimeError(err or "failed")
         time.sleep(4 * (attempt + 1))
     raise RuntimeError(err)
 
@@ -104,8 +104,20 @@ class Keeper:
                 log("ALERT", f"{name}: {lp / ONE:.7f} -> {price / ONE:.7f} exceeds {dev} bps; "
                              "needs owner force_price")
                 return
-        self.call(self.reporter_key, self.c["oracle"], "set_price", "--reporter", self.reporter,
-                  "--asset", feed, "--price", price, "--timestamp", ts)
+        else:
+            log("ALERT", f"{name}: feed has no price yet; the owner opens it with force_price")
+            return
+        try:
+            self.call(self.reporter_key, self.c["oracle"], "set_price", "--reporter", self.reporter,
+                      "--asset", feed, "--price", price, "--timestamp", ts)
+        except Exception as err:
+            # The contract bounds a push against the current and previous window
+            # anchors, which the last price alone does not show.
+            if "#4005" in str(err):
+                log("ALERT", f"{name}: {price / ONE:.7f} is outside the window bound; "
+                             "needs owner force_price")
+                return
+            raise
         log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts}")
 
     def tenka(self):
