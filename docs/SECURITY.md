@@ -2,8 +2,9 @@
 
 ## Invariants
 
-1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value() - held queue surplus` (floored at
-   0); an adapter's value is `idle + in_transit + units × unlocked price - deferred fill differences`.
+1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value() - held queue surplus` (the held
+   surplus at most a tenth of the gross, the total floored at 0); an adapter's value is
+   `min(idle + in_transit + units × unlocked price - deferred fill differences, idle + in_transit + units × raw)`.
 2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
 3. `pending_shares` equals the sum of shares in open requests, and the agUSD held by the vault is at least that
    (agUSD sent to the vault address directly is stuck, not counted).
@@ -280,4 +281,28 @@ Checked and holding (review): queue rounding and carried totals, per-request can
 every entry path, `try_fill` writing nothing on error, held receipts value-neutral and re-checked on booking,
 `dispatch` refused while paused, `MAX_PRICE_AGE` on construction and `set_limits`. Informational, accepted:
 `book_received` and `release_unbooked` rely on the operator's reported units and the owner, as fills already do.
+
+## Tenth pass (review of the ninth-pass code)
+
+An adversarial review of the deferral, surplus and oracle changes, six findings with PoCs (none a direct theft):
+
+- **Negative subscription deferral after a fall** (medium, PoC 3,415 USDC on 1M bled over a week): the deferral
+  held the value above units × the new price. The adapter's value is now capped at the raw price.
+- **Adapter value going negative** (low/medium): after a full exit during an unlock, deallocating all idle
+  USDC left the value at minus the deferral (blocking `remove_adapter`, breaking the loss-budget base).
+  `available` keeps a positive deferral on the adapter as cash until it is released.
+- **Carried loss blocking the next window** (low/medium, liveness): the carried loss is judged on its own
+  window's base; that base is not carried further (the ninth-pass fix against a stale base holds).
+- **Held surplus reading a solvent vault as written off** (low): the held surplus is capped at a tenth of the
+  gross assets. A real surplus is about 0.1% of a queued request; the cap binds only when that request dwarfs
+  the rest of the vault, and a large deposit raises it rather than profiting.
+- **Cheap postponing of the surplus release** (low): merges end at the amount-weighted average, so a 1 USDC
+  capped request barely moves the end.
+- **`remove_adapter` and unbooked USDC**: the engine refuses the removal while the adapter holds any USDC after
+  its idle sweep.
+
+Residual, accepted: when the oracle restarts a release (a rise above the target) during a subscription's
+negative deferral, the value can dip by at most that deferral before recovering (PoC 0.07% on 10M over two
+days); the engine's caps and reserve floor use the gross total (before the held surplus), slightly looser than
+the vault's `total_assets`.
 
