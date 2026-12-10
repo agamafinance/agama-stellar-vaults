@@ -735,15 +735,14 @@ fn receive_is_bound_by_units_and_fill() {
         s.a.try_receive_redemption(&(101 * TK), &m, &ok(&s.e)),
         Err(Ok(crate::AdapterError::ExceedsUnits.into()))
     );
-    // 50 USDC for 60 units at 1.0: 16% under fair value
-    assert_eq!(
-        s.a.try_receive_redemption(&(60 * TK), &m, &ok(&s.e)),
-        Err(Ok(crate::AdapterError::SlippageTooHigh.into()))
-    );
-    // nothing moved, the message is still usable
-    assert_eq!(s.usdc.balance(&t.address), 1_000 * USDC);
+    // 50 USDC for 60 units at 1.0 (16% under fair value) is not booked, but
+    // the mint completes: reverting would strand the message (full-review F3)
+    s.a.receive_redemption(&(60 * TK), &m, &ok(&s.e));
+    assert_eq!(s.usdc.balance(&t.address), 950 * USDC);
     assert_eq!(s.a.units(), 100 * TK);
-    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.unbooked(), 50 * USDC);
+    assert!(s.a.try_book_received(&(60 * TK), &(50 * USDC)).is_err());
+    s.a.book_received(&(50 * TK), &(50 * USDC));
     assert_eq!(s.a.units(), 50 * TK);
     // zero units refused
     let m2 = cctp_message(&s.e, 2, &s.a.address, Some(&s.a.address), 1_000_000, 0);
@@ -936,11 +935,19 @@ fn the_loss_window_resets_after_seven_days() {
         .a
         .try_settle_redemption(&(1_000 * TK), &(999 * USDC))
         .is_err());
-    // a week after the window opened, a new one starts empty
+    // a week after the window opened, a new one starts empty, but the
+    // previous window's loss still counts against the budget: a loss just
+    // across the boundary cannot double the budget over seven days
     s.price(PRICE_ONE, t0 + 7 * DAY);
     assert_eq!(s.a.loss_window(), (t0 + 7 * DAY, 0));
+    assert!(s
+        .a
+        .try_settle_redemption(&(1_000 * TK), &(999 * USDC))
+        .is_err());
+    // two weeks after, the old loss is out of reach
+    s.price(PRICE_ONE, t0 + 14 * DAY);
     s.a.settle_redemption(&(1_000 * TK), &(999 * USDC));
-    assert_eq!(s.a.loss_window(), (t0 + 7 * DAY, USDC));
+    assert_eq!(s.a.loss_window(), (t0 + 14 * DAY, USDC));
 }
 
 #[test]
@@ -972,16 +979,13 @@ fn receive_and_book_count_against_the_budget() {
     assert_eq!(s.a.loss_window().1, USDC / 20);
     // another 0.06 short is past the 0.1 budget (measured without the minted
     // USDC counted twice)
+    // is held unbooked rather than reverting the mint, and booking it is
+    // held to the same budget
     let m2 = cctp_message(&s.e, 2, &s.a.address, Some(&s.a.address), 49_940_000, 0);
-    assert_eq!(
-        s.a.try_receive_redemption(&(50 * TK), &m2, &ok(&s.e)),
-        Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
-    );
-    // held unbooked under a halted price, then booked: same budget
-    s.price(PRICE_ONE * 2, 101 * DAY);
     s.a.receive_redemption(&(50 * TK), &m2, &ok(&s.e));
     assert_eq!(s.a.unbooked(), 49_940_000 * 10);
-    s.oracle.force_price(&feed(), &PRICE_ONE, &(101 * DAY));
+    assert_eq!(s.a.units(), 50 * TK);
+    assert_eq!(s.a.loss_window().1, USDC / 20);
     assert_eq!(
         s.a.try_book_received(&(50 * TK), &(49_940_000 * 10)),
         Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
@@ -1016,3 +1020,60 @@ fn only_owner_sets_the_loss_budget() {
 // Property tests (Sunbeam counterparts), sharing this setup.
 #[path = "spec_props.rs"]
 mod spec_props;
+
+#[test]
+fn nothing_is_dispatched_while_the_vault_is_paused() {
+    let s = setup();
+    s.fund(100 * USDC);
+    s.vault.set_paused(&true);
+    assert!(s.a.try_dispatch(&(10 * USDC)).is_err());
+    s.vault.set_paused(&false);
+    s.a.dispatch(&(10 * USDC));
+}
+
+#[test]
+fn the_price_age_limit_is_capped() {
+    let s = setup();
+    assert!(s.a.try_set_limits(&(16 * DAY), &100).is_err());
+    s.a.set_limits(&(15 * DAY), &100);
+}
+
+#[test]
+fn a_large_redemption_does_not_lock_the_budget_for_the_rest() {
+    // Full-review F3: the budget was measured on what was left after a large
+    // redemption, refusing every later one until the window ended.
+    let s = setup();
+    let _t = with_units(&s);
+    s.a.set_loss_budget(&50); // 0.5% of 100 = 0.5 USDC
+                              // 90 units for 89.6 USDC: 0.4 lost
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 89_600_000, 0);
+    s.a.receive_redemption(&(90 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.units(), 10 * TK);
+    // 10 units for 9.95 USDC: 0.05 more, within the 0.5 measured at the start
+    let m2 = cctp_message(&s.e, 2, &s.a.address, Some(&s.a.address), 9_950_000, 0);
+    s.a.receive_redemption(&(10 * TK), &m2, &ok(&s.e));
+    assert_eq!(s.a.units(), 0);
+    assert_eq!(s.a.unbooked(), 0);
+    assert_eq!(s.a.loss_window().1, 45 * USDC / 100);
+}
+
+#[test]
+fn unbooked_usdc_can_be_released_with_the_vault_paused() {
+    // Full-review F4: unbooked USDC with no units to book it against was
+    // stranded, and remove_adapter would leave it outside the books.
+    let s = setup();
+    let _t = with_units(&s);
+    s.price(PRICE_ONE * 2, 101 * DAY); // halts: the receipt is held
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.unbooked(), 50 * USDC);
+    assert!(
+        s.a.try_release_unbooked(&(50 * USDC)).is_err(),
+        "needs a pause"
+    );
+    s.vault.set_paused(&true);
+    assert!(s.a.try_release_unbooked(&(51 * USDC)).is_err());
+    s.a.release_unbooked(&(50 * USDC));
+    assert_eq!(s.a.unbooked(), 0);
+    assert_eq!(s.a.available(), 50 * USDC);
+}

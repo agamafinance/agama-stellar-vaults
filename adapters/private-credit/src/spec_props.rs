@@ -89,18 +89,28 @@ impl Model {
     {
         let loss = fill_loss(s, usdc, units, redemption);
         let (start, used) = s.a.loss_window();
-        let budget = (s.a.total_value() - uncounted) * s.a.loss_budget_bps() as i128 / BPS;
+        let carried = s.a.loss_carried();
+        let now_value = s.a.total_value() - uncounted;
+        let base = if used == 0 && carried == 0 {
+            now_value
+        } else {
+            now_value.max(s.a.loss_base())
+        };
+        let budget = base * s.a.loss_budget_bps() as i128 / BPS;
         match f() {
             Ok(()) => {
                 let (start2, used2) = s.a.loss_window();
                 assert_eq!(start2, start);
                 assert_eq!(used2, used + loss.max(0));
                 if loss > 0 {
-                    assert!(used2 <= budget, "window {used2} past budget {budget}");
+                    assert!(
+                        carried + used2 <= budget,
+                        "window {used2} + {carried} past budget {budget}"
+                    );
                 }
             }
             Err(Some(AdapterError::LossBudgetExceeded)) => {
-                assert!(loss > 0 && used + loss > budget);
+                assert!(loss > 0 && carried + used + loss > budget);
                 assert_eq!(s.a.loss_window(), (start, used));
             }
             Err(_) => {}
@@ -176,10 +186,25 @@ impl Model {
                     }
                     s.oracle.force_price(&feed(), &price, &now);
                 } else {
-                    // measured before the mint: the USDC is not on the adapter yet
+                    // measured before the mint: the USDC is not on the adapter
+                    // yet. A fill outside the band or the budget completes
+                    // the mint and holds the USDC unbooked, charging nothing.
+                    let (unbooked, window, units_before) =
+                        (s.a.unbooked(), s.a.loss_window(), s.a.units());
+                    let mut held = false;
                     Self::fill(s, usdc, units, true, 0, || {
-                        err(s.a.try_receive_redemption(&units, &m, &ok(&s.e)))
+                        let r = s.a.try_receive_redemption(&units, &m, &ok(&s.e));
+                        if r.is_ok() && s.a.unbooked() > unbooked {
+                            held = true;
+                            return Err(None);
+                        }
+                        err(r)
                     });
+                    if held {
+                        assert_eq!(s.a.unbooked(), unbooked + usdc);
+                        assert_eq!(s.a.loss_window(), window);
+                        assert_eq!(s.a.units(), units_before);
+                    }
                 }
             }
             Op::Hold(pct) => {
@@ -285,7 +310,10 @@ proptest! {
                 prop_assert_eq!(used, 0);
                 prop_assert!(used_before == 0 || now >= start + LOSS_WINDOW_SECS);
                 start = st;
-                max_value = s.a.total_value();
+                // a carried loss keeps the base it was measured on
+                if s.a.loss_carried() == 0 {
+                    max_value = s.a.total_value();
+                }
             }
             max_value = max_value.max(s.a.total_value());
             let units = (s.a.units() * pct as i128 / 100).max(1);
@@ -296,7 +324,10 @@ proptest! {
             prop_assert!(st == start || used_before == 0);
             start = st;
             used_before = used;
-            prop_assert!(used * BPS <= max_value * bps, "{} lost in a window, budget of {}", used, max_value);
+            prop_assert!(
+                (used + s.a.loss_carried()) * BPS <= max_value * bps,
+                "{} lost in a window, budget of {}", used, max_value
+            );
         }
     }
 }

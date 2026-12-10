@@ -92,6 +92,8 @@ pub enum AdapterError {
     /// The fill would take the window's realised fill loss past
     /// `loss_budget_bps` of the position's value.
     LossBudgetExceeded = 6016,
+    /// `dispatch` refused while the vault is paused.
+    VaultPaused = 6017,
 }
 
 #[contracttype]
@@ -303,6 +305,21 @@ pub struct RedemptionReceived {
     pub message_hash: BytesN<32>,
 }
 
+/// Unbooked USDC released to idle by the owner (`release_unbooked`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnbookedReleased {
+    pub usdc: i128,
+}
+
+/// Unbooked USDC booked against units (`book_received`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReceivedBooked {
+    pub units: i128,
+    pub usdc: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReceivedHeld {
@@ -360,8 +377,12 @@ fn try_units_value(e: &Env, c: &Config, units: i128) -> Option<i128> {
 /// Hard ceiling on the fill tolerance the owner can configure.
 pub const MAX_SLIPPAGE_BPS: u32 = 500;
 
+/// Longest price age the owner can allow: Tenka's own staleness (14 days)
+/// plus a day. Beyond it a stale NAV could keep the vault open.
+pub const MAX_PRICE_AGE: u64 = 15 * 86_400;
+
 fn validate(e: &Env, c: &Config) {
-    if c.max_age == 0 || c.max_slippage_bps > MAX_SLIPPAGE_BPS {
+    if c.max_age == 0 || c.max_age > MAX_PRICE_AGE || c.max_slippage_bps > MAX_SLIPPAGE_BPS {
         panic_with_error!(e, AdapterError::InvalidConfig);
     }
 }
@@ -438,17 +459,32 @@ enum Fill {
 /// fill whose units are still booked (`receive_redemption`), taken out of the
 /// value the budget is measured on.
 fn check_fill(e: &Env, c: &Config, usdc: i128, units: i128, fill: Fill, uncounted: i128) {
+    if let Err(err) = try_fill(e, c, usdc, units, fill, uncounted) {
+        panic_with_error!(e, err);
+    }
+}
+
+/// `check_fill` without panicking: on an error nothing is written.
+fn try_fill(
+    e: &Env,
+    c: &Config,
+    usdc: i128,
+    units: i128,
+    fill: Fill,
+    uncounted: i128,
+) -> Result<(), AdapterError> {
     let fair = units_value(e, c, units, Read::Raw);
     if (usdc - fair).abs() * BPS > fair * c.max_slippage_bps as i128 {
-        panic_with_error!(e, AdapterError::SlippageTooHigh);
+        return Err(AdapterError::SlippageTooHigh);
     }
     let loss = match fill {
         Fill::Subscription => usdc - fair,
         Fill::Redemption => fair - usdc,
     };
     if loss > 0 {
-        charge_loss(e, c, loss, uncounted);
+        charge_loss(e, c, loss, uncounted)?;
     }
+    Ok(())
 }
 
 fn loss_budget_bps(e: &Env) -> u32 {
@@ -458,30 +494,57 @@ fn loss_budget_bps(e: &Env) -> u32 {
         .unwrap_or(DEFAULT_LOSS_BUDGET_BPS)
 }
 
-/// The current window, reset once `LOSS_WINDOW_SECS` have passed.
-fn loss_window(e: &Env) -> (u64, i128) {
+/// The current window, reset once `LOSS_WINDOW_SECS` have passed, and the
+/// loss of the window before it when that one ended less than a window ago:
+/// any `LOSS_WINDOW_SECS` span then overlaps at most these two, so charging
+/// both against the budget bounds the loss over every such span, not only
+/// within one window.
+///
+/// The fourth field is the value the budget is measured on, fixed when the
+/// window's first loss is charged (0 until then): a large redemption shrinks
+/// the position, and measuring later fills on what is left would block every
+/// redemption after it for the rest of the window.
+fn loss_windows(e: &Env) -> (u64, i128, i128, i128) {
     let now = e.ledger().timestamp();
-    match e
+    let stored = e
         .storage()
         .instance()
-        .get::<_, (u64, i128)>(&DataKey::LossWindow)
-    {
-        Some((start, loss)) if now < start.saturating_add(LOSS_WINDOW_SECS) => (start, loss),
-        _ => (now, 0),
+        .get::<_, (u64, i128, i128, i128)>(&DataKey::LossWindow);
+    match stored {
+        Some(w) if now < w.0.saturating_add(LOSS_WINDOW_SECS) => w,
+        Some((start, loss, _, base)) if now < start.saturating_add(2 * LOSS_WINDOW_SECS) => {
+            (now, 0, loss, base)
+        }
+        _ => (now, 0, 0, 0),
     }
+}
+
+fn loss_window(e: &Env) -> (u64, i128) {
+    let (start, loss, _, _) = loss_windows(e);
+    (start, loss)
 }
 
 /// Adds a fill's loss to the window, refusing it past the budget. Gains are
 /// never netted: a fill better than fair does not buy room for a worse one.
-fn charge_loss(e: &Env, c: &Config, loss: i128, uncounted: i128) {
-    let (start, used) = loss_window(e);
-    let budget = (value(e, c) - uncounted) * loss_budget_bps(e) as i128 / BPS;
-    if used + loss > budget {
-        panic_with_error!(e, AdapterError::LossBudgetExceeded);
+fn charge_loss(e: &Env, c: &Config, loss: i128, uncounted: i128) -> Result<(), AdapterError> {
+    let (start, used, prev, stored_base) = loss_windows(e);
+    let now_value = value(e, c) - uncounted;
+    // A fresh budget measures on today's value; while losses are counted
+    // (this window's or the carried one's), on the larger of that and the
+    // value the first of them was measured on.
+    let base = if used == 0 && prev == 0 {
+        now_value
+    } else {
+        now_value.max(stored_base)
+    };
+    let budget = base * loss_budget_bps(e) as i128 / BPS;
+    if prev + used + loss > budget {
+        return Err(AdapterError::LossBudgetExceeded);
     }
     e.storage()
         .instance()
-        .set(&DataKey::LossWindow, &(start, used + loss));
+        .set(&DataKey::LossWindow, &(start, used + loss, prev, base));
+    Ok(())
 }
 
 fn positive(e: &Env, amount: i128) {
@@ -595,6 +658,11 @@ impl PrivateCreditAdapter {
         let c = config(e);
         c.operator.require_auth();
         positive(e, amount);
+        // Nothing leaves for Tenka while the vault is paused (an incident);
+        // fills and bookings still work, to bring value back.
+        if VaultQueueClient::new(e, &EngineViewClient::new(e, &c.engine).vault()).paused() {
+            panic_with_error!(e, AdapterError::VaultPaused);
+        }
         if amount > idle(e, &c) {
             panic_with_error!(e, AdapterError::InsufficientIdle);
         }
@@ -749,7 +817,11 @@ impl PrivateCreditAdapter {
         // With a halted or stale price the mint must still complete (the
         // queue is waiting for this USDC and the message expires): hold it
         // unbooked, value-neutral, until `book_received` can check the fill.
-        if try_units_value(e, &c, units).is_none() {
+        // Likewise when the fill is outside the slippage band or the loss
+        // budget: reverting would strand the minted USDC's message.
+        if try_units_value(e, &c, units).is_none()
+            || try_fill(e, &c, usdc, units, Fill::Redemption, usdc).is_err()
+        {
             put(e, &DataKey::Unbooked, get(e, &DataKey::Unbooked) + usdc);
             RedemptionReceived {
                 units,
@@ -760,8 +832,8 @@ impl PrivateCreditAdapter {
             .publish(e);
             return;
         }
-        // The minted USDC is already idle while its units are still booked.
-        check_fill(e, &c, usdc, units, Fill::Redemption, usdc);
+        // The minted USDC is already idle while its units are still booked;
+        // `try_fill` above already charged the fill.
         put(e, &DataKey::Units, held - units);
         RedemptionReceived {
             units,
@@ -790,7 +862,7 @@ impl PrivateCreditAdapter {
         check_fill(e, &c, usdc, units, Fill::Redemption, 0);
         put(e, &DataKey::Unbooked, unbooked - usdc);
         put(e, &DataKey::Units, held - units);
-        RedemptionSettled { units, usdc }.publish(e);
+        ReceivedBooked { units, usdc }.publish(e);
     }
 
     /// Owner, vault paused: sets idle USDC aside as unbooked. For proceeds
@@ -807,6 +879,24 @@ impl PrivateCreditAdapter {
         }
         put(e, &DataKey::Unbooked, get(e, &DataKey::Unbooked) + usdc);
         ReceivedHeld { usdc }.publish(e);
+    }
+
+    /// Owner, vault paused: turns unbooked USDC back into idle USDC, for
+    /// proceeds that cannot be booked (no units left, or a written-off
+    /// recovery). Value moves up by `usdc` at once, hence the pause. Without
+    /// it, unbooked USDC is outside the books and `remove_adapter` would
+    /// strand it.
+    #[only_owner]
+    pub fn release_unbooked(e: &Env, usdc: i128) {
+        let c = config(e);
+        positive(e, usdc);
+        require_vault_paused(e, &c.engine);
+        let unbooked = get(e, &DataKey::Unbooked);
+        if usdc > unbooked {
+            panic_with_error!(e, AdapterError::ExceedsUnbooked);
+        }
+        put(e, &DataKey::Unbooked, unbooked - usdc);
+        UnbookedReleased { usdc }.publish(e);
     }
 
     pub fn unbooked(e: &Env) -> i128 {
@@ -842,6 +932,17 @@ impl PrivateCreditAdapter {
     /// The current fill-loss window: (start, loss booked in it).
     pub fn loss_window(e: &Env) -> (u64, i128) {
         loss_window(e)
+    }
+
+    /// Loss of the previous window, still charged against the budget until
+    /// it ended a full window ago.
+    pub fn loss_carried(e: &Env) -> i128 {
+        loss_windows(e).2
+    }
+
+    /// Value the counted losses are measured on (0 when none is counted).
+    pub fn loss_base(e: &Env) -> i128 {
+        loss_windows(e).3
     }
 }
 
