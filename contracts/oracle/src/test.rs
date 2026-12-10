@@ -444,3 +444,17 @@ fn the_feed_list_is_capped() {
         .try_add_feed(&Asset::Stellar(Address::generate(&e)), &0, &0)
         .is_err());
 }
+
+#[test]
+fn an_absurd_push_halts_instead_of_trapping() {
+    // Sunbeam/z3 counterexample: the bound check overflowed and trapped,
+    // so the feed kept running instead of halting.
+    let (_e, _, rep, c) = setup();
+    c.force_price(&tkusd(), &ONE, &999_000);
+    assert!(halts(
+        &c,
+        &rep,
+        17_014_118_346_046_923_173_168_730_381_588_411,
+        1_000_000
+    ));
+}

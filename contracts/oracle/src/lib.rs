@@ -294,8 +294,17 @@ fn store_feed(e: &Env, asset: &Asset, cfg: &FeedConfig) {
     .publish(e);
 }
 
+/// Checked: a move too large to compute is out of bound (the feed halts)
+/// rather than an overflow trap that would leave the feed running.
 fn within_bound(price: i128, anchor: i128, bps: u32) -> bool {
-    (price - anchor).abs() * BPS <= anchor * bps as i128
+    let lhs = price
+        .checked_sub(anchor)
+        .and_then(|d| d.checked_abs())
+        .and_then(|d| d.checked_mul(BPS));
+    match (lhs, anchor.checked_mul(bps as i128)) {
+        (Some(l), Some(r)) => l <= r,
+        _ => false,
+    }
 }
 
 fn unlock_state(e: &Env, asset: &Asset) -> Option<Unlock> {
