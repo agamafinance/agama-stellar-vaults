@@ -3,7 +3,7 @@
 ## Invariants
 
 1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value() - held queue surplus` (the held
-   surplus at most a tenth of the gross, the total floored at 0); an adapter's value is
+   surplus at most half the gross, the total floored at 0); an adapter's value is
    `min(idle + in_transit + units × unlocked price - deferred fill differences, idle + in_transit + units × raw)`.
 2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
 3. `pending_shares` equals the sum of shares in open requests, and the agUSD held by the vault is at least that
@@ -293,8 +293,8 @@ An adversarial review of the deferral, surplus and oracle changes, six findings 
   `available` keeps a positive deferral on the adapter as cash until it is released.
 - **Carried loss blocking the next window** (low/medium, liveness): the carried loss is judged on its own
   window's base; that base is not carried further (the ninth-pass fix against a stale base holds).
-- **Held surplus reading a solvent vault as written off** (low): the held surplus is capped at a tenth of the
-  gross assets. A real surplus is about 0.1% of a queued request; the cap binds only when that request dwarfs
+- **Held surplus reading a solvent vault as written off** (low): the held surplus is capped (a tenth here; half
+  since the eleventh pass) of the gross assets. A real surplus is about 0.1% of a queued request; the cap binds only when that request dwarfs
   the rest of the vault, and a large deposit raises it rather than profiting.
 - **Cheap postponing of the surplus release** (low): merges end at the amount-weighted average, so a 1 USDC
   capped request barely moves the end.
@@ -305,4 +305,21 @@ Residual, accepted: when the oracle restarts a release (a rise above the target)
 negative deferral, the value can dip by at most that deferral before recovering (PoC 0.07% on 10M over two
 days); the engine's caps and reserve floor use the gross total (before the held surplus), slightly looser than
 the vault's `total_assets`.
+
+## Eleventh pass (stateful fuzzer in the repository)
+
+The stateful fuzzer now lives in `tests/integration/src/fuzz.rs`: the real vault, engine, oracle and adapter,
+every entry point, and after every step the books, an exact model of the loss windows and the queue, the
+SEP-56 limits, authorization, and a strict check that no single action steps the share price beyond rounding
+(owner repricing that requires a pause excepted). A cheap fixed-seed run is part of `cargo test`; long runs
+scale with `PROPTEST_CASES` / `FUZZ_STEPS`. A sensitivity check (disabling the deferral, then the surplus hold)
+was caught within 150 sequences. Its first long runs (about 240,000 steps) found:
+
+- **F-A** (owner, not pause-gated): `set_unlock_secs(0)` during a release put the locked rise into valuations
+  at once (4,000 USDC on 1M). Lowering the setting now never speeds up a running release.
+- **F-C** (reporter-triggered): after a fall the raw cap held the value down; the next rise lifted the cap and
+  released a subscription's negative deferral at once (5,691 USDC). The oracle dates falls (`last_fall`); a
+  fall voids an earlier negative deferral for good.
+- **F-D**: a held-surplus cap at a tenth of the gross bound in whale exits (a 1.9M request against 50k),
+  releasing the excess at once. The cap is now half the gross.
 
