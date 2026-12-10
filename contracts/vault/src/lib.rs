@@ -63,6 +63,11 @@ pub enum VaultError {
     RequestNotFound = 3004,
     NothingToClaim = 3005,
     NoAssets = 3006,
+    /// Ownership cannot be renounced: pause, engine and recovery need an owner.
+    RenounceDisabled = 3007,
+    /// A queued request must be worth at least `MIN_REQUEST_ASSETS`, unless it
+    /// is the holder's whole balance.
+    RequestTooSmall = 3008,
 }
 
 #[contractevent]
@@ -151,6 +156,13 @@ impl AgamaVaultContract {
         storage::pending_shares(e)
     }
 
+    /// USDC the queue is owed beyond the vault's liquid assets, given the
+    /// engine's deployed value (for adapters, which the vault cannot call
+    /// back while one of them is on the stack).
+    pub fn queue_shortfall_given(e: &Env, deployed: i128) -> i128 {
+        accounting::queue_shortfall_given(e, deployed)
+    }
+
     pub fn reserved_assets(e: &Env) -> i128 {
         storage::reserved_assets(e)
     }
@@ -166,6 +178,10 @@ impl AgamaVaultContract {
 impl VaultLiquidity for AgamaVaultContract {
     fn liquid_assets(e: Env) -> i128 {
         accounting::liquid_assets(&e)
+    }
+
+    fn free_liquidity_given(e: Env, deployed: i128) -> i128 {
+        accounting::free_liquidity_given(&e, deployed)
     }
 
     fn release(e: Env, amount: i128, to: Address, deployed: i128) {
@@ -206,7 +222,13 @@ impl FungibleTotalSupply for AgamaVaultContract {}
 impl FungibleVault for AgamaVaultContract {}
 
 #[contractimpl(contracttrait)]
-impl Ownable for AgamaVaultContract {}
+impl Ownable for AgamaVaultContract {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        soroban_sdk::panic_with_error!(e, VaultError::RenounceDisabled);
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl Pausable for AgamaVaultContract {

@@ -83,6 +83,9 @@ pub trait VaultLiquidity {
     /// Vault asset held by the vault and not reserved for processed
     /// redemptions.
     fn liquid_assets(e: Env) -> i128;
+    /// Liquid assets minus what the pending redemption queue is owed, given
+    /// the engine's `deployed` value (same re-entry reason as `release`).
+    fn free_liquidity_given(e: Env, deployed: i128) -> i128;
     /// Moves `amount` of liquid assets to `to`. Engine only. `deployed` is
     /// the engine's `total_value()` as it just computed it: the vault needs it
     /// to price queued shares and cannot call back into the engine (Soroban

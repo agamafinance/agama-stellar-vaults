@@ -83,27 +83,41 @@ pub fn free_liquidity(e: &Env) -> i128 {
 /// Same, with the engine's value supplied by the caller (the engine itself,
 /// which the vault cannot call back while it is the one calling).
 pub fn free_liquidity_given(e: &Env, deployed: i128) -> i128 {
-    let pending = storage::pending_shares(e);
     let liquid = liquid_assets(e);
+    (liquid - owed_given(e, liquid, deployed)).max(0)
+}
+
+/// What the queue is owed beyond the vault's liquid assets.
+pub fn queue_shortfall_given(e: &Env, deployed: i128) -> i128 {
+    let liquid = liquid_assets(e);
+    (owed_given(e, liquid, deployed) - liquid).max(0)
+}
+
+/// Current value of the shares waiting in the queue, rounded up.
+fn owed_given(e: &Env, liquid: i128, deployed: i128) -> i128 {
+    let pending = storage::pending_shares(e);
     if pending == 0 {
-        return liquid;
+        return 0;
     }
-    let owed = mul_div_with_rounding(
+    mul_div_with_rounding(
         e,
         pending,
         liquid + deployed + 1,
         total_supply(e) + 1,
         Rounding::Ceil,
-    );
-    (liquid - owed).max(0)
+    )
 }
 
 /// Deposits close if every asset has been written off while shares are still
 /// out: a new deposit would be priced at nothing and capture any recovery.
 fn check_deposit(e: &Env) {
-    if total_supply(e) > 0 && AgamaVault::total_assets(e) <= 0 {
+    if deposits_closed(e) {
         panic_with_error!(e, VaultError::NoAssets);
     }
+}
+
+fn deposits_closed(e: &Env) -> bool {
+    total_supply(e) > 0 && AgamaVault::total_assets(e) <= 0
 }
 
 impl AgamaVault {
@@ -126,7 +140,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_deposit(e: &Env, _receiver: Address) -> i128 {
-        if pausable::paused(e) {
+        if pausable::paused(e) || deposits_closed(e) {
             0
         } else {
             i128::MAX
@@ -154,7 +168,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_mint(e: &Env, _receiver: Address) -> i128 {
-        if pausable::paused(e) {
+        if pausable::paused(e) || deposits_closed(e) {
             0
         } else {
             i128::MAX

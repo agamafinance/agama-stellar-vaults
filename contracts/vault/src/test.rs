@@ -398,14 +398,14 @@ fn a_dust_request_does_not_close_exits_or_allocation() {
     s.deposit(&alice, 100 * USDC);
     s.deposit(&bob, 10 * USDC);
     s.engine.pull(&(50 * USDC));
-    s.vault.request_redeem(&1, &bob);
-    // liquidity is 60 USDC, one stroop of it is owed to the queue
-    assert_eq!(s.vault.max_withdraw(&alice), 60 * USDC - 1);
+    s.vault.request_redeem(&USDC, &bob);
+    // liquidity is 60 USDC, one of it is owed to the queue
+    assert_eq!(s.vault.max_withdraw(&alice), 59 * USDC);
     s.vault.withdraw(&(50 * USDC), &alice, &alice, &alice);
     s.engine.pull(&(5 * USDC));
     // the queue is still fully covered and is paid first
     assert_eq!(s.vault.process_redeems(&1), 1);
-    assert_eq!(s.vault.claimable(&bob), 1);
+    assert_eq!(s.vault.claimable(&bob), USDC);
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn a_run_of_cancelled_requests_cannot_pin_the_head() {
     let alice = s.user(100 * USDC);
     s.deposit(&alice, 100 * USDC);
     for _ in 0..300 {
-        let id = s.vault.request_redeem(&1, &alice);
+        let id = s.vault.request_redeem(&USDC, &alice);
         s.vault.cancel_redeem(&id);
     }
     let live = s.vault.request_redeem(&(10 * USDC), &alice);
@@ -453,4 +453,51 @@ fn deposits_close_after_a_total_write_down() {
     s.engine.set_value(&0);
     assert!(s.vault.try_deposit(&USDC, &bob, &bob, &bob).is_err());
     assert!(s.vault.try_mint(&USDC, &bob, &bob, &bob).is_err());
+}
+
+#[test]
+fn the_queue_refuses_dust_unless_it_is_the_whole_position() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, USDC / 2);
+    // below 1 USDC: refused (every entry costs a full valuation to process)
+    assert!(s.vault.try_request_redeem(&(USDC - 1), &alice).is_err());
+    s.vault.request_redeem(&USDC, &alice);
+    // a position smaller than the minimum can still leave whole
+    s.vault.request_redeem(&(USDC / 2), &bob);
+}
+
+#[test]
+fn nothing_is_processed_at_a_zero_nav() {
+    // Audit case: queued shares must not burn for 0 after a total write-down,
+    // leaving the recovery to the other holders.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.engine.pull(&(200 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &bob);
+    s.engine.set_value(&0);
+    assert_eq!(
+        s.vault.max_deposit(&alice),
+        0,
+        "deposits are closed and say so"
+    );
+    assert_eq!(s.vault.max_mint(&alice), 0);
+    assert_eq!(s.vault.process_redeems(&1), 0);
+    assert_eq!(s.vault.pending_shares(), 100 * USDC);
+    // bob is still in line with his shares
+    // value comes back as USDC in the vault
+    s.usdc_admin.mint(&s.vault.address, &(200 * USDC));
+    assert_eq!(s.vault.process_redeems(&1), 1);
+    assert_eq!(s.vault.claimable(&bob), 100 * USDC);
+}
+
+#[test]
+fn the_owner_cannot_renounce() {
+    let s = setup();
+    assert!(s.vault.try_renounce_ownership().is_err());
 }

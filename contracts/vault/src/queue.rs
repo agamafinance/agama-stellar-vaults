@@ -14,9 +14,15 @@
 //!    cannot be released to the engine.
 
 use soroban_sdk::{contractevent, contracttype, panic_with_error, token, Address, Env};
+use stellar_contract_utils::math::{i128_fixed_point::mul_div_with_rounding, Rounding};
 use stellar_tokens::{
-    fungible::{total_supply::decrease_total_supply, Base},
-    vault::Vault,
+    fungible::{
+        burnable::emit_burn,
+        emit_transfer,
+        total_supply::{decrease_total_supply, total_supply},
+        Base,
+    },
+    vault::{Vault, VaultOverrides},
 };
 
 use crate::{accounting, storage, AgamaVault, VaultError};
@@ -64,12 +70,22 @@ pub struct Claimed {
     pub assets: i128,
 }
 
+/// Smallest request the queue takes (1 USDC, 7 decimals), so dust cannot
+/// fill it: every entry costs a full valuation to process.
+pub const MIN_REQUEST_ASSETS: i128 = 10_000_000;
+
 pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
     if shares <= 0 {
         panic_with_error!(e, VaultError::InvalidAmount);
     }
+    if shares < Base::balance(e, owner)
+        && AgamaVault::convert_to_assets_floor(e, shares) < MIN_REQUEST_ASSETS
+    {
+        panic_with_error!(e, VaultError::RequestTooSmall);
+    }
     let vault = e.current_contract_address();
     Base::update(e, Some(owner), Some(&vault), shares);
+    emit_transfer(e, owner, &vault, None, shares);
 
     let id = storage::queue_tail(e);
     storage::set_request(
@@ -97,6 +113,7 @@ pub fn cancel(e: &Env, id: u64) {
     r.owner.require_auth();
     let vault = e.current_contract_address();
     Base::update(e, Some(&vault), Some(&r.owner), r.shares);
+    emit_transfer(e, &vault, &r.owner, None, r.shares);
     storage::remove_request(e, id);
     storage::set_pending_shares(e, storage::pending_shares(e) - r.shares);
     RedeemCancelled {
@@ -113,6 +130,17 @@ pub fn process(e: &Env, max: u32) -> u32 {
     let mut head = storage::queue_head(e);
     let mut done = 0u32;
 
+    // Valued once per call and carried forward: each entry is priced exactly
+    // as `convert_to_assets_floor` would, without re-reading every adapter.
+    let mut supply = total_supply(e);
+    let mut total = AgamaVault::total_assets(e);
+    let mut liquid = accounting::liquid_assets(e);
+    // Nothing is paid at a zero NAV: queued shares would burn for nothing and
+    // the remaining holders would take the recovery (deposits close too).
+    if supply > 0 && total <= 0 {
+        return 0;
+    }
+
     // Every entry, cancelled or not, is one step against `max`, and the head
     // is saved whatever stops the loop: a run of cancelled requests can never
     // make a call exceed its budget or pin the head.
@@ -122,13 +150,17 @@ pub fn process(e: &Env, max: u32) -> u32 {
             done += 1;
             continue;
         };
-        let assets = AgamaVault::convert_to_assets_floor(e, r.shares);
-        if assets > accounting::liquid_assets(e) {
+        let assets = mul_div_with_rounding(e, r.shares, total + 1, supply + 1, Rounding::Floor);
+        if assets > liquid {
             break;
         }
+        supply -= r.shares;
+        total -= assets;
+        liquid -= assets;
         // Burn the escrowed shares and set their USDC aside for the owner.
         Base::update(e, Some(&vault), None, r.shares);
         decrease_total_supply(e, r.shares);
+        emit_burn(e, &vault, r.shares);
         storage::set_pending_shares(e, storage::pending_shares(e) - r.shares);
         storage::set_reserved_assets(e, storage::reserved_assets(e) + assets);
         storage::set_claimable(e, &r.owner, storage::claimable(e, &r.owner) + assets);
