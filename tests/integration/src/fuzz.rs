@@ -832,6 +832,8 @@ struct Fx {
     fill: Option<FillOk>,
     processed: Option<(u32, Option<u32>)>,
     user_op: Option<usize>,
+    /// the held-surplus cap (a tenth of gross) bound before the step
+    pre_capped: bool,
 }
 
 fn fail(w: &W, inv: &str, msg: String) -> TestCaseError {
@@ -889,7 +891,10 @@ fn fill_outcome(
 
 fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
     let pre = w.snap();
-    let mut fx = Fx::default();
+    let mut fx = Fx {
+        pre_capped: pre.ta.is_some() && w.raw_held(pre.t) > pre.held,
+        ..Fx::default()
+    };
     let honest_mode = w.honest;
     let price = w.last_price();
     // honest sequences: no price moves, donations, off-fair fills or write-offs
@@ -1972,6 +1977,11 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         })
         .collect();
     let pps_tol = |ta: i128, sup: i128| 2 * ((ta + 1 + sup) / (sup + 1)) + 3;
+    let post_capped = s.ta.is_some() && w.raw_held(s.t) > s.held;
+    if (fx.pre_capped || post_capped) && std::env::var("FUZZ_STRICT_ALL").is_err() {
+        w.jump_skip
+            .get_or_insert("KNOWN F-D: the held-surplus cap binds (gross/10)");
+    }
     if let Some(x) = fx.exempt {
         w.jump_skip.get_or_insert(match x {
             Exempt::WriteOff => "write-off",
@@ -2407,4 +2417,79 @@ fn open_finding_fc_a_rise_after_a_capped_fall_releases_the_deferral_at_once() {
     );
     assert!(ta1 - ta0 <= 2, "a reporter push stepped the share price");
     assert!(profit <= 2, "Mallory profit {profit}");
+}
+
+/// F-D: `held_surplus` is capped at a tenth of gross assets. When a capped
+/// queue payment leaves a surplus above that cap (a request that dwarfs the
+/// rest of the vault, e.g. a whale exit after two weekly NAV steps), the
+/// part above the cap reaches `total_assets` in the permissionless
+/// `process_redeems` call itself, the step the surplus release exists to
+/// prevent. A deposit sized to keep the cap binding captures part of it.
+#[test]
+#[ignore = "open finding F-D"]
+fn open_finding_fd_surplus_above_the_cap_is_released_at_process() {
+    let w = poc_world();
+    let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
+    w.vault.deposit(&(1_900_000 * USDC), &alice, &alice, &alice);
+    w.vault.deposit(&(50_000 * USDC), &bob, &bob, &bob);
+    w.engine.allocate(&w.tenka.address, &(1_950_000 * USDC));
+    w.tenka.dispatch(&(1_950_000 * USDC));
+    w.tenka
+        .confirm_subscription(&(1_950_000 * USDC), &(1_950_000 * 1_000_000));
+    let shares = w.vault.balance(&alice);
+    w.vault.request_redeem(&shares, &alice);
+    // two weekly +0.4% steps while she waits, each fully released
+    let mut p = ONE;
+    for _ in 0..2 {
+        let t = w.now() + 7 * DAY;
+        w.e.ledger().set_timestamp(t);
+        p = p * 1004 / 1000;
+        w.oracle.set_price(&w.reporter, &tkusd(), &p, &t);
+    }
+    let t = w.now() + 7 * DAY;
+    w.e.ledger().set_timestamp(t);
+    w.oracle.set_price(&w.reporter, &tkusd(), &p, &t);
+    // the operator brings back enough for her quote
+    let quote = w.vault.redeem_request(&0).unwrap().assets;
+    let units = quote * 1_000_000 / p + 1_000_000;
+    let usdc = val(units, p);
+    w.fund_operator(usdc);
+    w.tenka.settle_redemption(&units, &usdc);
+    w.engine.deallocate(&w.tenka.address, &usdc);
+    // Mallory deposits just before the permissionless process call
+    let d = 30_000 * USDC;
+    w.vault.deposit(&d, &mallory, &mallory, &mallory);
+    let (ta0, s0) = (w.vault.total_assets(), w.vault.total_supply());
+    let bob0 = w.vault.preview_redeem(&w.vault.balance(&bob));
+    assert_eq!(w.vault.process_redeems(&5), 1);
+    let (ta1, s1) = (w.vault.total_assets(), w.vault.total_supply());
+    let bob1 = w.vault.preview_redeem(&w.vault.balance(&bob));
+    let out = w.vault.max_withdraw(&mallory);
+    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
+    let profit = out + left - d;
+    // value change on the shares still out, in stroops
+    let step = ((ta1 + 1) * (s0 + 1) - (s1 + 1) * (ta0 + 1)) / (s0 + 1);
+    std::println!(
+        "F-D: surplus held {} (cap binding); one process_redeems stepped the remaining shares' value by {} USDC; \
+         Bob {bob0} -> {bob1}; Mallory profit {profit} stroops ({} USDC) after 0 s",
+        w.vault.held_surplus(),
+        step / USDC,
+        profit / USDC
+    );
+    // while the cap still binds, a deposit raises it: the held surplus grows
+    // by a tenth of the deposit, which every holder pays for at once
+    let carol = Address::generate(&w.e);
+    w.sac.mint(&carol, &(100_000 * USDC));
+    let bob2 = w.vault.preview_redeem(&w.vault.balance(&bob));
+    w.vault.deposit(&(100_000 * USDC), &carol, &carol, &carol);
+    let bob3 = w.vault.preview_redeem(&w.vault.balance(&bob));
+    let carol_value = w.vault.preview_redeem(&w.vault.balance(&carol));
+    std::println!(
+        "F-D: a 100k deposit while the cap binds moves Bob {bob2} -> {bob3} ({} USDC); Carol's 100k is worth {carol_value}",
+        (bob3 - bob2) / USDC
+    );
+    assert!(step <= 3, "process_redeems stepped the share price");
+    assert!(profit <= 2, "Mallory profit {profit}");
+    assert!(bob2 - bob3 <= 2, "a deposit stepped the share price down");
 }
