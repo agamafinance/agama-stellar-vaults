@@ -32,6 +32,9 @@ use crate::{accounting, storage, AgamaVault, VaultError};
 pub struct RedeemRequest {
     pub owner: Address,
     pub shares: i128,
+    /// Ledger of the request; it cannot be cancelled before
+    /// `ledger + CANCEL_DELAY_LEDGERS`.
+    pub ledger: u32,
 }
 
 #[contractevent]
@@ -81,6 +84,12 @@ pub const MIN_REQUEST_ASSETS: i128 = 10_000_000;
 /// so 43 is the hard ceiling. Callers loop on the return value.
 pub const MAX_PAID_PER_CALL: u32 = 40;
 
+/// A request stays in the queue at least this long (about an hour at 5 s per
+/// ledger): a request/cancel loop would otherwise leave any number of dead
+/// slots ahead of honest requests, and a large holder could reserve
+/// liquidity for free.
+pub const CANCEL_DELAY_LEDGERS: u32 = 720;
+
 pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
     if shares <= 0 {
         panic_with_error!(e, VaultError::InvalidAmount);
@@ -99,6 +108,7 @@ pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
         &RedeemRequest {
             owner: owner.clone(),
             shares,
+            ledger: e.ledger().sequence(),
         },
     );
     storage::set_queue_tail(e, id + 1);
@@ -116,6 +126,9 @@ pub fn cancel(e: &Env, id: u64) {
     let r = storage::request(e, id)
         .unwrap_or_else(|| panic_with_error!(e, VaultError::RequestNotFound));
     r.owner.require_auth();
+    if e.ledger().sequence() < r.ledger.saturating_add(CANCEL_DELAY_LEDGERS) {
+        panic_with_error!(e, VaultError::RequestLocked);
+    }
     let vault = e.current_contract_address();
     Base::update(e, Some(&vault), Some(&r.owner), r.shares);
     emit_transfer(e, &vault, &r.owner, None, r.shares);

@@ -64,6 +64,19 @@ impl Snapshot {
         Self::with_deployed(e, deployed_assets(e))
     }
 
+    /// For the `max_*` views, which must not revert (SEP-56): `None` when the
+    /// engine cannot value (stale or halted price).
+    pub fn try_take(e: &Env) -> Option<Self> {
+        let deployed = match storage::engine(e) {
+            Some(engine) => match AllocationEngineViewClient::new(e, &engine).try_total_value() {
+                Ok(Ok(v)) => v,
+                _ => return None,
+            },
+            None => 0,
+        };
+        Some(Self::with_deployed(e, deployed))
+    }
+
     /// With the engine's value supplied by the caller (the engine or an
     /// adapter, which the vault cannot call back while they are on the stack).
     pub fn with_deployed(e: &Env, deployed: i128) -> Self {
@@ -161,10 +174,6 @@ fn check_deposit(e: &Env, s: &Snapshot) {
 /// real write-down is done with the vault paused anyway.
 pub const IMPAIRED_PRICE_DEN: i128 = 100;
 
-pub fn deposits_closed(e: &Env) -> bool {
-    impaired(total_supply(e), AgamaVault::total_assets(e))
-}
-
 pub fn impaired(supply: i128, total: i128) -> bool {
     supply > 0 && total.saturating_mul(IMPAIRED_PRICE_DEN) < supply
 }
@@ -189,11 +198,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_deposit(e: &Env, _receiver: Address) -> i128 {
-        if pausable::paused(e) || deposits_closed(e) {
-            0
-        } else {
-            i128::MAX
-        }
+        deposit_limit(e)
     }
 
     fn preview_deposit(e: &Env, assets: i128) -> i128 {
@@ -221,11 +226,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn max_mint(e: &Env, _receiver: Address) -> i128 {
-        if pausable::paused(e) || deposits_closed(e) {
-            0
-        } else {
-            i128::MAX
-        }
+        deposit_limit(e)
     }
 
     fn preview_mint(e: &Env, shares: i128) -> i128 {
@@ -253,7 +254,7 @@ impl VaultOverrides for AgamaVault {
         if pausable::paused(e) {
             return 0;
         }
-        max_withdraw_at(e, &Snapshot::take(e), &owner)
+        Snapshot::try_take(e).map_or(0, |s| max_withdraw_at(e, &s, &owner))
     }
 
     fn preview_withdraw(e: &Env, assets: i128) -> i128 {
@@ -287,7 +288,7 @@ impl VaultOverrides for AgamaVault {
         if pausable::paused(e) {
             return 0;
         }
-        max_redeem_at(e, &Snapshot::take(e), &owner)
+        Snapshot::try_take(e).map_or(0, |s| max_redeem_at(e, &s, &owner))
     }
 
     fn preview_redeem(e: &Env, shares: i128) -> i128 {
@@ -328,4 +329,15 @@ fn max_redeem_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
         return 0;
     }
     shares
+}
+
+/// 0 while paused, impaired, or when the vault cannot be valued; never reverts.
+fn deposit_limit(e: &Env) -> i128 {
+    if pausable::paused(e) {
+        return 0;
+    }
+    match Snapshot::try_take(e) {
+        Some(s) if !s.impaired() => i128::MAX,
+        _ => 0,
+    }
 }

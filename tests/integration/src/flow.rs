@@ -206,6 +206,11 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
     let bob = s.user(10 * USDC);
     assert!(s.vault.try_deposit(&(10 * USDC), &bob, &bob, &bob).is_err());
     assert!(s.vault.try_total_assets().is_err());
+    // SEP-56 limits never revert: they read 0 while the vault cannot value.
+    assert_eq!(s.vault.max_deposit(&bob), 0);
+    assert_eq!(s.vault.max_mint(&bob), 0);
+    assert_eq!(s.vault.max_withdraw(&alice), 0);
+    assert_eq!(s.vault.max_redeem(&alice), 0);
 
     s.oracle
         .set_price(&s.reporter, &tkusd(), &ONE, &(115 * DAY));

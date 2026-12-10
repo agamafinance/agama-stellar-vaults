@@ -69,6 +69,8 @@ pub enum VaultError {
     RequestTooSmall = 3008,
     /// Replacing a wired engine changes `total_assets` at once: pause first.
     VaultNotPaused = 3009,
+    /// A request can be cancelled only `CANCEL_DELAY_LEDGERS` after it was made.
+    RequestLocked = 3010,
 }
 
 #[contractevent]

@@ -4,7 +4,7 @@ extern crate std;
 use agama_interfaces::{AllocationEngineView, VaultLiquidityClient};
 use soroban_sdk::{
     contract, contractimpl, contracttype,
-    testutils::Address as _,
+    testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     Address, Env, String,
 };
@@ -273,6 +273,11 @@ fn cancel_returns_the_shares() {
     s.deposit(&alice, 100 * USDC);
     s.engine.pull(&(100 * USDC));
     let id = s.vault.request_redeem(&(40 * USDC), &alice);
+    // Audit case: an immediate cancel let a request/cancel loop fill the
+    // queue with dead slots for free.
+    assert!(s.vault.try_cancel_redeem(&id).is_err());
+    s.e.ledger()
+        .with_mut(|l| l.sequence_number += crate::queue::CANCEL_DELAY_LEDGERS);
     s.vault.cancel_redeem(&id);
     assert_eq!(s.vault.balance(&alice), 100 * USDC);
     assert_eq!(s.vault.pending_shares(), 0);
@@ -430,6 +435,8 @@ fn a_run_of_cancelled_requests_cannot_pin_the_head() {
     s.deposit(&alice, 100 * USDC);
     for _ in 0..300 {
         let id = s.vault.request_redeem(&USDC, &alice);
+        s.e.ledger()
+            .with_mut(|l| l.sequence_number += crate::queue::CANCEL_DELAY_LEDGERS);
         s.vault.cancel_redeem(&id);
     }
     let live = s.vault.request_redeem(&(10 * USDC), &alice);
