@@ -483,10 +483,26 @@ def battery(a):
     check(fails(dust, VAULT, "request_redeem", "--shares", USDC // 2, "--owner", addr(dust), code=3008),
           "a request worth under 1 USDC is refused")
     queued = []
-    for u in sorted(users, key=lambda u: -num(view(VAULT, "balance", "--account", addr(u))))[:4]:
-        sh_ = num(view(VAULT, "balance", "--account", addr(u)))
-        rid = num(invoke(u, VAULT, "request_redeem", "--shares", sh_, "--owner", addr(u)))
-        queued.append((u, rid, sh_))
+    order = sorted(users, key=lambda u: -num(view(VAULT, "balance", "--account", addr(u))))[:4]
+
+    def queue_all(us):
+        for u in us:
+            sh_ = num(view(VAULT, "balance", "--account", addr(u)))
+            rid = num(invoke(u, VAULT, "request_redeem", "--shares", sh_, "--owner", addr(u)))
+            queued.append((u, rid, sh_))
+
+    # three under the default delay (720 ledgers); the delay is fixed per
+    # request, so the one cancelled below is queued after lowering it
+    queue_all(order[:3])
+    pu, pid, _ = queued[-1]
+    check(fails(pu, VAULT, "cancel_redeem", "--id", pid, code=3010),
+          "a request cannot be cancelled within the default delay (720 ledgers)")
+    check(fails("agv-curator", VAULT, "set_cancel_delay", "--ledgers", 12), "only the owner sets the cancel delay")
+    check(fails("agama", VAULT, "set_cancel_delay", "--ledgers", 17_281, code=3011), "cancel delay capped at a day")
+    invoke("agama", VAULT, "set_cancel_delay", "--ledgers", 12)
+    check(fails(pu, VAULT, "cancel_redeem", "--id", pid, code=3010),
+          "lowering the delay does not unlock requests already queued")
+    queue_all(order[3:])
     log(f"   queued {[(q[0], q[1]) for q in queued]}")
     check(num(view(VAULT, "pending_shares")) == sum(q[2] for q in queued), "pending shares = queued shares")
     check(num(view(VAULT, "max_withdraw", "--owner", addr(users[-1]))) == 0,
@@ -497,12 +513,7 @@ def battery(a):
     cu, cid, csh = queued.pop()
     check(fails(users[0] if users[0] != cu else users[1], VAULT, "cancel_redeem", "--id", cid),
           "only the owner cancels")
-    check(fails("agv-curator", VAULT, "set_cancel_delay", "--ledgers", 12), "only the owner sets the cancel delay")
-    check(fails("agama", VAULT, "set_cancel_delay", "--ledgers", 17_281, code=3011), "cancel delay capped at a day")
-    check(fails(cu, VAULT, "cancel_redeem", "--id", cid, code=3010),
-          "a request cannot be cancelled within the default delay (720 ledgers)")
-    invoke("agama", VAULT, "set_cancel_delay", "--ledgers", 12)
-    time.sleep(75)  # past 12 ledgers
+    time.sleep(75)  # past the 12 ledgers it was queued under
     invoke(cu, VAULT, "cancel_redeem", "--id", cid)
     check(num(view(VAULT, "balance", "--account", addr(cu))) == csh, f"{cu} cancel returned the shares")
     check(view(VAULT, "redeem_request", "--id", cid) is None, "cancelled request removed")
