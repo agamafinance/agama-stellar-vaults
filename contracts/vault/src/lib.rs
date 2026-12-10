@@ -16,23 +16,29 @@
 //!
 //! 1. `total_assets` counts capital deployed through the Allocation Engine,
 //!    not only the USDC sitting on the vault.
-//! 2. Synchronous exits are bounded by the USDC actually on hand, and are
-//!    closed while a redemption queue exists, so nobody can jump the queue.
+//! 2. Synchronous exits are bounded by the USDC on hand minus what the queue
+//!    is owed, so nobody can jump the queue.
 //! 3. When liquidity is short, holders queue their shares with
-//!    `request_redeem` (ERC-7540 style). Shares keep earning while queued, are
-//!    priced when processed, and the USDC is then claimable.
+//!    `request_redeem` (ERC-7540 style). Queued shares are paid the lower of
+//!    their value when requested and when processed; the USDC is then
+//!    claimable.
 //!
 //! ## Invariants
 //!
 //! - `total_assets = liquid_assets + engine.total_value()`
 //! - `liquid_assets = USDC balance - reserved_assets`
 //! - `reserved_assets` = USDC owed to processed redemptions, never deployed
-//! - no capital is released to the engine while redemptions are pending
+//! - no capital is released to the engine beyond what the queue is owed
 
 mod accounting;
+#[cfg(feature = "certora")]
+#[path = "../../../certora/specs/vault.rs"]
+pub mod certora_spec;
 #[cfg(test)]
 mod proptests;
 mod queue;
+#[cfg(test)]
+mod spec_props;
 mod storage;
 #[cfg(test)]
 mod test;
@@ -63,12 +69,36 @@ pub enum VaultError {
     RequestNotFound = 3004,
     NothingToClaim = 3005,
     NoAssets = 3006,
+    /// Ownership cannot be renounced: pause, engine and recovery need an owner.
+    RenounceDisabled = 3007,
+    /// A queued request must be worth at least `MIN_REQUEST_ASSETS`.
+    RequestTooSmall = 3008,
+    /// Replacing a wired engine changes `total_assets` at once: pause first.
+    VaultNotPaused = 3009,
+    /// A request can be cancelled only `cancel_delay` ledgers after it was made.
+    RequestLocked = 3010,
+    /// Above `MAX_CANCEL_DELAY_LEDGERS`.
+    InvalidCancelDelay = 3011,
+    /// Deposits are closed by the owner; exits stay open.
+    DepositsClosed = 3012,
 }
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineSet {
     pub engine: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepositsClosedSet {
+    pub closed: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelDelaySet {
+    pub ledgers: u32,
 }
 
 #[contractevent]
@@ -97,9 +127,46 @@ impl AgamaVaultContract {
     // ------------------------------------------------------------ admin
 
     /// Sets the Allocation Engine. It is the only address allowed to call
-    /// `release`, and its `total_value()` is part of `total_assets`.
+    /// `release`, and its `total_value()` is part of `total_assets`, so
+    /// replacing one moves the share price at once: allowed only while paused
+    /// (the first wiring excepted).
+    /// Ledgers a queued request waits before its owner can cancel it, at most
+    /// one day.
+    #[only_owner]
+    pub fn set_cancel_delay(e: &Env, ledgers: u32) {
+        if ledgers > queue::MAX_CANCEL_DELAY_LEDGERS {
+            soroban_sdk::panic_with_error!(e, VaultError::InvalidCancelDelay);
+        }
+        storage::set_cancel_delay(e, ledgers);
+        CancelDelaySet { ledgers }.publish(e);
+    }
+
+    /// Closes (or reopens) deposits without touching exits: for a wind-down
+    /// or a migration, where pausing would also lock holders in.
+    #[only_owner]
+    pub fn set_deposits_closed(e: &Env, closed: bool) {
+        storage::set_deposits_closed(e, closed);
+        DepositsClosedSet { closed }.publish(e);
+    }
+
+    /// Queue surplus still being released to the holders.
+    pub fn held_surplus(e: &Env) -> i128 {
+        accounting::held_surplus(e)
+    }
+
+    pub fn deposits_closed(e: &Env) -> bool {
+        storage::deposits_closed(e)
+    }
+
+    pub fn cancel_delay(e: &Env) -> u32 {
+        storage::cancel_delay(e)
+    }
+
     #[only_owner]
     pub fn set_engine(e: &Env, engine: Address) {
+        if storage::engine(e).is_some() && !pausable::paused(e) {
+            soroban_sdk::panic_with_error!(e, VaultError::VaultNotPaused);
+        }
         storage::set_engine(e, &engine);
         EngineSet { engine }.publish(e);
     }
@@ -151,6 +218,13 @@ impl AgamaVaultContract {
         storage::pending_shares(e)
     }
 
+    /// USDC the queue is owed beyond the vault's liquid assets, given the
+    /// engine's deployed value (for adapters, which the vault cannot call
+    /// back while one of them is on the stack).
+    pub fn queue_shortfall_given(e: &Env, deployed: i128) -> i128 {
+        accounting::queue_shortfall_given(e, deployed)
+    }
+
     pub fn reserved_assets(e: &Env) -> i128 {
         storage::reserved_assets(e)
     }
@@ -166,6 +240,10 @@ impl AgamaVaultContract {
 impl VaultLiquidity for AgamaVaultContract {
     fn liquid_assets(e: Env) -> i128 {
         accounting::liquid_assets(&e)
+    }
+
+    fn free_liquidity_given(e: Env, deployed: i128) -> i128 {
+        accounting::free_liquidity_given(&e, deployed)
     }
 
     fn release(e: Env, amount: i128, to: Address, deployed: i128) {
@@ -206,7 +284,13 @@ impl FungibleTotalSupply for AgamaVaultContract {}
 impl FungibleVault for AgamaVaultContract {}
 
 #[contractimpl(contracttrait)]
-impl Ownable for AgamaVaultContract {}
+impl Ownable for AgamaVaultContract {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        soroban_sdk::panic_with_error!(e, VaultError::RenounceDisabled);
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl Pausable for AgamaVaultContract {

@@ -1,22 +1,90 @@
+// Agama Stellar Vaults: data flow for the STRIDE threat model (STRIDE.md).
+// Render: dot -Tpng -Gdpi=160 dataflow.dot -o dataflow.png && dot -Tsvg dataflow.dot -o dataflow.svg
 digraph G {
-  rankdir=LR; fontname="Helvetica"; node [shape=box style="rounded,filled" fillcolor="#f4f4f2" color="#9a9a90" fontname="Helvetica" fontsize=11]; edge [fontname="Helvetica" fontsize=9 color="#6b6b63"];
-  subgraph cluster_users { label="Untrusted"; style=dashed; color="#b0b0a8"; user [label="User wallet\n(any G/C address)"]; anyone [label="Anyone\n(keeper)"]; amm [label="Soroswap pool\nUSDC/agUSD"]; }
-  subgraph cluster_stellar { label="Stellar / Soroban (in audit scope)"; style=rounded; color="#4a72b8";
-    vault [label="Vault agUSD\nSEP-56 + FIFO queue" fillcolor="#dde6f4"];
-    engine [label="Allocation engine\ncaps + reserve floor" fillcolor="#dde6f4"];
-    oracle [label="Oracle (SEP-40)\ndeviation bound" fillcolor="#dde6f4"];
-    tenka [label="Private-credit adapter\n(Tenka, CCTP)" fillcolor="#dde6f4"];
-    ether [label="Etherfuse adapter\n(Stablebonds)" fillcolor="#dde6f4"];
+  rankdir=LR; nodesep=0.3; ranksep=0.6; fontname="Helvetica";
+  node [shape=box style="rounded,filled" fillcolor="#f4f4f2" color="#9a9a90" fontname="Helvetica" fontsize=11];
+  edge [fontname="Helvetica" fontsize=9 color="#6b6b63"];
+
+  subgraph cluster_users { label="TB1 · Untrusted (anyone)"; style=dashed; color="#b0b0a8";
+    user [label="User wallet\n(any G/C address)"];
+    amm [label="Soroswap pool\nUSDC/agUSD"];
+    app [label="App bridge\n(user USDC into Stellar)"];
   }
-  subgraph cluster_priv { label="Privileged keys (off-chain)"; style=dashed; color="#c08a3e"; owner [label="Owner\n(multisig in prod)"]; curator [label="Curator"]; operator [label="Operator"]; reporter [label="Reporter(s)"]; }
-  subgraph cluster_ext { label="External systems (trusted dependencies)"; style=dashed; color="#b0b0a8"; cctp [label="Circle CCTP V2\nTokenMessenger + Iris"]; eth [label="Agama Safe (Ethereum)\n-> Tenka tkUSD"]; usdc [label="USDC SAC\n(Circle)"]; }
-  user -> vault [label="deposit / redeem /\nrequest / claim"]; vault -> user [label="agUSD / USDC"];
-  user -> amm [label="swap"]; anyone -> vault [label="process_redeems"];
-  vault -> engine [label="liquid USDC\n(engine pulls)"]; engine -> tenka [label="allocate"]; engine -> ether [label="allocate"];
-  tenka -> engine [label="deallocate"]; engine -> vault [label="return USDC"];
-  tenka -> cctp [label="dispatch: approve +\ndeposit_for_burn"]; cctp -> eth [label="mint USDC\n(domain 0)"];
-  eth -> operator [label="redeem tkUSD,\nCCTP back"]; operator -> tenka [label="cancel_transit /\nsettle_redemption"];
-  oracle -> tenka [label="tkUSD price"]; oracle -> ether [label="CETES price"]; reporter -> oracle [label="set_price"];
-  owner -> vault [style=dashed label="engine, pause"]; owner -> engine [style=dashed label="adapters, caps"]; owner -> tenka [style=dashed label="set_bridge,\noperator, write-off"]; owner -> oracle [style=dashed label="feeds, force_price"];
-  curator -> engine [label="allocate /\ndeallocate"];
+
+  subgraph cluster_priv { label="TB2 · Privileged keys (off-chain)"; style=dashed; color="#c08a3e";
+    owner [label="Owner\n(multisig in prod)"];
+    curator [label="Curator"];
+    operator [label="Operator\n(Stellar + Ethereum legs)"];
+    keeper [label="Keeper (scripts/keeper.py)\nreporter key + agv-keeper\nfee payer (no role)"];
+    webhook [label="Alert webhook"];
+  }
+
+  subgraph cluster_stellar { label="Stellar / Soroban (in audit scope)"; style=rounded; color="#4a72b8";
+    vault [label="Vault agUSD\nSEP-56 + FIFO queue\nSnapshot, impaired guard,\ndeposits closable" fillcolor="#dde6f4"];
+    engine [label="Allocation engine\ncaps + reserve floor" fillcolor="#dde6f4"];
+    oracle [label="Oracle SEP-40\nTKUSD feed, 50 bps/day bound,\nhalt on breach, 7-day unlock" fillcolor="#dde6f4"];
+    tenka [label="Private-credit adapter\n(Tenka tkUSD)\nidle / in_transit / units / unbooked\nloss budget" fillcolor="#dde6f4"];
+  }
+
+  subgraph cluster_stellar_ext { label="TB3 · Stellar dependencies (Circle)"; style=dashed; color="#b0b0a8";
+    usdc [label="USDC SAC"];
+    tm [label="CCTP V2\nTokenMessengerMinter"];
+    mt [label="CCTP V2\nMessageTransmitter"];
+    fwd [label="CctpForwarder"];
+  }
+
+  subgraph cluster_circle { label="TB4 · Circle off-chain"; style=dashed; color="#b0b0a8";
+    iris [label="Iris attestation\n(finality 2000, fee 0)"];
+  }
+
+  subgraph cluster_eth { label="TB5 · Ethereum"; style=dashed; color="#7a5aa8";
+    safe [label="Agama Safe\n(mint_recipient)"];
+    tkusd [label="Tenka Matching Engine\n+ MasterVault (tkUSD)"];
+    rpc [label=">= 3 Ethereum RPCs\none pinned block\nconvertToAssets(1e6), NAV log"];
+  }
+
+  // users
+  user -> vault [label="deposit / mint / withdraw / redeem\nrequest_redeem / cancel / claim"];
+  vault -> user [label="agUSD / USDC"];
+  user -> amm [label="swap agUSD"];
+  user -> app [label="burn on EVM"];
+  app -> fwd [label="mint_and_forward\n(mintRecipient = destinationCaller\n= forwarder)"];
+  fwd -> user [constraint=false style=dotted label="USDC"];
+
+  // capital inside Soroban
+  vault -> engine [label="total_value()\n(once per call)"];
+  engine -> vault [label="release(amount, deployed)\n<= free liquidity"];
+  curator -> engine [label="allocate / deallocate"];
+  engine -> tenka [label="USDC + deposit()"];
+  tenka -> vault [label="withdraw() on deallocate"];
+  tenka -> oracle [label="unlocked_price (valuation)\nlastprice (fills), max_age <= 15 d"];
+  tenka -> vault [style=dotted label="queue_shortfall_given, paused\n(dispatch guards)"];
+
+  // CCTP out
+  operator -> tenka [label="dispatch(amount)\n(refused while vault paused)"];
+  tenka -> tm [label="approve + deposit_for_burn\n(domain 0, fixed recipient)"];
+  tm -> usdc [label="burn"];
+  tm -> iris [label="burn message"];
+  iris -> safe [label="attested mint"];
+  safe -> tkusd [label="subscribe / redeem"];
+
+  // CCTP back, straight to the adapter
+  safe -> iris [constraint=false label="return burn\n(mintRecipient = destinationCaller\n= adapter)"];
+  iris -> operator [constraint=false style=dotted label="message + attestation"];
+  operator -> tenka [label="receive_redemption / book_received\nconfirm_subscription"];
+  tenka -> mt [label="receive_message\n(adapter as caller)"];
+  mt -> tenka [constraint=false label="USDC minted to the adapter"];
+
+  // prices and upkeep
+  keeper -> rpc [dir=back label="tkUSD share price\n(quorum, two-round confirm)"];
+  keeper -> oracle [label="set_price"];
+  keeper -> vault [label="process_redeems (<=28 paid)"];
+  keeper -> engine [style=dotted label="extend TTL\n(instances + Wasm, daily)"];
+  keeper -> webhook [label="ALERT / WARN"];
+
+  // owner
+  owner -> vault [style=dashed label="set_engine (paused), pause,\nset_deposits_closed, set_cancel_delay"];
+  owner -> engine [style=dashed label="adapters, caps, floor, curator"];
+  owner -> tenka [style=dashed label="set_bridge, set_transmitter, operator,\nlimits, loss budget; vault paused:\nwrite_off_transit, hold_received,\nrelease_unbooked"];
+  owner -> oracle [style=dashed label="feeds, unlock_secs, reporters,\nforce_price (unlock rules)"];
 }

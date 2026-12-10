@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Move a live deployment to 100% Tenka through CCTP.
 
-TESTNET ONLY as written: the old positions are closed by the operator paying
-their oracle value from its own USDC. On mainnet a redemption is booked only
-after Tenka redeemed and the USDC came back through CCTP.
+TESTNET ONLY: the old positions are closed by the operator paying their
+oracle value from its own USDC. On mainnet a redemption is booked only after
+Tenka redeemed and the USDC came back through CCTP. The script refuses to run
+on a deployment whose network is not testnet.
 
   python3 scripts/migrate-tenka-only.py [deployments/testnet-app.json]
 
-1. Deploy a new private-credit adapter (CCTP dispatch) and point its bridge at
-   the Agama account on Ethereum Sepolia.
-2. Unwind the old Tenka adapter and the Etherfuse adapter back into the vault,
+1. Deploy a new private-credit adapter (CCTP dispatch), point its bridge at
+   the Agama account on Ethereum Sepolia and set its CCTP MessageTransmitter
+   (`tenkaBridge.messageTransmitter`; without it receive_redemption fails).
+2. Register the new adapter with a 100% cap, reserve floor 0, before anything
+   is removed: the vault always has somewhere to allocate.
+3. Unwind the old Tenka adapter and the Etherfuse adapter back into the vault,
    remove both from the engine.
-3. Register the new adapter with a 100% cap, reserve floor 0.
 4. Allocate all the vault's free cash to it and dispatch: the adapter burns the
    USDC through CCTP to Sepolia.
 
 Roles (Stellar CLI identities): agama = owner, agv-curator, agv-operator.
-The deployment file is updated in place (old adapters kept under "retired").
+The deployment file is rewritten once, at the end (old adapters kept under
+"retired"); the new adapter's id is printed as soon as it is deployed.
 """
 import json
 import subprocess
@@ -25,12 +29,18 @@ import sys
 DEP = sys.argv[1] if len(sys.argv) > 1 else "deployments/testnet-app.json"
 NET = "testnet"
 W = "target/wasm32v1-none/release"
-CCTP_MESSENGER = "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP"
-SEPOLIA_DOMAIN = 0
-AGAMA_SEPOLIA = "0x4Ae5478e01cb01eb26C14c7011F283A13e6631Be"  # Agama account receiving on Ethereum
 ONE = 10_000_000
 
 d = json.load(open(DEP))
+if d.get("network") != "testnet":
+    raise SystemExit(f"{DEP}: network is {d.get('network')!r}; this migration is testnet-only")
+BR = d.get("tenkaBridge") or {}
+CCTP_MESSENGER = BR.get("cctpTokenMessenger", "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP")
+SEPOLIA_DOMAIN = int(BR.get("domain", 0))
+AGAMA_SEPOLIA = BR.get("recipient", "0x4Ae5478e01cb01eb26C14c7011F283A13e6631Be")  # Agama account on Ethereum
+TRANSMITTER = BR.get("messageTransmitter")
+if not TRANSMITTER:
+    raise SystemExit(f"{DEP}: tenkaBridge.messageTransmitter is missing; the new adapter needs it")
 C = d["contracts"]
 VAULT, ENGINE, ORACLE = C["vault"], C["allocationEngine"], C["oracle"]
 OLD_TENKA, BONDS = C["privateCreditAdapter"], C.get("etherfuseAdapter")
@@ -76,7 +86,7 @@ cfg = view(OLD_TENKA, "config")
 new_cfg = json.dumps({k: cfg[k] for k in ("engine", "asset", "operator", "oracle", "feed", "unit_decimals", "max_age", "max_slippage_bps")})
 NEW = sh(["stellar", "contract", "deploy", "--quiet", "--network", NET, "--source", "agama",
           "--wasm", f"{W}/agama_private_credit_adapter.wasm", "--", "--owner", OWNER, "--config", new_cfg])
-log(f"new Tenka adapter {NEW}")
+log(f"new Tenka adapter {NEW} (not yet in {DEP}: note it if the migration stops)")
 recipient = "0" * 24 + AGAMA_SEPOLIA[2:].lower()
 # Circle attests every Stellar burn at standard finality (2000) and charges no
 # fee on it, so in_transit is exactly what arrives.
@@ -84,8 +94,19 @@ bridge = {"token_messenger": CCTP_MESSENGER, "domain": SEPOLIA_DOMAIN, "mint_rec
           "max_fee_bps": 0, "min_finality": 2000}
 invoke("agama", NEW, "set_bridge", "--bridge", json.dumps(bridge))
 log(f"bridge: {view(NEW, 'bridge')}")
+# Redemptions come back minted to the adapter itself (receive_redemption).
+invoke("agama", NEW, "set_transmitter", "--transmitter", json.dumps(TRANSMITTER))
+log(f"transmitter: {view(NEW, 'transmitter')}")
 
-# ---------------------------------------------------------------- 2. unwind old adapters
+# ---------------------------------------------------------------- 2. register it first
+invoke("agama", ENGINE, "register_adapter", "--adapter", NEW, "--originator", "TENKA",
+       "--jurisdiction", "LU", "--cap_bps", 10000)
+invoke("agama", ENGINE, "set_originator_cap", "--originator", "TENKA", "--cap_bps", 10000)
+invoke("agama", ENGINE, "set_jurisdiction_cap", "--jurisdiction", "LU", "--cap_bps", 10000)
+invoke("agama", ENGINE, "set_reserve_floor", "--bps", 0)
+log(f"new adapter registered (100% cap), reserve floor {view(ENGINE, 'reserve_floor_bps')} bps")
+
+# ---------------------------------------------------------------- 3. unwind old adapters
 if OLD_TENKA in adapters:
     units = num(view(OLD_TENKA, "units"))
     transit = num(view(OLD_TENKA, "in_transit"))
@@ -123,30 +144,28 @@ if BONDS and BONDS in adapters:
         invoke("agv-curator", ENGINE, "deallocate", "--adapter", BONDS, "--amount", idle)
     invoke("agama", ENGINE, "remove_adapter", "--adapter", BONDS)
     log("Etherfuse adapter removed")
-
-# ---------------------------------------------------------------- 3. 100% Tenka
-invoke("agama", ENGINE, "register_adapter", "--adapter", NEW, "--originator", "TENKA",
-       "--jurisdiction", "LU", "--cap_bps", 10000)
-invoke("agama", ENGINE, "set_originator_cap", "--originator", "TENKA", "--cap_bps", 10000)
-invoke("agama", ENGINE, "set_jurisdiction_cap", "--jurisdiction", "LU", "--cap_bps", 10000)
-invoke("agama", ENGINE, "set_reserve_floor", "--bps", 0)
-log(f"engine adapters now {view(ENGINE, 'adapters')}, reserve floor {view(ENGINE, 'reserve_floor_bps')} bps")
-
-C["privateCreditAdapter"] = NEW
-C.pop("etherfuseAdapter", None)
-d.setdefault("retired", {})["privateCreditAdapter"] = OLD_TENKA
-if BONDS:
-    d["retired"]["etherfuseAdapter"] = BONDS
-d["tenkaBridge"] = {"cctpTokenMessenger": CCTP_MESSENGER, "domain": SEPOLIA_DOMAIN, "recipient": AGAMA_SEPOLIA}
-json.dump(d, open(DEP, "w"), indent=2)
-open(DEP, "a").write("\n")
+log(f"engine adapters now {view(ENGINE, 'adapters')}")
 
 # ---------------------------------------------------------------- 4. allocate and bridge
 liquid = num(view(VAULT, "liquid_assets"))
 amount = liquid - liquid % 10
 invoke("agv-curator", ENGINE, "allocate", "--adapter", NEW, "--amount", amount)
 log(f"allocated {amount / ONE:.2f} USDC (100%) to Tenka")
+# dispatch is refused while the vault is paused (#6017): the vault must be live here.
 invoke("agv-operator", NEW, "dispatch", "--amount", amount)
 log(f"dispatched: {amount / ONE:.2f} USDC burned through CCTP to {AGAMA_SEPOLIA} on Sepolia")
 log(f"total_assets {num(view(VAULT, 'total_assets')) / ONE:.2f}, liquid {num(view(VAULT, 'liquid_assets')) / ONE:.2f}, "
     f"Tenka in transit {num(view(NEW, 'in_transit')) / ONE:.2f}")
+
+# ---------------------------------------------------------------- deployment file, once at the end
+C["privateCreditAdapter"] = NEW
+C.pop("etherfuseAdapter", None)
+d.setdefault("retired", {})["privateCreditAdapter"] = OLD_TENKA
+if BONDS:
+    d["retired"]["etherfuseAdapter"] = BONDS
+d["tenkaBridge"] = {**BR, "cctpTokenMessenger": CCTP_MESSENGER, "domain": SEPOLIA_DOMAIN,
+                    "recipient": AGAMA_SEPOLIA, "messageTransmitter": TRANSMITTER}
+with open(DEP, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+log(f"wrote {DEP}")

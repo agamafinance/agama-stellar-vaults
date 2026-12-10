@@ -16,6 +16,15 @@ stellar-access = { workspace = true }
 stellar-macros = { workspace = true }
 agama-interfaces = { workspace = true }
 
+# Certora Sunbeam rules (certora/specs), see certora/README.md.
+cvlr = { workspace = true, optional = true }
+cvlr-soroban = { workspace = true, optional = true }
+cvlr-soroban-derive = { workspace = true, optional = true }
+
+[features]
+certora = ["dep:cvlr", "dep:cvlr-soroban", "dep:cvlr-soroban-derive"]
+
 [dev-dependencies]
-soroban-sdk = { workspace = true, features = ["testutils"] }
+soroban-sdk = { workspace = true, features = ["testutils", "hazmat-address"] }
 agama-oracle = { path = "../../contracts/oracle" }
+proptest = { workspace = true }

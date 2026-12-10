@@ -19,13 +19,16 @@ pub enum DataKey {
     QueueTail,
     /// Shares in custody for pending requests.
     PendingShares,
+    CancelDelay,
+    DepositsClosed,
+    QueueSurplus,
     /// USDC owed to processed requests.
     ReservedAssets,
     Request(u64),
     Claimable(Address),
 }
 
-fn bump_instance(e: &Env) {
+pub fn bump_instance(e: &Env) {
     e.storage()
         .instance()
         .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
@@ -47,6 +50,41 @@ pub fn engine(e: &Env) -> Option<Address> {
 pub fn set_engine(e: &Env, engine: &Address) {
     e.storage().instance().set(&DataKey::Engine, engine);
     bump_instance(e);
+}
+
+/// (amount, start, end) of the queue surplus being released.
+pub fn queue_surplus(e: &Env) -> Option<(i128, u64, u64)> {
+    e.storage().instance().get(&DataKey::QueueSurplus)
+}
+
+pub fn set_queue_surplus(e: &Env, s: (i128, u64, u64)) {
+    e.storage().instance().set(&DataKey::QueueSurplus, &s);
+}
+
+/// Deposits closed by the owner while exits stay open (wind-down, migration).
+pub fn deposits_closed(e: &Env) -> bool {
+    e.storage()
+        .instance()
+        .get(&DataKey::DepositsClosed)
+        .unwrap_or(false)
+}
+
+pub fn set_deposits_closed(e: &Env, closed: bool) {
+    e.storage()
+        .instance()
+        .set(&DataKey::DepositsClosed, &closed);
+}
+
+/// Ledgers a queued request waits before it can be cancelled.
+pub fn cancel_delay(e: &Env) -> u32 {
+    e.storage()
+        .instance()
+        .get(&DataKey::CancelDelay)
+        .unwrap_or(crate::queue::CANCEL_DELAY_LEDGERS)
+}
+
+pub fn set_cancel_delay(e: &Env, ledgers: u32) {
+    e.storage().instance().set(&DataKey::CancelDelay, &ledgers);
 }
 
 pub fn pending_shares(e: &Env) -> i128 {

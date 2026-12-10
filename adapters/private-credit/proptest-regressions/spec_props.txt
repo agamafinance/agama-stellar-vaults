@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1ad0b2d77e775a4012a7bce27db2a0e672279fdb61aa98e7f8aca98d7e3085bf # shrinks to budget = 42, unlock = 0, ops = [Receive(24, 0, false), Subscribe(20, 92), Tick(124177, 0), Tick(190061, 0), Subscribe(13, 0), Tick(174915, 0), Redeem(51, 0), Tick(115643, 0), Subscribe(67, 95)]
+cc 41c7448e39ce1d80e7aa562a266cfdc56a9c73bfc35d40846b9787f77c26287d # shrinks to budget = 11, unlock = 0, ops = [Relay(10000000), Subscribe(1, 1), Redeem(83, 0), Hold(31), Subscribe(15, 95)]
+cc c76784da8c6ec5626b33cff158af336cf2ce83ff7c7ae96a5fa771be90d2d4a7 # shrinks to budget = 1, unlock = 0, ops = [Receive(2, 51, false)]
+cc 24a4ba0d0d68cf0f7ab1195f8df5767d95d6904dcff66253498cf16add1d46a5 # shrinks to budget = 1, unlock = 604800, ops = [Tick(0, 1), Relay(10000000), Redeem(1, 0)]
+cc 66813ffb180e627077e78e9f59a3a6c1b3f17cfd92a33e1a275653ab0a038e92 # shrinks to offs = [(26, 30, 0), (4, 55, 113619), (2, 40, 0), (1, 0, 0), (1, 0, 0), (1, 0, 0), (1, 0, 0), (1, 0, 157), (5, 41, 141441), (18, 47, 126746), (22, 50, 81937), (4, 21, 133255), (11, 49, 159719), (19, 45, 71983), (1, 54, 64572), (19, 22, 167510), (4, 13, 29005), (12, 88, 118072)]
+cc 1bb0e8d52d9b511fcc8a51b87efb89f44b889d8e7b7f86b42ee13ab0f24da3ce # shrinks to offs = [(8, 94, 0), (6, 45, 95686), (1, 88, 148738), (3, 62, 63262), (6, 11, 18604), (2, 63, 116280), (2, 62, 162224)]
+cc a790feb1cd689bb0e1a0668600f5aa9287747137509815718425f967d33df93e # shrinks to budget = 1, unlock = 604800, ops = [Tick(0, 1), Receive(1, 0, false), Hold(1)]

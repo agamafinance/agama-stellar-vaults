@@ -1,7 +1,6 @@
 extern crate std;
 
 use agama_allocation_engine::{AllocationEngine, AllocationEngineClient};
-use agama_etherfuse_adapter::{Config as EfConfig, EtherfuseAdapter, EtherfuseAdapterClient};
 use agama_interfaces::Asset;
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use agama_private_credit_adapter::{
@@ -30,10 +29,7 @@ struct System<'a> {
     vault: AgamaVaultContractClient<'a>,
     engine: AllocationEngineClient<'a>,
     oracle: AgamaOracleClient<'a>,
-    bond: Address,
-    mint_bond: StellarAssetClient<'a>,
     tenka: PrivateCreditAdapterClient<'a>,
-    bonds: EtherfuseAdapterClient<'a>,
 }
 
 fn tkusd() -> Asset {
@@ -78,21 +74,11 @@ fn deploy<'a>() -> System<'a> {
             DAY as u32,
         ),
     );
-    let bond_id = e
-        .register_stellar_asset_contract_v2(owner.clone())
-        .address();
-
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&tkusd(), &500);
-    oracle.add_feed(&Asset::Stellar(bond_id.clone()), &0);
-    oracle.set_price(&reporter, &tkusd(), &ONE, &(100 * DAY));
-    oracle.set_price(
-        &reporter,
-        &Asset::Stellar(bond_id.clone()),
-        &ONE,
-        &(100 * DAY),
-    );
+    oracle.add_feed(&tkusd(), &500, &0);
+    // A feed's first price comes from the owner; reporters follow.
+    oracle.force_price(&tkusd(), &ONE, &(100 * DAY));
 
     let tenka_id = e.register(
         PrivateCreditAdapter,
@@ -110,22 +96,6 @@ fn deploy<'a>() -> System<'a> {
             },
         ),
     );
-    let bonds_id = e.register(
-        EtherfuseAdapter,
-        (
-            owner.clone(),
-            EfConfig {
-                engine: engine_id.clone(),
-                asset: usdc_id.clone(),
-                bond: bond_id.clone(),
-                operator: operator.clone(),
-                oracle: oracle_id.clone(),
-                feed: Asset::Stellar(bond_id.clone()),
-                max_age: 14 * DAY,
-                max_slippage_bps: 50,
-            },
-        ),
-    );
 
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
     vault.set_engine(&engine_id);
@@ -134,13 +104,7 @@ fn deploy<'a>() -> System<'a> {
         &tenka_id,
         &symbol_short!("TENKA"),
         &symbol_short!("LU"),
-        &7_000,
-    );
-    engine.register_adapter(
-        &bonds_id,
-        &symbol_short!("EFUSE"),
-        &symbol_short!("MX"),
-        &5_000,
+        &10_000,
     );
     engine.set_reserve_floor(&1_000);
 
@@ -153,10 +117,7 @@ fn deploy<'a>() -> System<'a> {
         vault,
         engine,
         oracle,
-        mint_bond: StellarAssetClient::new(&e, &bond_id),
-        bond: bond_id,
         tenka: PrivateCreditAdapterClient::new(&e, &tenka_id),
-        bonds: EtherfuseAdapterClient::new(&e, &bonds_id),
         e,
     }
 }
@@ -183,35 +144,22 @@ fn deposit_allocate_earn_queue_and_exit() {
     s.vault.deposit(&(400 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 2. Curator allocates: 600 to Tenka, 300 to bonds, 100 stays (floor 10%).
-    s.engine.allocate(&s.tenka.address, &(600 * USDC));
-    s.engine.allocate(&s.bonds.address, &(300 * USDC));
-    assert!(s.engine.try_allocate(&s.bonds.address, &1).is_err()); // floor
+    // 2. Curator allocates 900 to Tenka, 100 stays (floor 10%).
+    s.engine.allocate(&s.tenka.address, &(900 * USDC));
+    assert!(s.engine.try_allocate(&s.tenka.address, &1).is_err()); // floor
     assert_eq!(s.vault.liquid_assets(), 100 * USDC);
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 3a. Operator buys Stablebonds through Etherfuse and delivers them.
-    s.bonds.dispatch(&(300 * USDC));
-    s.mint_bond.mint(&s.operator, &(300 * ONE));
-    s.bonds.confirm_purchase(&(300 * USDC), &(300 * ONE));
+    // 3. Operator bridges to Tenka and books the tkUSD units.
+    s.tenka.dispatch(&(900 * USDC));
+    s.tenka.confirm_subscription(&(900 * USDC), &(900 * TK));
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 3b. Operator bridges to Tenka and books the tkUSD units.
-    s.tenka.dispatch(&(600 * USDC));
-    s.tenka.confirm_subscription(&(600 * USDC), &(600 * TK));
-    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
-
-    // 4. A week passes: tkUSD +0.3%, bonds +0.1%.
+    // 4. A week passes: tkUSD +0.3%.
     s.at(107 * DAY);
     s.oracle
         .set_price(&s.reporter, &tkusd(), &(ONE * 1003 / 1000), &(107 * DAY));
-    s.oracle.set_price(
-        &s.reporter,
-        &Asset::Stellar(s.bond.clone()),
-        &(ONE * 1001 / 1000),
-        &(107 * DAY),
-    );
-    let expected = 100 * USDC + 600 * USDC * 1003 / 1000 + 300 * USDC * 1001 / 1000;
+    let expected = 100 * USDC + 900 * USDC * 1003 / 1000;
     assert_eq!(s.vault.total_assets(), expected);
     let alice_value = s.vault.preview_redeem(&s.vault.balance(&alice));
     assert!(alice_value > 601 * USDC);
@@ -223,15 +171,10 @@ fn deposit_allocate_earn_queue_and_exit() {
     assert_eq!(s.vault.max_withdraw(&bob), 0); // liquidity is owed to the queue
     assert_eq!(s.vault.process_redeems(&5), 0); // not enough liquidity
 
-    // 6. The operator sells the bonds and Tenka redeems part; the curator
-    //    brings the USDC home.
-    s.bonds.dispatch_bonds(&(300 * ONE));
-    let proceeds = 300 * USDC * 1001 / 1000;
-    s.mint.mint(&s.operator, &proceeds);
-    s.bonds.settle_sale(&(300 * ONE), &proceeds);
-    s.engine.deallocate(&s.bonds.address, &proceeds);
-    let units = 300 * TK;
-    let back = 300 * USDC * 1003 / 1000;
+    // 6. Tenka redeems part of the position; the operator bridges the USDC
+    //    back and the curator brings it home.
+    let units = 600 * TK;
+    let back = 600 * USDC * 1003 / 1000;
     s.mint.mint(&s.operator, &back); // USDC bridged back from Ethereum
     s.tenka.settle_redemption(&units, &back);
     s.engine.deallocate(&s.tenka.address, &back);
@@ -263,15 +206,14 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
     let bob = s.user(10 * USDC);
     assert!(s.vault.try_deposit(&(10 * USDC), &bob, &bob, &bob).is_err());
     assert!(s.vault.try_total_assets().is_err());
+    // SEP-56 limits never revert: they read 0 while the vault cannot value.
+    assert_eq!(s.vault.max_deposit(&bob), 0);
+    assert_eq!(s.vault.max_mint(&bob), 0);
+    assert_eq!(s.vault.max_withdraw(&alice), 0);
+    assert_eq!(s.vault.max_redeem(&alice), 0);
 
     s.oracle
         .set_price(&s.reporter, &tkusd(), &ONE, &(115 * DAY));
-    s.oracle.set_price(
-        &s.reporter,
-        &Asset::Stellar(s.bond.clone()),
-        &ONE,
-        &(115 * DAY),
-    );
     s.vault.deposit(&(10 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 110 * USDC);
 }
@@ -290,4 +232,293 @@ fn credit_write_down_hits_every_holder_pro_rata() {
     assert_eq!(s.vault.total_assets(), 75 * USDC);
     let _ = &s.owner;
     assert_eq!(s.vault.preview_redeem(&(100 * USDC)), 75 * USDC);
+}
+
+#[test]
+fn a_dust_request_holds_back_only_what_the_queue_needs() {
+    // Audit case: with 0% reserve, a tiny request used to block every
+    // dispatch to Tenka. Now only the queue's shortfall stays idle.
+    let s = deploy();
+    s.engine.set_reserve_floor(&0);
+    s.engine.set_adapter_cap(&s.tenka.address, &10_000);
+    let alice = s.user(1_000_000 * USDC);
+    s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    let mallory = s.user(2 * USDC);
+    s.vault.deposit(&(2 * USDC), &mallory, &mallory, &mallory);
+    s.engine.allocate(&s.tenka.address, &(1_000_002 * USDC));
+    assert_eq!(s.vault.liquid_assets(), 0);
+    s.vault.request_redeem(&USDC, &mallory);
+    assert_eq!(s.vault.process_redeems(&5), 0);
+    // the whole position cannot leave, everything but the request can
+    assert!(s.tenka.try_dispatch(&(1_000_002 * USDC)).is_err());
+    s.tenka.dispatch(&(1_000_000 * USDC));
+    // the curator brings back what the queue needs, and it is paid
+    s.engine.deallocate(&s.tenka.address, &(2 * USDC));
+    assert_eq!(s.vault.process_redeems(&5), 1);
+    assert_eq!(s.vault.claimable(&mallory), USDC);
+}
+
+#[test]
+fn the_reserve_floor_does_not_count_usdc_owed_to_the_queue() {
+    // Audit case: allocate used to count queued exits' USDC towards the floor.
+    let s = deploy(); // floor 10%
+    let alice = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.vault.request_redeem(&(300 * USDC), &alice);
+    // 1000 liquid, 300 owed: 700 free, the floor needs 100 of it
+    assert!(s
+        .engine
+        .try_allocate(&s.tenka.address, &(601 * USDC))
+        .is_err());
+    s.engine.allocate(&s.tenka.address, &(600 * USDC));
+    s.vault.process_redeems(&5);
+    assert!(
+        s.vault.liquid_assets() >= 70 * USDC,
+        "floor still holds after the queue is paid"
+    );
+}
+
+#[test]
+fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
+    // Audit case: the push was refused and the vault kept paying par for up
+    // to max_age while tkUSD had fallen 20%.
+    let s = deploy();
+    s.engine.set_reserve_floor(&0);
+    s.engine.set_adapter_cap(&s.tenka.address, &10_000);
+    let alice = s.user(1_000 * USDC);
+    let bob = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.vault.deposit(&(1_000 * USDC), &bob, &bob, &bob);
+    s.vault.request_redeem(&(100 * USDC), &bob);
+    s.vault.process_redeems(&5);
+    s.engine.allocate(&s.tenka.address, &(1_900 * USDC));
+    s.tenka.dispatch(&(1_900 * USDC));
+    s.tenka.confirm_subscription(&(1_900 * USDC), &(1_900 * TK));
+    s.at(100 * DAY + 600);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 8 / 10), &(100 * DAY + 600));
+    assert!(s.oracle.is_halted(&tkusd()));
+    let carol = s.user(500 * USDC);
+    assert!(
+        s.vault
+            .try_deposit(&(500 * USDC), &carol, &carol, &carol)
+            .is_err(),
+        "no entry at the old price"
+    );
+    assert!(
+        s.vault.try_redeem(&USDC, &alice, &alice, &alice).is_err(),
+        "no exit either"
+    );
+    // what was already processed stays payable
+    assert_eq!(s.vault.claim(&bob), 100 * USDC);
+    // the owner confirms the loss; the vault reopens at the new price
+    s.at(100 * DAY + 700);
+    s.oracle
+        .force_price(&tkusd(), &(ONE * 8 / 10), &(100 * DAY + 700));
+    assert!(s.vault.try_deposit(&USDC, &carol, &carol, &carol).is_ok());
+}
+
+// ---------------------------------------------------------------- NAV step front-running
+
+const WEEK: u64 = 7 * DAY;
+/// When the attacker deposits; the keeper pushes the step one ledger later.
+const T_DEPOSIT: u64 = 100 * DAY + 600;
+const T_PUSH: u64 = T_DEPOSIT + 5;
+
+/// 1M USDC from Alice, all of it in Tenka units, no reserve; rises released
+/// over `unlock` seconds.
+fn fully_invested<'a>(unlock: u64) -> System<'a> {
+    let s = deploy();
+    s.oracle.set_unlock_secs(&tkusd(), &unlock);
+    s.engine.set_reserve_floor(&0);
+    let alice = s.user(1_000_000 * USDC);
+    s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    s.engine.allocate(&s.tenka.address, &(1_000_000 * USDC));
+    s.tenka.dispatch(&(1_000_000 * USDC));
+    s.tenka
+        .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * TK));
+    s
+}
+
+/// Audit PoC: deposit `d` just before the weekly +0.1% push (visible on
+/// Ethereum first), exit `hold` seconds after it. With no reserve the
+/// attacker's own deposit is the free liquidity it exits with. Returns its
+/// profit: USDC out plus what its remaining shares redeem for, minus `d`.
+fn front_run(s: &System, d: i128, hold: u64) -> i128 {
+    s.at(T_DEPOSIT);
+    let mallory = s.user(d);
+    s.vault.deposit(&d, &mallory, &mallory, &mallory);
+    s.at(T_PUSH);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 1001 / 1000), &T_PUSH);
+    s.at(T_PUSH + hold);
+    let out = s.vault.max_withdraw(&mallory);
+    s.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    let left = s.vault.preview_redeem(&s.vault.balance(&mallory));
+    out + left - d
+}
+
+#[test]
+fn without_unlocking_a_timed_deposit_takes_half_the_step() {
+    // profit = s·T·D/(T+D) = 0.1% × 1M × 1M / 2M = 500 USDC, from Alice
+    let s = fully_invested(0);
+    let profit = front_run(&s, 1_000_000 * USDC, 5);
+    assert!(profit > 499 * USDC && profit <= 500 * USDC, "{profit}");
+}
+
+#[test]
+fn unlocking_leaves_a_timed_deposit_only_what_it_held_through() {
+    let full = 500 * USDC; // s·T·D/(T+D), the profit without unlocking
+    for hold in [5, 3_600, DAY] {
+        let s = fully_invested(WEEK);
+        let profit = front_run(&s, 1_000_000 * USDC, hold);
+        // at most the share of the step released while it held, as any holder
+        let bound = full * hold as i128 / WEEK as i128 + 1;
+        assert!(profit <= bound, "hold {hold}: profit {profit} > {bound}");
+        assert!(profit >= bound - USDC, "hold {hold}: {profit} vs {bound}");
+    }
+}
+
+#[test]
+fn after_unlock_secs_the_full_step_is_in_the_share_price() {
+    let s = fully_invested(WEEK);
+    s.at(T_PUSH);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 1001 / 1000), &T_PUSH);
+    assert_eq!(s.vault.total_assets(), 1_000_000 * USDC);
+    s.at(T_PUSH + WEEK / 2);
+    assert_eq!(s.vault.total_assets(), 1_000_500 * USDC);
+    s.at(T_PUSH + WEEK);
+    assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
+    // the keeper refreshing the same price meanwhile changes nothing
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * 1001 / 1000),
+        &(T_PUSH + WEEK),
+    );
+    assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
+}
+
+#[test]
+fn with_unlocking_a_fall_reaches_the_share_price_at_once() {
+    let s = fully_invested(WEEK);
+    s.at(T_PUSH);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 999 / 1000), &T_PUSH);
+    assert_eq!(s.vault.total_assets(), 999_000 * USDC);
+}
+
+#[test]
+fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
+    // Full review F4: unbooked USDC is outside `total_value` and `available`,
+    // so removing the adapter stranded it.
+    let s = deploy();
+    let alice = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.engine.allocate(&s.tenka.address, &(100 * USDC));
+    s.vault.pause(&s.owner);
+    s.tenka.hold_received(&(40 * USDC));
+    s.vault.unpause(&s.owner);
+    assert!(s.engine.try_remove_adapter(&s.tenka.address).is_err());
+    // released back to idle, the removal returns everything to the vault
+    s.vault.pause(&s.owner);
+    s.tenka.release_unbooked(&(40 * USDC));
+    s.vault.unpause(&s.owner);
+    let before = s.vault.total_assets();
+    s.engine.remove_adapter(&s.tenka.address);
+    assert_eq!(s.usdc.balance(&s.tenka.address), 0);
+    assert_eq!(s.vault.total_assets(), before);
+}
+
+/// +`bp_tenths`/10 % pushed at `t`, released over a week.
+fn rise_at(s: &System, bp_tenths: i128, t: u64) {
+    s.at(t);
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * (1000 + bp_tenths) / 1000),
+        &t,
+    );
+}
+
+#[test]
+fn a_full_exit_during_an_unlock_keeps_the_adapter_value_non_negative() {
+    // Tenth-pass review: the deferred gain is cash on the adapter; taking it
+    // all home left the adapter at minus the deferral.
+    let s = fully_invested(WEEK);
+    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH + 60);
+    let paid = 1_000_000 * USDC * 1004 / 1000;
+    s.mint.mint(&s.operator, &paid);
+    s.tenka.settle_redemption(&(1_000_000 * TK), &paid);
+    let d = s.tenka.deferred();
+    assert!(d > 3_900 * USDC);
+    s.engine.deallocate(&s.tenka.address, &s.tenka.available());
+    assert!(s.tenka.total_value() >= 0);
+    assert!(s.tenka.available() == 0);
+    // released on schedule, it can then come home
+    s.at(T_PUSH + WEEK + 1);
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * 1004 / 1000),
+        &(T_PUSH + WEEK + 1),
+    );
+    assert_eq!(s.tenka.deferred(), 0);
+    s.engine.deallocate(&s.tenka.address, &s.tenka.available());
+    s.engine.remove_adapter(&s.tenka.address);
+}
+
+#[test]
+fn a_fall_after_a_subscription_reaches_the_value_at_once() {
+    // Tenth-pass review: a subscription's negative deferral kept the value
+    // above units × the new price after a fall, bleeding the rest over a week.
+    let s = fully_invested(WEEK);
+    let bob = s.user(1_000_000 * USDC);
+    s.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    s.engine.allocate(&s.tenka.address, &(1_000_000 * USDC));
+    s.tenka.dispatch(&(1_000_000 * USDC));
+    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH + 60);
+    let units = 1_000_000 * TK * 1000 / 1004;
+    s.tenka.confirm_subscription(&(1_000_000 * USDC), &units);
+    s.at(T_PUSH + DAY);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &ONE, &(T_PUSH + DAY));
+    let fair = s.tenka.units() * USDC / TK; // units × 1.000
+    assert!(s.tenka.total_value() <= fair + s.tenka.available() + 1);
+}
+
+#[test]
+fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
+    // Stateful fuzz F-C: after a fall the raw cap held the value down, and the
+    // next rise lifted the cap and released the negative deferral at once.
+    let s = fully_invested(WEEK);
+    let bob = s.user(2_000_000 * USDC);
+    s.vault.deposit(&(2_000_000 * USDC), &bob, &bob, &bob);
+    s.engine.allocate(&s.tenka.address, &(2_000_000 * USDC));
+    s.tenka.dispatch(&(2_000_000 * USDC));
+    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH + 60);
+    let units = 2_000_000 * TK * 1000 / 1004;
+    s.tenka.confirm_subscription(&(2_000_000 * USDC), &units);
+    s.at(T_PUSH + DAY);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
+    assert_eq!(
+        s.tenka.deferred(),
+        0,
+        "a fall voids the subscription deferral"
+    );
+    let before = s.vault.total_assets();
+    s.at(T_PUSH + 2 * DAY);
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * 995 / 1000),
+        &(T_PUSH + 2 * DAY),
+    );
+    let after = s.vault.total_assets();
+    assert!(after - before <= USDC, "{before} -> {after}");
 }
