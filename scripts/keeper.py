@@ -16,9 +16,9 @@ Each round:
 4. Health: simulates `total_assets`; a failure (stale price, missing feed)
    is reported as an alert.
 
-A move larger than the feed's deviation bound is not pushed: the oracle
-would refuse it, and it needs a human (`force_price` by the owner). The
-keeper alerts instead.
+A move larger than the feed's deviation bound halts the feed on-chain (the
+vault freezes, claims still pay) until the owner pauses, books any write-off,
+sets the price with `force_price` and unpauses. The keeper alerts on it.
 
 Signers (stellar-cli keys): `--reporter` pushes prices, `--caller` processes
 the queue (any funded account: `process_redeems` is permissionless).
@@ -69,7 +69,6 @@ class Keeper:
         self.reporter = sh(["stellar", "keys", "address", a.reporter])
         self.caller = a.caller
         self.refresh = a.refresh
-        self.dev_cache = {}
 
     def call(self, source, contract, fn, *args, send=True):
         cmd = ["stellar", "contract", "invoke", "--quiet", "--network", self.net, "--source", source,
@@ -85,13 +84,11 @@ class Keeper:
     def view(self, contract, fn, *args):
         return self.call(self.caller, contract, fn, *args, send=False)
 
-    def max_dev(self, feed):
-        if feed not in self.dev_cache:
-            self.dev_cache[feed] = int(self.view(self.c["oracle"], "feed_config", "--asset", feed)
-                                       ["max_deviation_bps"])
-        return self.dev_cache[feed]
-
     def push(self, feed, name, price, ts):
+        if self.view(self.c["oracle"], "is_halted", "--asset", feed):
+            log("ALERT", f"{name}: feed halted, vault frozen; owner must pause, book any write-off, "
+                         "force_price, unpause")
+            return
         last = self.view(self.c["oracle"], "lastprice", "--asset", feed)
         if last:
             lp, lt = int(last["price"]), int(last["timestamp"])
