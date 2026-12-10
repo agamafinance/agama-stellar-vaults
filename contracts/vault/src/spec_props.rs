@@ -257,7 +257,10 @@ proptest! {
             prop_assert_eq!(w.vault.pending_shares(), shares);
             let req = w.vault.redeem_request(&id).unwrap();
             prop_assert_eq!(req.assets, value);
-            prop_assert_eq!(req.ledger, w.e.ledger().sequence());
+            prop_assert_eq!(
+                req.unlock_ledger,
+                w.e.ledger().sequence() + w.vault.cancel_delay()
+            );
         }
     }
 

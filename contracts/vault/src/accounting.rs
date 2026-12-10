@@ -163,6 +163,9 @@ pub fn queue_shortfall_given(e: &Env, deployed: i128) -> i128 {
 /// Deposits close if every asset has been written off while shares are still
 /// out: a new deposit would be priced at nothing and capture any recovery.
 fn check_deposit(e: &Env, s: &Snapshot) {
+    if storage::deposits_closed(e) {
+        panic_with_error!(e, VaultError::DepositsClosed);
+    }
     if s.impaired() {
         panic_with_error!(e, VaultError::NoAssets);
     }
@@ -333,7 +336,7 @@ fn max_redeem_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
 
 /// 0 while paused, impaired, or when the vault cannot be valued; never reverts.
 fn deposit_limit(e: &Env) -> i128 {
-    if pausable::paused(e) {
+    if pausable::paused(e) || storage::deposits_closed(e) {
         return 0;
     }
     match Snapshot::try_take(e) {

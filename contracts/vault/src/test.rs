@@ -556,8 +556,8 @@ fn deposits_and_exits_leave_a_sep41_trail() {
 }
 
 #[test]
-fn one_call_pays_at_most_forty_requests() {
-    // Mainnet's 16 KiB event limit: each paid request emits two events.
+fn one_call_pays_at_most_max_paid_requests() {
+    // Mainnet's 16 KiB event limit: each paid request emits up to three events.
     let s = setup();
     let mut users = std::vec::Vec::new();
     for _ in 0..45 {
@@ -567,8 +567,9 @@ fn one_call_pays_at_most_forty_requests() {
         users.push(u);
     }
     s.e.cost_estimate().budget().reset_unlimited();
-    assert_eq!(s.vault.process_redeems(&100), 40);
-    assert_eq!(s.vault.process_redeems(&100), 5);
+    let max = crate::queue::MAX_PAID_PER_CALL;
+    assert_eq!(s.vault.process_redeems(&100), max);
+    assert_eq!(s.vault.process_redeems(&100), 45 - max);
 }
 
 #[test]
@@ -583,10 +584,11 @@ fn replacing_the_engine_needs_a_pause() {
 }
 
 #[test]
-fn a_queued_request_does_not_earn_while_it_waits() {
+fn processing_a_capped_request_does_not_move_the_share_price() {
     // Audit case: a holder parked at the head of the queue kept earning while
     // blocking every other exit. Payment is the lower of the value when
-    // requested and the value when processed.
+    // requested and the value when processed; the shares not needed for it
+    // go back to the owner, so processing never moves the share price.
     let s = setup();
     let alice = s.user(100 * USDC);
     let bob = s.user(100 * USDC);
@@ -596,10 +598,21 @@ fn a_queued_request_does_not_earn_while_it_waits() {
     s.vault.request_redeem(&(100 * USDC), &alice);
     s.engine.set_value(&(220 * USDC)); // +10% while she waits
     s.return_capital(150 * USDC);
+    let price = |s: &Setup| s.vault.preview_redeem(&(1_000 * USDC));
+    let before = price(&s);
     assert_eq!(s.vault.process_redeems(&5), 1);
     assert_eq!(s.vault.claimable(&alice), 100 * USDC);
-    // the yield stays with Bob
-    assert!(s.vault.preview_redeem(&(100 * USDC)) >= 119 * USDC);
+    // no jump for anyone to sandwich (full-review F1)
+    let after = price(&s);
+    // (only rounding, in the remaining holders' favour)
+    assert!(
+        after >= before && after - before <= before / 100_000_000,
+        "{before} -> {after}"
+    );
+    // the shares not burned are back with Alice, worth the 10% she was not paid
+    let rest = s.vault.preview_redeem(&s.vault.balance(&alice));
+    assert!((rest - 10 * USDC).abs() <= 2, "{rest}");
+    assert_eq!(s.vault.pending_shares(), 0);
 }
 
 #[test]
@@ -616,4 +629,32 @@ fn the_owner_sets_the_cancel_delay_within_a_day() {
     assert!(s.vault.try_cancel_redeem(&id).is_err());
     s.e.ledger().with_mut(|l| l.sequence_number += 1);
     s.vault.cancel_redeem(&id);
+    // the delay is fixed per request: changing it later neither unlocks nor
+    // locks requests already queued (full review)
+    let id = s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.set_cancel_delay(&0);
+    assert!(s.vault.try_cancel_redeem(&id).is_err());
+    let id2 = s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.cancel_redeem(&id2);
+    s.vault.set_cancel_delay(&100);
+    s.e.ledger().with_mut(|l| l.sequence_number += 12);
+    s.vault.cancel_redeem(&id);
+}
+
+#[test]
+fn closing_deposits_leaves_exits_open() {
+    // Runbook gap: pausing to stop deposits also locked holders in.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 50 * USDC);
+    assert!(s.vault.try_set_deposits_closed(&true).is_ok());
+    assert_eq!(s.vault.max_deposit(&alice), 0);
+    assert_eq!(s.vault.max_mint(&alice), 0);
+    assert!(s.vault.try_deposit(&USDC, &alice, &alice, &alice).is_err());
+    assert!(s.vault.try_mint(&USDC, &alice, &alice, &alice).is_err());
+    s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
+    s.vault.withdraw(&(10 * USDC), &alice, &alice, &alice);
+    s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.set_deposits_closed(&false);
+    s.vault.deposit(&USDC, &alice, &alice, &alice);
 }

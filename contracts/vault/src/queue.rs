@@ -4,10 +4,13 @@
 //! exceeds the USDC on hand queues their shares instead:
 //!
 //! 1. `request` moves the shares into the vault's custody. They stay in the
-//!    supply and keep earning (or losing) like any other share.
+//!    supply, and record their value: they are paid the lower of that and
+//!    their value when processed, so a loss still reaches them but a gain
+//!    stays with the holders who carry the risk.
 //! 2. `process` walks the queue from the head, at most `max` entries per
-//!    call (cancelled ones included). A request is priced at that
-//!    moment, its shares are burned and its USDC is set aside
+//!    call (cancelled ones included). A request is paid at that
+//!    moment (capped at its quote, the unneeded shares going back to the
+//!    owner), its shares are burned and its USDC is set aside
 //!    (`reserved_assets`) and credited to the owner. Processing stops at the
 //!    first request the liquidity cannot cover, so order is strict.
 //! 3. `claim` pays the owner. Reserved USDC is outside `total_assets` and
@@ -32,9 +35,10 @@ use crate::{accounting, storage, AgamaVault, VaultError};
 pub struct RedeemRequest {
     pub owner: Address,
     pub shares: i128,
-    /// Ledger of the request; it cannot be cancelled before
-    /// `ledger + CANCEL_DELAY_LEDGERS`.
-    pub ledger: u32,
+    /// Ledger from which the request can be cancelled: the cancel delay is
+    /// fixed when it is made, so changing the delay never unlocks (or locks)
+    /// requests already queued.
+    pub unlock_ledger: u32,
     /// Value of the shares when requested (floor). Processing pays the lower
     /// of this and their value then: queued shares stop earning, so waiting
     /// at the head of the queue is not free yield, while a loss still
@@ -84,10 +88,11 @@ pub struct Claimed {
 /// positions leave through `redeem` / `withdraw` or the agUSD/USDC pool.
 pub const MIN_REQUEST_ASSETS: i128 = 10_000_000;
 
-/// Most requests one `process_redeems` call pays. Each paid request emits
-/// two events (376 bytes); mainnet allows 16 KiB of events per transaction,
-/// so 43 is the hard ceiling. Callers loop on the return value.
-pub const MAX_PAID_PER_CALL: u32 = 40;
+/// Most requests one `process_redeems` call pays. Each paid request emits up
+/// to three events (burn, refund transfer, `RedeemProcessed`: about 560
+/// bytes); mainnet allows 16 KiB of events per transaction. Callers loop on
+/// the return value.
+pub const MAX_PAID_PER_CALL: u32 = 28;
 
 /// Default for how long a request stays in the queue (about an hour at 5 s
 /// per ledger; the owner sets it within `MAX_CANCEL_DELAY_LEDGERS`): a request/cancel loop would otherwise leave any number of dead
@@ -117,7 +122,10 @@ pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
         &RedeemRequest {
             owner: owner.clone(),
             shares,
-            ledger: e.ledger().sequence(),
+            unlock_ledger: e
+                .ledger()
+                .sequence()
+                .saturating_add(storage::cancel_delay(e)),
             assets: quoted,
         },
     );
@@ -136,7 +144,7 @@ pub fn cancel(e: &Env, id: u64) {
     let r = storage::request(e, id)
         .unwrap_or_else(|| panic_with_error!(e, VaultError::RequestNotFound));
     r.owner.require_auth();
-    if e.ledger().sequence() < r.ledger.saturating_add(storage::cancel_delay(e)) {
+    if e.ledger().sequence() < r.unlock_ledger {
         panic_with_error!(e, VaultError::RequestLocked);
     }
     let vault = e.current_contract_address();
@@ -180,18 +188,32 @@ pub fn process(e: &Env, max: u32) -> u32 {
             done += 1;
             continue;
         };
-        let assets = mul_div_with_rounding(e, r.shares, total + 1, supply + 1, Rounding::Floor)
-            .min(r.assets);
+        let worth = mul_div_with_rounding(e, r.shares, total + 1, supply + 1, Rounding::Floor);
+        let assets = worth.min(r.assets);
         if assets > liquid {
             break;
         }
-        supply -= r.shares;
+        // Capped at the quote: burn only the shares the payment is worth
+        // (rounded up, in the vault's favour) and hand the rest back, so
+        // processing never moves the share price (a jump anyone could
+        // sandwich around a permissionless `process_redeems`).
+        let burned = if assets < worth {
+            mul_div_with_rounding(e, assets, supply + 1, total + 1, Rounding::Ceil).min(r.shares)
+        } else {
+            r.shares
+        };
+        let refund = r.shares - burned;
+        supply -= burned;
         total -= assets;
         liquid -= assets;
         // Burn the escrowed shares and set their USDC aside for the owner.
-        Base::update(e, Some(&vault), None, r.shares);
-        decrease_total_supply(e, r.shares);
-        emit_burn(e, &vault, r.shares);
+        Base::update(e, Some(&vault), None, burned);
+        decrease_total_supply(e, burned);
+        emit_burn(e, &vault, burned);
+        if refund > 0 {
+            Base::update(e, Some(&vault), Some(&r.owner), refund);
+            emit_transfer(e, &vault, &r.owner, None, refund);
+        }
         storage::set_pending_shares(e, storage::pending_shares(e) - r.shares);
         storage::set_reserved_assets(e, storage::reserved_assets(e) + assets);
         storage::set_claimable(e, &r.owner, storage::claimable(e, &r.owner) + assets);
@@ -200,7 +222,7 @@ pub fn process(e: &Env, max: u32) -> u32 {
         RedeemProcessed {
             owner: r.owner,
             id: head,
-            shares: r.shares,
+            shares: burned,
             assets,
         }
         .publish(e);

@@ -20,6 +20,7 @@ pub enum DataKey {
     /// Shares in custody for pending requests.
     PendingShares,
     CancelDelay,
+    DepositsClosed,
     /// USDC owed to processed requests.
     ReservedAssets,
     Request(u64),
@@ -48,6 +49,20 @@ pub fn engine(e: &Env) -> Option<Address> {
 pub fn set_engine(e: &Env, engine: &Address) {
     e.storage().instance().set(&DataKey::Engine, engine);
     bump_instance(e);
+}
+
+/// Deposits closed by the owner while exits stay open (wind-down, migration).
+pub fn deposits_closed(e: &Env) -> bool {
+    e.storage()
+        .instance()
+        .get(&DataKey::DepositsClosed)
+        .unwrap_or(false)
+}
+
+pub fn set_deposits_closed(e: &Env, closed: bool) {
+    e.storage()
+        .instance()
+        .set(&DataKey::DepositsClosed, &closed);
 }
 
 /// Ledgers a queued request waits before it can be cancelled.
