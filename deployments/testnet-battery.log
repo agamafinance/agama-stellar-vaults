@@ -1,118 +1,123 @@
-00:34:17 == phase 0: accounts
-00:35:56    12 users funded
-00:35:56 == phase 1: prices (tkUSD relayed from Tenka Sepolia)
-00:35:56    Tenka Sepolia convertToAssets(1e6) -> tkUSD price 1.0000000
-00:35:56   ok   Tenka Sepolia share price readable
-00:36:01    Etherfuse mainnet oracle: CETES 0.0604161 USD, 61s old
-00:36:01   ok   Etherfuse SEP-40 CETES price readable and fresh
-00:36:06   ok   SEP-40 lastprice returns the relayed tkUSD price
-00:36:07   ok   reporter cannot move tkUSD by 100%
-00:36:07   ok   non-reporter cannot push a price
-00:36:07 == phase 2: seed deposit and user deposits
-00:36:21   ok   agv-user-0 deposit 257 USDC -> 2570000000 agUSD = preview
-00:36:25   ok   agv-user-1 deposit 4176 USDC -> 41760000000 agUSD = preview
-00:36:32   ok   agv-user-2 deposit 129 USDC -> 1290000000 agUSD = preview
-00:36:41   ok   agv-user-3 deposit 173 USDC -> 1730000000 agUSD = preview
-00:36:45   ok   agv-user-4 deposit 724 USDC -> 7240000000 agUSD = preview
-00:36:52   ok   agv-user-5 deposit 242 USDC -> 2420000000 agUSD = preview
-00:37:01   ok   agv-user-6 deposit 448 USDC -> 4480000000 agUSD = preview
-00:37:14   ok   agv-user-7 deposit 592 USDC -> 5920000000 agUSD = preview
-00:37:21   ok   agv-user-8 deposit 1991 USDC -> 19910000000 agUSD = preview
-00:37:25   ok   agv-user-9 deposit 112 USDC -> 1120000000 agUSD = preview
-00:37:32   ok   agv-user-10 deposit 2277 USDC -> 22770000000 agUSD = preview
-00:37:41   ok   agv-user-11 deposit 1758 USDC -> 17580000000 agUSD = preview
-00:37:41   ok   total assets = deposits + seed
-00:37:43   ok   deposit above balance fails
-00:37:44   ok   [deposits] total_assets 128800000000 = liquid 128800000000 + deployed 0
-00:37:53   ok   [deposits] reserved 0 = sum of claimable 0
-00:37:54   ok   [deposits] pending shares 0 = vault custody 0
-00:37:54   ok   [deposits] vault USDC 128800000000 = liquid + reserved
-00:38:04   ok   [deposits] supply 128800000000 = sum of balances 128800000000
-00:38:04 == phase 3: allocation (caps, floor) and CETES purchase
-00:38:05   ok   non-curator cannot allocate
-00:38:05   ok   bonds cap 50% enforced
-00:38:21   ok   CETES purchase 5% short of the oracle price refused
-00:38:28   ok   adapter holds 63956.46 CETES on-chain
-00:38:29   ok   CETES position value 38639999999 ~ 38640000000
-00:38:29   ok   10% reserve floor enforced
-00:38:36   ok   vault.release refuses anyone but the engine
-00:38:37   ok   [allocated] total_assets 128799999999 = liquid 19320000000 + deployed 109479999999
-00:38:46   ok   [allocated] reserved 0 = sum of claimable 0
-00:38:47   ok   [allocated] pending shares 0 = vault custody 0
-00:38:47   ok   [allocated] vault USDC 19320000000 = liquid + reserved
-00:38:57   ok   [allocated] supply 128800000000 = sum of balances 128800000000
-00:38:57 == phase 4: Tenka cycle (operator)
-00:38:58   ok   non-operator cannot dispatch
-00:39:01   ok   USDC in transit to Ethereum
-00:39:01   ok   fill 10% off the oracle price refused
-00:39:08   ok   Tenka position value 70840000000 ~ 70840000000
-00:39:09   ok   [tenka subscribed] total_assets 128799999999 = liquid 19320000000 + deployed 109479999999
-00:39:18   ok   [tenka subscribed] reserved 0 = sum of claimable 0
-00:39:19   ok   [tenka subscribed] pending shares 0 = vault custody 0
-00:39:19   ok   [tenka subscribed] vault USDC 19320000000 = liquid + reserved
-00:39:29   ok   [tenka subscribed] supply 128800000000 = sum of balances 128800000000
-00:39:29 == phase 5: yield
-00:39:43   ok   agUSD price rose 9999999 -> 10019499
-00:39:44   ok   [yield] total_assets 129051149702 = liquid 19320000000 + deployed 109731149702
-00:39:53   ok   [yield] reserved 0 = sum of claimable 0
-00:39:54   ok   [yield] pending shares 0 = vault custody 0
-00:39:54   ok   [yield] vault USDC 19320000000 = liquid + reserved
-00:40:04   ok   [yield] supply 128800000000 = sum of balances 128800000000
-00:40:04 == phase 6: sync exits within liquidity
-00:40:14   ok   agv-user-1 withdrew 50000000 synchronously
-00:40:24   ok   max_withdraw <= liquidity
-00:40:25   ok   withdraw above liquidity fails
-00:40:27   ok   cannot redeem someone else's shares
-00:40:28   ok   [sync exits] total_assets 129001149702 = liquid 19270000000 + deployed 109731149702
-00:40:37   ok   [sync exits] reserved 0 = sum of claimable 0
-00:40:38   ok   [sync exits] pending shares 0 = vault custody 0
-00:40:38   ok   [sync exits] vault USDC 19270000000 = liquid + reserved
-00:40:48   ok   [sync exits] supply 128750097306 = sum of balances 128750097306
-00:40:48 == phase 7: queue (big exits)
-00:41:15    queued [('agv-user-1', 0), ('agv-user-10', 1), ('agv-user-8', 2), ('agv-user-11', 3)]
-00:41:16   ok   queue owed more than liquidity: sync exits closed
-00:41:17   ok   no allocation while the queue is not covered
-00:41:18   ok   only the owner cancels
-00:41:22   ok   agv-user-11 cancel returned the shares
-00:41:31    processed before unwinding: 0
-00:41:32   ok   [queued] total_assets 129001149702 = liquid 19270000000 + deployed 109731149702
-00:41:41   ok   [queued] reserved 0 = sum of claimable 0
-00:41:42   ok   [queued] pending shares 101970097306 = vault custody 101970097306
-00:41:42   ok   [queued] vault USDC 19270000000 = liquid + reserved
-00:41:51   ok   [queued] supply 128750097306 = sum of balances 128750097306
-00:41:51 == phase 8: unwind (bonds on-chain, Tenka via operator) and process
-00:42:12   ok   CETES sold and USDC returned to the vault
-00:42:26   ok   processed 5 queued redemptions
-00:42:28   ok   [processed] total_assets 26832218860 = liquid 12621714860 + deployed 14210504000
-00:42:37   ok   [processed] reserved 102168930842 = sum of claimable 102168930842
-00:42:38   ok   [processed] pending shares 0 = vault custody 0
-00:42:38   ok   [processed] vault USDC 114790645702 = liquid + reserved
-00:42:48   ok   [processed] supply 26780000000 = sum of balances 26780000000
-00:42:57   ok   agv-user-1 claimed 4179.1429 USDC
-00:42:57    agv-user-1: deposited 4176.00, got 4179.1429 (+3.1429)
-00:43:06   ok   agv-user-10 claimed 2281.4400 USDC
-00:43:06    agv-user-10: deposited 2277.00, got 2281.4400 (+4.4400)
-00:43:11   ok   agv-user-8 claimed 1994.8823 USDC
-00:43:11    agv-user-8: deposited 1991.00, got 1994.8823 (+3.8823)
-00:43:16   ok   agv-user-11 claimed 1761.4280 USDC
-00:43:16    agv-user-11: deposited 1758.00, got 1761.4280 (+3.4280)
-00:43:16   ok   queued holders paid
-00:43:17   ok   [claimed] total_assets 26832218860 = liquid 12621714860 + deployed 14210504000
-00:43:27   ok   [claimed] reserved 0 = sum of claimable 0
-00:43:27   ok   [claimed] pending shares 0 = vault custody 0
-00:43:28   ok   [claimed] vault USDC 12621714860 = liquid + reserved
-00:43:37   ok   [claimed] supply 26780000000 = sum of balances 26780000000
-00:43:37 == phase 9: pause
-00:43:42   ok   paused: max_deposit = 0
-00:43:43   ok   paused: deposit fails
-00:43:44   ok   only owner pauses
-00:43:56   ok   unpaused: deposit works
-00:43:56 == phase 10: stale price freezes valuation
-00:44:10   ok   stale tkUSD price: deposit refused
-00:44:26   ok   limits restored: deposit works
-00:44:27   ok   [final] total_assets 26852218860 = liquid 12641714860 + deployed 14210504000
-00:44:38   ok   [final] reserved 0 = sum of claimable 0
-00:44:39   ok   [final] pending shares 0 = vault custody 0
-00:44:40   ok   [final] vault USDC 12641714860 = liquid + reserved
-00:44:50   ok   [final] supply 26799961076 = sum of balances 26799961076
-00:44:50 == done: 97 passed, 0 failed
+10:55:23 == phase 0: accounts
+10:56:51    12 users funded
+10:56:51 == phase 1: prices (tkUSD relayed from Tenka Sepolia)
+10:56:51    Tenka Sepolia convertToAssets(1e6) -> tkUSD price 1.0000000
+10:56:51   ok   Tenka Sepolia share price readable
+10:56:52   ok   a reporter cannot open a feed
+10:57:03    Etherfuse mainnet oracle: CETES 0.0604035 USD, 123s old
+10:57:03   ok   Etherfuse SEP-40 CETES price readable and fresh
+10:57:12   ok   SEP-40 lastprice returns the relayed tkUSD price
+10:57:17   ok   a +100% push halts the tkUSD feed
+10:57:17   ok   a halted feed reads no price
+10:57:18   ok   a reporter cannot resume a halted feed
+10:57:22   ok   the owner resumes it
+10:57:23   ok   non-reporter cannot push a price
+10:57:23 == phase 2: seed deposit and user deposits
+10:57:36   ok   agv-user-0 deposit 495 USDC -> 4950000000 agUSD = preview
+10:57:46   ok   agv-user-1 deposit 8333 USDC -> 83330000000 agUSD = preview
+10:57:51   ok   agv-user-2 deposit 239 USDC -> 2390000000 agUSD = preview
+10:57:56   ok   agv-user-3 deposit 327 USDC -> 3270000000 agUSD = preview
+10:58:01   ok   agv-user-4 deposit 724 USDC -> 7240000000 agUSD = preview
+10:58:06   ok   agv-user-5 deposit 242 USDC -> 2420000000 agUSD = preview
+10:58:11   ok   agv-user-6 deposit 234 USDC -> 2340000000 agUSD = preview
+10:58:17   ok   agv-user-7 deposit 1164 USDC -> 11640000000 agUSD = preview
+10:58:26   ok   agv-user-8 deposit 3963 USDC -> 39630000000 agUSD = preview
+10:58:36   ok   agv-user-9 deposit 205 USDC -> 2050000000 agUSD = preview
+10:58:42   ok   agv-user-10 deposit 4534 USDC -> 45340000000 agUSD = preview
+10:58:51   ok   agv-user-11 deposit 3497 USDC -> 34970000000 agUSD = preview
+10:58:52   ok   total assets = deposits + seed
+10:58:53   ok   deposit above balance fails
+10:58:54   ok   [deposits] total_assets 239580000000 = liquid 239580000000 + deployed 0
+10:59:11   ok   [deposits] reserved 0 = sum of claimable 0
+10:59:11   ok   [deposits] pending shares 0 = vault custody 0
+10:59:12   ok   [deposits] vault USDC 239580000000 = liquid + reserved
+10:59:22   ok   [deposits] supply 239580000000 = sum of balances 239580000000
+10:59:22 == phase 3: allocation (caps, floor) and CETES purchase
+10:59:23   ok   non-curator cannot allocate
+10:59:23   ok   bonds cap 50% enforced
+10:59:38   ok   CETES purchase 5% short of the oracle price refused
+10:59:41   ok   adapter holds 118989.79 CETES on-chain
+10:59:41   ok   CETES position value 71873999999 ~ 71874000000
+10:59:42   ok   10% reserve floor enforced
+10:59:46   ok   vault.release refuses anyone but the engine
+10:59:47   ok   [allocated] total_assets 239579999999 = liquid 35937000000 + deployed 203642999999
+10:59:57   ok   [allocated] reserved 0 = sum of claimable 0
+10:59:57   ok   [allocated] pending shares 0 = vault custody 0
+10:59:58   ok   [allocated] vault USDC 35937000000 = liquid + reserved
+11:00:07   ok   [allocated] supply 239580000000 = sum of balances 239580000000
+11:00:07 == phase 4: Tenka cycle (operator)
+11:00:08   ok   non-operator cannot dispatch
+11:00:19   ok   USDC in transit to Ethereum
+11:00:20   ok   fill 10% off the oracle price refused
+11:00:27   ok   Tenka position value 131769000000 ~ 131769000000
+11:00:29   ok   [tenka subscribed] total_assets 239579999999 = liquid 35937000000 + deployed 203642999999
+11:00:38   ok   [tenka subscribed] reserved 0 = sum of claimable 0
+11:00:39   ok   [tenka subscribed] pending shares 0 = vault custody 0
+11:00:39   ok   [tenka subscribed] vault USDC 35937000000 = liquid + reserved
+11:00:49   ok   [tenka subscribed] supply 239580000000 = sum of balances 239580000000
+11:00:49 == phase 5: yield
+11:01:02   ok   agUSD price rose 9999999 -> 10019499
+11:01:03   ok   [yield] total_assets 240047176835 = liquid 35937000000 + deployed 204110176835
+11:01:13   ok   [yield] reserved 0 = sum of claimable 0
+11:01:13   ok   [yield] pending shares 0 = vault custody 0
+11:01:14   ok   [yield] vault USDC 35937000000 = liquid + reserved
+11:01:23   ok   [yield] supply 239580000000 = sum of balances 239580000000
+11:01:23 == phase 6: sync exits within liquidity
+11:01:33   ok   agv-user-1 withdrew 50000000 synchronously
+11:01:44   ok   max_withdraw <= liquidity
+11:01:45   ok   withdraw above liquidity fails
+11:01:47   ok   cannot redeem someone else's shares
+11:01:48   ok   [sync exits] total_assets 239997176835 = liquid 35887000000 + deployed 204110176835
+11:01:57   ok   [sync exits] reserved 0 = sum of claimable 0
+11:01:58   ok   [sync exits] pending shares 0 = vault custody 0
+11:01:58   ok   [sync exits] vault USDC 35887000000 = liquid + reserved
+11:02:08   ok   [sync exits] supply 239530097309 = sum of balances 239530097309
+11:02:08 == phase 7: queue (big exits)
+11:02:09   ok   a request under 1 USDC that is not the whole position is refused
+11:02:42    queued [('agv-user-1', 0), ('agv-user-10', 1), ('agv-user-8', 2), ('agv-user-11', 3)]
+11:02:43   ok   queue owed more than liquidity: sync exits closed
+11:02:43   ok   no allocation while the queue is not covered
+11:02:44   ok   only the owner cancels
+11:02:51   ok   agv-user-11 cancel returned the shares
+11:03:03    processed before unwinding: 0
+11:03:04   ok   [queued] total_assets 239997176835 = liquid 35887000000 + deployed 204110176835
+11:03:14   ok   [queued] reserved 0 = sum of claimable 0
+11:03:14   ok   [queued] pending shares 203220097309 = vault custody 203220097309
+11:03:15   ok   [queued] vault USDC 35887000000 = liquid + reserved
+11:03:25   ok   [queued] supply 239530097309 = sum of balances 239530097309
+11:03:25 == phase 8: unwind (bonds on-chain, Tenka via operator) and process
+11:03:48   ok   CETES sold and USDC returned to the vault
+11:04:01   ok   processed 5 queued redemptions
+11:04:02   ok   [processed] total_assets 36380803870 = liquid 9947942470 + deployed 26432861400
+11:04:12   ok   [processed] reserved 203616372965 = sum of claimable 203616372965
+11:04:12   ok   [processed] pending shares 0 = vault custody 0
+11:04:13   ok   [processed] vault USDC 213564315435 = liquid + reserved
+11:04:22   ok   [processed] supply 36310000000 = sum of balances 36310000000
+11:04:32   ok   agv-user-1 claimed 8344.2492 USDC
+11:04:32    agv-user-1: deposited 8333.00, got 8344.2492 (+11.2492)
+11:04:37   ok   agv-user-10 claimed 4542.8412 USDC
+11:04:37    agv-user-10: deposited 4534.00, got 4542.8412 (+8.8412)
+11:04:47   ok   agv-user-8 claimed 3970.7278 USDC
+11:04:47    agv-user-8: deposited 3963.00, got 3970.7278 (+7.7278)
+11:04:52   ok   agv-user-11 claimed 3503.8191 USDC
+11:04:52    agv-user-11: deposited 3497.00, got 3503.8191 (+6.8191)
+11:04:52   ok   queued holders paid
+11:04:53   ok   [claimed] total_assets 36380803870 = liquid 9947942470 + deployed 26432861400
+11:05:03   ok   [claimed] reserved 0 = sum of claimable 0
+11:05:03   ok   [claimed] pending shares 0 = vault custody 0
+11:05:04   ok   [claimed] vault USDC 9947942470 = liquid + reserved
+11:05:13   ok   [claimed] supply 36310000000 = sum of balances 36310000000
+11:05:13 == phase 9: pause
+11:05:18   ok   paused: max_deposit = 0
+11:05:19   ok   paused: deposit fails
+11:05:20   ok   only owner pauses
+11:05:32   ok   unpaused: deposit works
+11:05:32 == phase 10: stale price freezes valuation
+11:05:46   ok   stale tkUSD price: deposit refused
+11:05:56   ok   limits restored: deposit works
+11:05:57   ok   [final] total_assets 36400803870 = liquid 9967942470 + deployed 26432861400
+11:06:07   ok   [final] reserved 0 = sum of claimable 0
+11:06:08   ok   [final] pending shares 0 = vault custody 0
+11:06:08   ok   [final] vault USDC 9967942470 = liquid + reserved
+11:06:18   ok   [final] supply 36329961076 = sum of balances 36329961076
+11:06:18 == done: 102 passed, 0 failed
