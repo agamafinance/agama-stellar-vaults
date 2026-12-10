@@ -91,9 +91,30 @@ idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶
                                      settle_redemption (no bridge)
 ```
 
-`total_value = idle + in_transit + units × price(TKUSD)`, price from the SEP-40 oracle, refused if older than
-`max_age` (14 days: Tenka treats a NAV as stale after one missed week). Every fill the operator reports is
-checked against the oracle price within `max_slippage_bps`.
+`total_value = idle + in_transit + units × unlocked_price(TKUSD)`, read from the Agama oracle (see below) and
+refused if older than `max_age` (14 days: Tenka treats a NAV as stale after one missed week). The unlocked price
+releases each weekly NAV rise over the feed's `unlock_secs` (7 days on testnet) and applies falls at once, so the
+share price never jumps on a step that is public on Ethereum before it is relayed: a deposit timed just before the
+push and an exit just after earn only the part of the step released in between, like any other holder. Without
+it, the timed deposit took `s·T·D/(T+D)` of the step (`D` the deposit, `T` the vault, `s` the step), risk-free at
+a 0% reserve because the deposit itself is the liquidity it exits with
+(`tests/integration`: `unlocking_leaves_a_timed_deposit_only_what_it_held_through`).
+
+Every fill the operator reports is checked against the **raw** oracle price (`lastprice`, the one real trades
+happen at) within `max_slippage_bps` (100 deployed). On top of the band, what fills lose against that price is
+summed in a 7-day window: a subscription loses `max(0, usdc - fair(units))`, a redemption (`settle_redemption`,
+`receive_redemption` when booked, `book_received`) `max(0, fair(units) - usdc)`. A fill is refused
+(`LossBudgetExceeded`) when the window's loss plus its own would pass `loss_budget_bps` of the adapter's
+`total_value` (owner-set with `LossBudgetSet`, default 10 = 0.1% a week, at most 100). Gains are not netted
+against losses. The window opens at the first fill after the previous one expired, so across a boundary up to
+twice the budget can be lost within 7 days. Without the budget, ten redeem/subscribe cycles at the edge of a 1%
+band cut a 1M vault by 18%. `RedemptionReceived` carries the SHA-256 of the CCTP message, so each booking can be
+matched to its burn on Ethereum.
+
+Fills during an unlock move the share price by the part of the step still locked on the units they move: a
+redemption at the raw price books USDC above the units' unlocked value (a small rise), a subscription books
+units below the USDC paid (a small dip). Both are bounded by `s × fill × locked fraction`, about 0.1% of the fill
+at most.
 
 ## Oracle
 
@@ -104,6 +125,25 @@ adapters can read this contract or Reflector through the same client. Reporters 
 every read returns `None`, the vault freezes (claims still pay), and only the owner's `force_price` resumes it
 and resets the anchors. Timestamps strictly increase and cannot be in
 the future. Freshness is checked by each consumer.
+
+Profit unlocking. Each feed's config has `unlock_secs` (set in `add_feed`, changed with `set_unlock_secs`, both
+owner only, evented as `FeedConfigSet`, at most 30 days; 0 = no smoothing). The oracle keeps one more storage
+entry per feed, its unlock state `(base, target, start, secs)`, updated on every recorded price `p` at ledger
+time `t`:
+
+- `cur = unlocked(t)` under the previous state;
+- `p == target` (a refresh of the same price): unchanged, so a keeper re-pushing it does not restart the unlock;
+- `p >= cur`: `base = cur, target = p, start = t`, the rise is released linearly from where it was, with no jump
+  even mid-unlock;
+- `p < cur`: `base = target = p`, a fall applies at once;
+- `force_price`: `base = target = p` (owner repricing applies at once).
+
+`unlocked(t) = base + (target - base) × min(1, (t - start) / secs)`, rounded down. `unlocked_price(asset)`
+(interface `UnlockedPrice` in `agama-interfaces`) returns `min(lastprice, unlocked(now))` with `lastprice`'s
+timestamp, so consumers' `max_age` still applies, and `None` exactly when `lastprice` is (halted, unknown feed, no
+price). `set_unlock_secs` continues a running unlock from the price released so far, over the new time from now.
+The SEP-40 reads (`lastprice`, `price`, `prices`) stay raw, and the deviation bound and halt work on raw pushes as
+before. A valuation reads one storage entry more than `lastprice` (the unlock state); a push writes one more.
 
 ## Roles
 

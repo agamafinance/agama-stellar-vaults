@@ -22,11 +22,18 @@
 //!
 //! Freshness is the consumer's decision: every price carries its timestamp
 //! and each adapter enforces its own maximum age.
+//!
+//! Profit unlocking: tkUSD's NAV steps up once a week and the step is public
+//! on Ethereum before it is relayed here, so a valuation that took it at once
+//! could be front-run (deposit before the push, exit after). Each feed has an
+//! `unlock_secs`: [`UnlockedPrice::unlocked_price`] releases every rise
+//! linearly over that time and applies falls at once. The SEP-40 reads stay
+//! raw: fills, which compare against real trades, use them.
 
 #[cfg(test)]
 mod test;
 
-use agama_interfaces::{Asset, PriceData, Sep40Oracle, BPS};
+use agama_interfaces::{Asset, PriceData, Sep40Oracle, UnlockedPrice, BPS};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
     Env, Vec,
@@ -39,6 +46,8 @@ const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 const TTL_EXTEND_TO: u32 = 60 * DAY_IN_LEDGERS;
 /// Records kept per feed for `price` / `prices`.
 pub const HISTORY: u32 = 32;
+/// Longest unlock the owner can set: 30 days.
+pub const MAX_UNLOCK_SECS: u64 = 30 * 86_400;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -60,6 +69,8 @@ pub enum OracleError {
     NoAnchor = 4008,
     /// The feed is halted; only the owner's `force_price` resumes it.
     FeedIsHalted = 4009,
+    /// `unlock_secs` above `MAX_UNLOCK_SECS`.
+    InvalidUnlock = 4011,
 }
 
 #[contracttype]
@@ -68,6 +79,33 @@ pub struct FeedConfig {
     /// Largest move a reporter can push, in basis points of the last price.
     /// `0` disables the bound (deterministic feeds).
     pub max_deviation_bps: u32,
+    /// Time over which a rise is released by `unlocked_price`, in seconds.
+    /// `0` releases it at once (no smoothing).
+    pub unlock_secs: u64,
+}
+
+/// Unlock state of a feed: `unlocked_price` moves linearly from `base` to
+/// `target` between `start` and `start + secs` (ledger time). `target` is
+/// always the last recorded price.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unlock {
+    pub base: i128,
+    pub target: i128,
+    pub start: u64,
+    /// The feed's `unlock_secs` when this unlock began.
+    pub secs: u64,
+}
+
+impl Unlock {
+    /// The released price at `now`, rounded down.
+    pub fn at(&self, now: u64) -> i128 {
+        let elapsed = now.saturating_sub(self.start);
+        if self.secs == 0 || elapsed >= self.secs || self.target <= self.base {
+            return self.target;
+        }
+        self.base + (self.target - self.base) * elapsed as i128 / self.secs as i128
+    }
 }
 
 #[contracttype]
@@ -94,6 +132,8 @@ enum DataKey {
     /// missing until the owner sets a price, so nothing is priced at a value
     /// the market has already left.
     Halted(Asset),
+    /// The feed's [`Unlock`] state, read by `unlocked_price`.
+    Unlock(Asset),
 }
 
 #[contractevent]
@@ -112,6 +152,7 @@ pub struct FeedConfigSet {
     #[topic]
     pub asset: Asset,
     pub max_deviation_bps: u32,
+    pub unlock_secs: u64,
 }
 
 #[contractevent]
@@ -234,8 +275,69 @@ fn anchors(e: &Env, asset: &Asset, prev: &PriceData) -> (i128, i128) {
     }
 }
 
+fn store_feed(e: &Env, asset: &Asset, cfg: &FeedConfig) {
+    let key = DataKey::Feed(asset.clone());
+    let p = e.storage().persistent();
+    p.set(&key, cfg);
+    p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    FeedConfigSet {
+        asset: asset.clone(),
+        max_deviation_bps: cfg.max_deviation_bps,
+        unlock_secs: cfg.unlock_secs,
+    }
+    .publish(e);
+}
+
 fn within_bound(price: i128, anchor: i128, bps: u32) -> bool {
     (price - anchor).abs() * BPS <= anchor * bps as i128
+}
+
+fn unlock_state(e: &Env, asset: &Asset) -> Option<Unlock> {
+    e.storage()
+        .persistent()
+        .get(&DataKey::Unlock(asset.clone()))
+}
+
+fn set_unlock_state(e: &Env, asset: &Asset, u: &Unlock) {
+    let key = DataKey::Unlock(asset.clone());
+    let p = e.storage().persistent();
+    p.set(&key, u);
+    p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Updates the unlock state for a recorded `price`. A rise from the price
+/// released so far starts a new unlock from there (no jump, even mid-unlock);
+/// a fall applies at once; a forced price resets it. Re-pushing the current
+/// target leaves the unlock running: a keeper refreshing an unchanged price
+/// would otherwise restart it every round and never finish it.
+fn record_unlock(e: &Env, asset: &Asset, price: i128, forced: bool, secs: u64) {
+    let now = e.ledger().timestamp();
+    let next = match unlock_state(e, asset) {
+        Some(u) if !forced => {
+            let cur = u.at(now);
+            if price == u.target {
+                e.storage().persistent().extend_ttl(
+                    &DataKey::Unlock(asset.clone()),
+                    TTL_THRESHOLD,
+                    TTL_EXTEND_TO,
+                );
+                return;
+            }
+            Unlock {
+                base: if price >= cur { cur } else { price },
+                target: price,
+                start: now,
+                secs,
+            }
+        }
+        _ => Unlock {
+            base: price,
+            target: price,
+            start: now,
+            secs,
+        },
+    };
+    set_unlock_state(e, asset, &next);
 }
 
 fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
@@ -303,6 +405,7 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
     p.extend_ttl(&rec_key, TTL_THRESHOLD, TTL_EXTEND_TO);
     p.extend_ttl(&count_key, TTL_THRESHOLD, TTL_EXTEND_TO);
     p.extend_ttl(&DataKey::Feed(asset.clone()), TTL_THRESHOLD, TTL_EXTEND_TO);
+    record_unlock(e, asset, price, forced, cfg.unlock_secs);
     bump(e);
     PriceUpdated {
         asset: asset.clone(),
@@ -330,15 +433,24 @@ impl AgamaOracle {
         i.set(&DataKey::Assets, &Vec::<Asset>::new(e));
     }
 
+    /// Opens a feed. `unlock_secs` is the time over which `unlocked_price`
+    /// releases a rise (`0`: at once), at most `MAX_UNLOCK_SECS`.
     #[only_owner]
-    pub fn add_feed(e: &Env, asset: Asset, max_deviation_bps: u32) {
+    pub fn add_feed(e: &Env, asset: Asset, max_deviation_bps: u32, unlock_secs: u64) {
         let key = DataKey::Feed(asset.clone());
         if e.storage().persistent().has(&key) {
             panic_with_error!(e, OracleError::FeedExists);
         }
-        e.storage()
-            .persistent()
-            .set(&key, &FeedConfig { max_deviation_bps });
+        if unlock_secs > MAX_UNLOCK_SECS {
+            panic_with_error!(e, OracleError::InvalidUnlock);
+        }
+        e.storage().persistent().set(
+            &key,
+            &FeedConfig {
+                max_deviation_bps,
+                unlock_secs,
+            },
+        );
         e.storage()
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
@@ -349,25 +461,46 @@ impl AgamaOracle {
         FeedConfigSet {
             asset,
             max_deviation_bps,
+            unlock_secs,
         }
         .publish(e);
     }
 
     #[only_owner]
     pub fn set_max_deviation(e: &Env, asset: Asset, max_deviation_bps: u32) {
-        feed(e, &asset);
-        let key = DataKey::Feed(asset.clone());
-        e.storage()
-            .persistent()
-            .set(&key, &FeedConfig { max_deviation_bps });
-        e.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        FeedConfigSet {
-            asset,
-            max_deviation_bps,
+        let mut cfg = feed(e, &asset);
+        cfg.max_deviation_bps = max_deviation_bps;
+        store_feed(e, &asset, &cfg);
+    }
+
+    /// Sets the feed's unlock time. A rise being released continues from the
+    /// price released so far, over the new time from now (`0`: at once).
+    #[only_owner]
+    pub fn set_unlock_secs(e: &Env, asset: Asset, unlock_secs: u64) {
+        if unlock_secs > MAX_UNLOCK_SECS {
+            panic_with_error!(e, OracleError::InvalidUnlock);
         }
-        .publish(e);
+        let mut cfg = feed(e, &asset);
+        cfg.unlock_secs = unlock_secs;
+        if let Some(u) = unlock_state(e, &asset) {
+            let now = e.ledger().timestamp();
+            set_unlock_state(
+                e,
+                &asset,
+                &Unlock {
+                    base: u.at(now),
+                    target: u.target,
+                    start: now,
+                    secs: unlock_secs,
+                },
+            );
+        }
+        store_feed(e, &asset, &cfg);
+    }
+
+    /// The feed's current unlock state (`None` before its first price).
+    pub fn unlock_state(e: &Env, asset: Asset) -> Option<Unlock> {
+        unlock_state(e, &asset)
     }
 
     pub fn feed_config(e: &Env, asset: Asset) -> FeedConfig {
@@ -475,6 +608,28 @@ impl Sep40Oracle for AgamaOracle {
             return None;
         }
         last(&e, &asset)
+    }
+}
+
+#[contractimpl]
+impl UnlockedPrice for AgamaOracle {
+    /// The last price with its latest rise released linearly over the feed's
+    /// `unlock_secs`: `min(lastprice, unlocked(now))`, with `lastprice`'s
+    /// timestamp so consumers' `max_age` still applies. `None` exactly when
+    /// `lastprice` is (halted, unknown feed, no price yet).
+    fn unlocked_price(e: Env, asset: Asset) -> Option<PriceData> {
+        if halted(&e, &asset) {
+            return None;
+        }
+        let raw = last(&e, &asset)?;
+        let price = match unlock_state(&e, &asset) {
+            Some(u) => raw.price.min(u.at(e.ledger().timestamp())),
+            None => raw.price,
+        };
+        Some(PriceData {
+            price,
+            timestamp: raw.timestamp,
+        })
     }
 }
 

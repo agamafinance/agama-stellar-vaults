@@ -16,6 +16,11 @@ staging Master Vault (`convertToAssets(1e6)`), the value the production
 reporter will relay. The operator's side of the Tenka cycle (bridging,
 subscribing, redeeming on Ethereum) is stood in by test USDC.
 
+The TKUSD feed releases price rises over `unlock_secs` (deploy default 7
+days, env TKUSD_UNLOCK_SECS to check another value): the yield phase checks
+the rise is not in the share price at once, then the owner sets the unlock to
+0 so the rest of the battery reads settled prices, and restores it at the end.
+
 Every phase ends with the protocol invariants (docs/SECURITY.md). Expected
 failures (access control, caps, floor, deviation, staleness, pause,
 write-offs while unpaused) are asserted to fail, with the contract error
@@ -24,6 +29,7 @@ code where one applies. Exit code 0 means every check passed.
 
 import argparse
 import json
+import os
 import random
 import subprocess
 import sys
@@ -42,6 +48,7 @@ C = D["contracts"]
 VAULT, ENGINE, ORACLE = C["vault"], C["allocationEngine"], C["oracle"]
 TENKA = C["privateCreditAdapter"]
 TKUSD = '{"Other":"TKUSD"}'
+UNLOCK_SECS = int(os.environ.get("TKUSD_UNLOCK_SECS", 7 * 86400))
 
 checks = {"pass": 0, "fail": 0}
 log_lines = []
@@ -139,7 +146,13 @@ def tenka_share_price():
 
 
 def tk_price_now():
+    """Raw last price: what fills are checked against."""
     return int(view(ORACLE, "lastprice", "--asset", TKUSD)["price"])
+
+
+def tk_unlocked_now():
+    """Unlocked price: what the adapter values its units at."""
+    return int(view(ORACLE, "unlocked_price", "--asset", TKUSD)["price"])
 
 
 def units_value(units, price):
@@ -185,9 +198,9 @@ def invariants(users, tag):
     idle = usdc_balance(TENKA)
     transit = num(view(TENKA, "in_transit"))
     units = num(view(TENKA, "units"))
-    uv = units_value(units, tk_price_now()) if units else 0
+    uv = units_value(units, tk_unlocked_now()) if units else 0
     check(tv == idle + transit + uv,
-          f"[{tag}] Tenka value = idle {idle} + in transit {transit} + {units} units x price ({uv})")
+          f"[{tag}] Tenka value = idle {idle} + in transit {transit} + {units} units x unlocked price ({uv})")
     reserved = num(view(VAULT, "reserved_assets"))
     claim_sum = sum(num(view(VAULT, "claimable", "--owner", addr(u))) for u in users)
     check(reserved == claim_sum, f"[{tag}] reserved {reserved} = sum of claimable {claim_sum}")
@@ -221,6 +234,9 @@ def main():
     check(floor_bps == 1000, f"reserve floor {floor_bps} bps (deployed with RESERVE_BPS=1000)")
     check(view(ENGINE, "adapters") == [TENKA], "Tenka is the only registered adapter")
     check(int(view(ENGINE, "adapter_info", "--adapter", TENKA)["cap_bps"]) == 10_000, "Tenka cap 100%")
+    unlock = int(view(ORACLE, "feed_config", "--asset", TKUSD)["unlock_secs"])
+    check(unlock == UNLOCK_SECS, f"tkUSD rises released over {unlock} s")
+    check(num(view(TENKA, "loss_budget_bps")) == 10, "Tenka fill-loss budget 10 bps a week")
     with ThreadPoolExecutor(6) as ex:
         users = list(ex.map(new_user, range(a.users)))
     with ThreadPoolExecutor(6) as ex:
@@ -258,6 +274,7 @@ def main():
     invoke("agama", ORACLE, "force_price", "--asset", TKUSD, "--price", tk_price, "--timestamp", now + 3)
     check(view(ORACLE, "is_halted", "--asset", TKUSD) is False, "the owner resumes it")
     check(tk_price_now() == tk_price, "resumed feed reads the owner's price")
+    check(tk_unlocked_now() == tk_price, "a forced price is unlocked at once")
     check(fails("agv-curator", ORACLE, "set_price", "--reporter", curator, "--asset", TKUSD,
                 "--price", tk_price, "--timestamp", now + 4), "non-reporter cannot push a price")
 
@@ -365,9 +382,27 @@ def main():
 
     log("== phase 6: yield")
     before = num(view(VAULT, "convert_to_assets", "--shares", USDC))
+    ta_before = num(view(VAULT, "total_assets"))
+    units_held = num(view(TENKA, "units"))
     now = int(time.time()) - 5
+    stepped = tk_price * 1003 // 1000
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", TKUSD,
-           "--price", tk_price * 1003 // 1000, "--timestamp", now)
+           "--price", stepped, "--timestamp", now)
+    check(tk_price_now() == stepped, "SEP-40 lastprice has the step at once")
+    full_step = units_value(units_held, stepped) - units_value(units_held, tk_price)
+    if UNLOCK_SECS > 0:
+        unlocked = tk_unlocked_now()
+        check(tk_price <= unlocked < stepped, f"unlocked price {unlocked} still between {tk_price} and {stepped}")
+        ta = num(view(VAULT, "total_assets"))
+        check(ta - ta_before < full_step // 10,
+              f"total assets took {ta - ta_before} of the {full_step} step at once (< 10%)")
+        check(fails("agv-curator", ORACLE, "set_unlock_secs", "--asset", TKUSD, "--unlock_secs", 0),
+              "only the owner sets unlock_secs")
+        # release the rest now, so later phases read settled prices
+        invoke("agama", ORACLE, "set_unlock_secs", "--asset", TKUSD, "--unlock_secs", 0)
+    check(tk_unlocked_now() == stepped, "with unlock_secs 0 the step is fully released")
+    check(num(view(VAULT, "total_assets")) == ta_before + full_step,
+          f"total assets up by the full step {full_step}")
     after = num(view(VAULT, "convert_to_assets", "--shares", USDC))
     check(after > before, f"agUSD price rose {before} -> {after}")
     invariants(users, "yield")
@@ -480,6 +515,10 @@ def main():
     log("== phase 11: stale price freezes valuation")
     check(fails("agv-curator", TENKA, "set_limits", "--max_age", 1, "--max_slippage_bps", 100),
           "only the owner sets adapter limits")
+    check(fails("agv-curator", TENKA, "set_loss_budget", "--loss_budget_bps", 100),
+          "only the owner sets the fill-loss budget")
+    check(fails("agama", TENKA, "set_loss_budget", "--loss_budget_bps", 101, code=6008),
+          "loss budget above 100 bps refused")
     invoke("agama", TENKA, "set_limits", "--max_age", 1, "--max_slippage_bps", 100)
     time.sleep(8)
     check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
@@ -490,6 +529,10 @@ def main():
     invoke(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
            "--operator", addr(u))
     check(True, "limits restored: deposit works")
+    if UNLOCK_SECS > 0:
+        invoke("agama", ORACLE, "set_unlock_secs", "--asset", TKUSD, "--unlock_secs", UNLOCK_SECS)
+        check(int(view(ORACLE, "feed_config", "--asset", TKUSD)["unlock_secs"]) == UNLOCK_SECS,
+              "unlock_secs restored")
     invariants(users, "final")
 
     log(f"== done: {checks['pass']} passed, {checks['fail']} failed")

@@ -5,7 +5,7 @@ use agama_interfaces::Asset;
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events as _, Ledger},
     token::{StellarAssetClient, TokenClient},
     Address, Env,
 };
@@ -92,7 +92,7 @@ fn setup<'a>() -> S<'a> {
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     let reporter = Address::generate(&e);
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&feed(), &500);
+    oracle.add_feed(&feed(), &500, &0);
     oracle.force_price(&feed(), &PRICE_ONE, &(100 * DAY));
     let cfg = Config {
         engine: engine.clone(),
@@ -179,6 +179,9 @@ fn stale_or_missing_price_stops_valuation() {
 #[test]
 fn fills_must_match_the_oracle_price() {
     let s = setup();
+    // the band alone: a 0.5% fill on the whole position is past the default
+    // weekly loss budget (0.1%), within the largest one (1%)
+    s.a.set_loss_budget(&crate::MAX_LOSS_BUDGET_BPS);
     s.fund(100 * USDC);
     s.a.dispatch(&(100 * USDC));
     // 100 USDC for 95 units at price 1.0 = 5% off, above 1%
@@ -814,4 +817,198 @@ fn proceeds_relayed_by_a_third_party_can_be_booked() {
     assert_eq!(s.a.total_value(), 100 * USDC);
     assert_eq!(s.a.units(), 50 * TK);
     assert_eq!(s.a.available(), 50 * USDC);
+}
+
+#[test]
+fn the_received_event_carries_the_cctp_message_hash() {
+    let s = setup();
+    with_units(&s);
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_000_000, 0);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    let log = std::format!("{:?}", s.e.events().all().events());
+    let hash = s.e.crypto().sha256(&m).to_array();
+    let hex: std::string::String = hash.iter().map(|b| std::format!("{b:02x}")).collect();
+    assert!(log.contains("redemption_received"));
+    assert!(log.contains("message_hash"));
+    assert!(log.contains(&hex), "the event names the message it booked");
+}
+
+// ------------------------------------------------- unlocked valuation
+
+const WEEK: u64 = 7 * DAY;
+
+#[test]
+fn the_valuation_unlocks_a_rise_fills_use_the_raw_price() {
+    let s = setup();
+    s.oracle.set_unlock_secs(&feed(), &WEEK);
+    s.fund(100 * USDC);
+    s.a.dispatch(&(100 * USDC));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK));
+    // the weekly NAV step, +0.1%: not in the value at once
+    s.price(PRICE_ONE * 1001 / 1000, 101 * DAY);
+    assert_eq!(s.a.total_value(), 100 * USDC);
+    s.e.ledger().set_timestamp(101 * DAY + WEEK / 2);
+    assert_eq!(s.a.total_value(), 100 * USDC + USDC / 20);
+    // a redemption at the raw price loses nothing against it
+    s.mint.mint(&s.operator, &(100 * USDC));
+    s.a.settle_redemption(&(50 * TK), &(50 * USDC * 1001 / 1000));
+    assert_eq!(s.a.loss_window().1, 0);
+    // one paid at the half-unlocked price is short of the raw value
+    s.a.settle_redemption(&(20 * TK), &(20 * USDC * 10005 / 10000));
+    assert_eq!(s.a.loss_window().1, 20 * USDC / 2_000);
+    s.e.ledger().set_timestamp(101 * DAY + WEEK);
+    assert_eq!(
+        s.a.total_value(),
+        50 * USDC * 1001 / 1000 + 20 * USDC * 10005 / 10000 + 30 * USDC * 1001 / 1000
+    );
+}
+
+// ------------------------------------------------- loss budget
+
+/// 1M USDC subscribed at par.
+fn big(s: &S) {
+    s.fund(1_000_000 * USDC);
+    s.a.dispatch(&(1_000_000 * USDC));
+    s.a.confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * TK));
+    s.mint.mint(&s.operator, &(2_000_000 * USDC));
+}
+
+/// Audit PoC: the operator redeems at 1% under the oracle and subscribes at 1%
+/// over, again and again. Each fill is inside the band; before the budget, ten
+/// cycles took 18% of a 1M vault. Returns the value lost.
+fn cycle_until_refused(s: &S) -> i128 {
+    let v0 = s.a.total_value();
+    for _ in 0..10 {
+        let units = 100_000 * TK;
+        let usdc = 99_000 * USDC; // 1% under fair
+        if s.a.try_settle_redemption(&units, &usdc).is_err() {
+            break;
+        }
+        s.a.dispatch(&usdc);
+        // 1% fewer units than the USDC buys
+        let short = 98_020 * TK;
+        match s.a.try_confirm_subscription(&usdc, &short) {
+            Ok(_) => {}
+            Err(err) => {
+                assert_eq!(err, Ok(crate::AdapterError::LossBudgetExceeded.into()));
+                break;
+            }
+        }
+    }
+    v0 - s.a.total_value()
+}
+
+#[test]
+fn cycling_fills_at_the_edge_of_the_band_is_stopped_by_the_loss_budget() {
+    let s = setup();
+    big(&s);
+    let lost = cycle_until_refused(&s);
+    let budget = 1_000_000 * USDC * 10 / 10_000;
+    assert_eq!(lost, budget, "one fill used the week's 0.1%, then refused");
+    // further losing fills are refused, of any kind and size
+    assert_eq!(
+        s.a.try_settle_redemption(&TK, &(USDC - 1)),
+        Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
+    );
+    // fair fills still go through
+    s.a.settle_redemption(&(1_000 * TK), &(1_000 * USDC));
+}
+
+#[test]
+fn the_largest_budget_still_caps_cycling_at_one_percent_a_week() {
+    let s = setup();
+    s.a.set_loss_budget(&crate::MAX_LOSS_BUDGET_BPS);
+    big(&s);
+    let lost = cycle_until_refused(&s);
+    assert!(lost > 0);
+    assert!(lost <= 1_000_000 * USDC / 100, "lost {lost}");
+}
+
+#[test]
+fn the_loss_window_resets_after_seven_days() {
+    let s = setup();
+    big(&s);
+    let t0 = s.e.ledger().timestamp();
+    s.a.settle_redemption(&(100_000 * TK), &(99_000 * USDC));
+    assert_eq!(s.a.loss_window(), (t0, 1_000 * USDC));
+    s.price(PRICE_ONE, t0 + 7 * DAY - 1);
+    assert!(s
+        .a
+        .try_settle_redemption(&(1_000 * TK), &(999 * USDC))
+        .is_err());
+    // a week after the window opened, a new one starts empty
+    s.price(PRICE_ONE, t0 + 7 * DAY);
+    assert_eq!(s.a.loss_window(), (t0 + 7 * DAY, 0));
+    s.a.settle_redemption(&(1_000 * TK), &(999 * USDC));
+    assert_eq!(s.a.loss_window(), (t0 + 7 * DAY, USDC));
+}
+
+#[test]
+fn gains_do_not_offset_losses() {
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(1_000 * USDC));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.mint.mint(&s.operator, &(1_000 * USDC));
+    // a redemption 0.5% above fair: a gain, not a credit
+    s.a.settle_redemption(&(100 * TK), &(100 * USDC + USDC / 2));
+    assert_eq!(s.a.loss_window().1, 0);
+    // the budget is 0.1% of ~1000.5: a 1 USDC loss fits, 0.1 more does not
+    s.a.settle_redemption(&(100 * TK), &(99 * USDC));
+    assert_eq!(s.a.loss_window().1, USDC);
+    assert_eq!(
+        s.a.try_settle_redemption(&(100 * TK), &(100 * USDC - USDC / 10)),
+        Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
+    );
+}
+
+#[test]
+fn receive_and_book_count_against_the_budget() {
+    let s = setup();
+    let _t = with_units(&s); // 100 units, budget 0.1 USDC
+                             // 49.95 USDC for 50 units: 0.05 short
+    let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 49_950_000, 0);
+    s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
+    assert_eq!(s.a.loss_window().1, USDC / 20);
+    // another 0.06 short is past the 0.1 budget (measured without the minted
+    // USDC counted twice)
+    let m2 = cctp_message(&s.e, 2, &s.a.address, Some(&s.a.address), 49_940_000, 0);
+    assert_eq!(
+        s.a.try_receive_redemption(&(50 * TK), &m2, &ok(&s.e)),
+        Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
+    );
+    // held unbooked under a halted price, then booked: same budget
+    s.price(PRICE_ONE * 2, 101 * DAY);
+    s.a.receive_redemption(&(50 * TK), &m2, &ok(&s.e));
+    assert_eq!(s.a.unbooked(), 49_940_000 * 10);
+    s.oracle.force_price(&feed(), &PRICE_ONE, &(101 * DAY));
+    assert_eq!(
+        s.a.try_book_received(&(50 * TK), &(49_940_000 * 10)),
+        Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
+    );
+    s.a.set_loss_budget(&20);
+    s.a.book_received(&(50 * TK), &(49_940_000 * 10));
+    assert_eq!(s.a.loss_window().1, USDC / 20 + USDC * 6 / 100);
+}
+
+#[test]
+fn the_loss_budget_is_owner_set_capped_and_evented() {
+    let s = setup();
+    assert_eq!(s.a.loss_budget_bps(), crate::DEFAULT_LOSS_BUDGET_BPS);
+    assert_eq!(
+        s.a.try_set_loss_budget(&(crate::MAX_LOSS_BUDGET_BPS + 1)),
+        Err(Ok(crate::AdapterError::InvalidConfig.into()))
+    );
+    s.a.set_loss_budget(&25);
+    let log = std::format!("{:?}", s.e.events().all().events());
+    assert!(log.contains("loss_budget_set"));
+    assert_eq!(s.a.loss_budget_bps(), 25);
+}
+
+#[test]
+#[should_panic]
+fn only_owner_sets_the_loss_budget() {
+    let s = setup();
+    s.e.set_auths(&[]);
+    s.a.set_loss_budget(&50);
 }

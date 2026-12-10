@@ -76,7 +76,7 @@ fn deploy<'a>() -> System<'a> {
     );
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&tkusd(), &500);
+    oracle.add_feed(&tkusd(), &500, &0);
     // A feed's first price comes from the owner; reporters follow.
     oracle.force_price(&tkusd(), &ONE, &(100 * DAY));
 
@@ -316,4 +316,95 @@ fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
     s.oracle
         .force_price(&tkusd(), &(ONE * 8 / 10), &(100 * DAY + 700));
     assert!(s.vault.try_deposit(&USDC, &carol, &carol, &carol).is_ok());
+}
+
+// ---------------------------------------------------------------- NAV step front-running
+
+const WEEK: u64 = 7 * DAY;
+/// When the attacker deposits; the keeper pushes the step one ledger later.
+const T_DEPOSIT: u64 = 100 * DAY + 600;
+const T_PUSH: u64 = T_DEPOSIT + 5;
+
+/// 1M USDC from Alice, all of it in Tenka units, no reserve; rises released
+/// over `unlock` seconds.
+fn fully_invested<'a>(unlock: u64) -> System<'a> {
+    let s = deploy();
+    s.oracle.set_unlock_secs(&tkusd(), &unlock);
+    s.engine.set_reserve_floor(&0);
+    let alice = s.user(1_000_000 * USDC);
+    s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    s.engine.allocate(&s.tenka.address, &(1_000_000 * USDC));
+    s.tenka.dispatch(&(1_000_000 * USDC));
+    s.tenka
+        .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * TK));
+    s
+}
+
+/// Audit PoC: deposit `d` just before the weekly +0.1% push (visible on
+/// Ethereum first), exit `hold` seconds after it. With no reserve the
+/// attacker's own deposit is the free liquidity it exits with. Returns its
+/// profit: USDC out plus what its remaining shares redeem for, minus `d`.
+fn front_run(s: &System, d: i128, hold: u64) -> i128 {
+    s.at(T_DEPOSIT);
+    let mallory = s.user(d);
+    s.vault.deposit(&d, &mallory, &mallory, &mallory);
+    s.at(T_PUSH);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 1001 / 1000), &T_PUSH);
+    s.at(T_PUSH + hold);
+    let out = s.vault.max_withdraw(&mallory);
+    s.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    let left = s.vault.preview_redeem(&s.vault.balance(&mallory));
+    out + left - d
+}
+
+#[test]
+fn without_unlocking_a_timed_deposit_takes_half_the_step() {
+    // profit = s·T·D/(T+D) = 0.1% × 1M × 1M / 2M = 500 USDC, from Alice
+    let s = fully_invested(0);
+    let profit = front_run(&s, 1_000_000 * USDC, 5);
+    assert!(profit > 499 * USDC && profit <= 500 * USDC, "{profit}");
+}
+
+#[test]
+fn unlocking_leaves_a_timed_deposit_only_what_it_held_through() {
+    let full = 500 * USDC; // s·T·D/(T+D), the profit without unlocking
+    for hold in [5, 3_600, DAY] {
+        let s = fully_invested(WEEK);
+        let profit = front_run(&s, 1_000_000 * USDC, hold);
+        // at most the share of the step released while it held, as any holder
+        let bound = full * hold as i128 / WEEK as i128 + 1;
+        assert!(profit <= bound, "hold {hold}: profit {profit} > {bound}");
+        assert!(profit >= bound - USDC, "hold {hold}: {profit} vs {bound}");
+    }
+}
+
+#[test]
+fn after_unlock_secs_the_full_step_is_in_the_share_price() {
+    let s = fully_invested(WEEK);
+    s.at(T_PUSH);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 1001 / 1000), &T_PUSH);
+    assert_eq!(s.vault.total_assets(), 1_000_000 * USDC);
+    s.at(T_PUSH + WEEK / 2);
+    assert_eq!(s.vault.total_assets(), 1_000_500 * USDC);
+    s.at(T_PUSH + WEEK);
+    assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
+    // the keeper refreshing the same price meanwhile changes nothing
+    s.oracle.set_price(
+        &s.reporter,
+        &tkusd(),
+        &(ONE * 1001 / 1000),
+        &(T_PUSH + WEEK),
+    );
+    assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
+}
+
+#[test]
+fn with_unlocking_a_fall_reaches_the_share_price_at_once() {
+    let s = fully_invested(WEEK);
+    s.at(T_PUSH);
+    s.oracle
+        .set_price(&s.reporter, &tkusd(), &(ONE * 999 / 1000), &T_PUSH);
+    assert_eq!(s.vault.total_assets(), 999_000 * USDC);
 }
