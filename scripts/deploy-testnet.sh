@@ -66,7 +66,7 @@ if [ -n "${CCTP_RECIPIENT:-}" ]; then
   invoke "$TENKA" set_bridge --bridge "$BRIDGE"
   # Redemptions come back minted to the adapter itself (receive_redemption).
   if [ -n "${CCTP_TRANSMITTER:-}" ]; then
-    invoke "$TENKA" set_transmitter --transmitter "$CCTP_TRANSMITTER"
+    invoke "$TENKA" set_transmitter --transmitter "\"$CCTP_TRANSMITTER\""
   fi
 fi
 
