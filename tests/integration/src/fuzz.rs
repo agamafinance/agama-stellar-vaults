@@ -20,7 +20,7 @@
 //!
 //! - I1-I4: vault books (USDC >= reserved, claimables, queue custody, supply)
 //! - I5-I7: adapter books (`available` keeps a positive deferral as cash),
-//!   engine = adapter, `total_assets = gross - min(held surplus, gross/10)`
+//!   engine = adapter, `total_assets = gross - min(held surplus, gross/2)`
 //!   with the surplus release modelled (weighted-end merges), adapter value
 //!   `min(cash + units x unlocked - deferred, cash + units x raw)`, deferral
 //!   changes per fill
@@ -31,10 +31,12 @@
 //!   action, except value that comes from outside (a donation, a fill above
 //!   the raw price) or goes outside (a fill below it, a price fall), time
 //!   releases, and owner repricing (write-off, hold/release of unbooked
-//!   USDC, forced fall); see `Exempt`. Open findings (PoCs at the end) are
-//!   exempt by default; `FUZZ_STRICT_ALL=1` checks them too
+//!   USDC, forced fall); see `Exempt`. The open finding F-E (PoC at the
+//!   end) is exempt by default; `FUZZ_STRICT_ALL=1` checks it too
 //! - I9: pro-rata ledger: no user gains more than their holdings' share
-//! - I11: unlocked price <= raw, released no faster than the schedule
+//! - I11: unlocked price <= raw, released no faster than the schedule;
+//!   `set_unlock_secs` never speeds up a running release; every fall below
+//!   the released price is dated (`last_fall`)
 //! - I12: `max_*` never revert, are zero when paused / closed / unvaluable
 //! - I13: `process_redeems` matches an exact model (FIFO, capped at the
 //!   quote, surplus held)
@@ -412,6 +414,7 @@ struct Snap {
     unlocked: Option<i128>,
     unlock: Option<Unlock>,
     unlock_end: u64,
+    last_fall: u64,
     halted: bool,
     paused: bool,
     closed: bool,
@@ -438,8 +441,7 @@ impl Snap {
     }
     /// The raw price is readable and young enough for the adapter.
     /// The adapter's value is held at `cash + units x raw` (below the
-    /// smoothed one): a negative deferral is outlasting a fall.
-    /// Read from the unlock state, so it also holds while the feed is halted.
+    /// smoothed one), read from the unlock state so it holds while halted.
     fn raw_capped(&self) -> bool {
         match &self.unlock {
             Some(u) if self.units > 0 => {
@@ -447,10 +449,6 @@ impl Snap {
             }
             _ => false,
         }
-    }
-
-    fn target(&self) -> Option<i128> {
-        self.unlock.as_ref().map(|u| u.target)
     }
 
     fn fresh(&self) -> bool {
@@ -679,6 +677,7 @@ impl<'a> W<'a> {
             unlocked: self.oracle.unlocked_price(&tkusd()).map(|p| p.price),
             unlock: self.oracle.unlock_state(&tkusd()),
             unlock_end: self.oracle.unlock_end(&tkusd()),
+            last_fall: self.oracle.last_fall(&tkusd()),
             halted: self.oracle.is_halted(&tkusd()),
             paused: v.paused(),
             closed: v.deposits_closed(),
@@ -821,8 +820,8 @@ enum Exempt {
     /// `force_price` below the released price: a write-down applies at once
     /// (a forced rise is released like a push and stays strict).
     ForcedFall,
-    /// An open finding with a PoC below, exempt so the default run stays
-    /// green; `FUZZ_STRICT_ALL=1` checks it too.
+    /// An open finding with an ignored PoC at the end, exempt so the default
+    /// run stays green; `FUZZ_STRICT_ALL=1` checks it too.
     Known(&'static str),
 }
 
@@ -837,8 +836,10 @@ struct Fx {
     fill: Option<FillOk>,
     processed: Option<(u32, Option<u32>)>,
     user_op: Option<usize>,
-    /// the held-surplus cap (a tenth of gross) bound before the step
+    /// the held-surplus cap (half of gross) bound before the step
     pre_capped: bool,
+    /// a price the oracle recorded in this step
+    wrote: Option<i128>,
 }
 
 fn fail(w: &W, inv: &str, msg: String) -> TestCaseError {
@@ -1344,6 +1345,26 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 "set_unlock_secs",
                 w.oracle.try_set_unlock_secs(&tkusd(), &v),
             );
+            if let (Some(_), Some(u)) = (r, &pre.unlock) {
+                // the running release goes on from what is released, never
+                // faster than it had left
+                let t = w.now();
+                let remaining = (u.start + u.secs).saturating_sub(t);
+                let expect = Unlock {
+                    base: u.at(t),
+                    target: u.target,
+                    start: t,
+                    secs: v.max(remaining),
+                };
+                let got = w.oracle.unlock_state(&tkusd());
+                if got.as_ref() != Some(&expect) {
+                    return Err(fail(
+                        w,
+                        "I11 unlock_secs",
+                        format!("set_unlock_secs({v}) left {got:?}, expected {expect:?}"),
+                    ));
+                }
+            }
             format!("set_unlock_secs({v}) -> {r:?}")
         }
         A::ForcePrice(b) => {
@@ -1353,6 +1374,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 w.oracle.try_force_price(&tkusd(), &p, &w.now()),
             );
             if r.is_some() {
+                fx.wrote = Some(p);
                 w.taint("force_price");
                 if pre.ul().is_some_and(|cur| p < cur) {
                     fx.exempt = Some(Exempt::ForcedFall);
@@ -1410,6 +1432,9 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 "set_price",
                 w.oracle.try_set_price(&w.reporter, &tkusd(), &p, &ts),
             );
+            if r.is_some() && !w.oracle.is_halted(&tkusd()) {
+                fx.wrote = Some(p);
+            }
             if r.is_some() && w.oracle.lastprice(&tkusd()).map(|x| x.price) != pre.raw {
                 w.taint("price move");
             }
@@ -1534,6 +1559,22 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
     w.log.push(res);
     let post = w.snap();
     // What time and prices moved in this step (I10 allowances).
+    // I11 a recorded price below what was released is a fall, dated now
+    let fell = match (fx.wrote, &pre.unlock) {
+        (Some(p), Some(u)) => p < u.at(post.t),
+        _ => false,
+    };
+    let expect_fall = if fell { post.t } else { pre.last_fall };
+    if post.last_fall != expect_fall {
+        return Err(fail(
+            w,
+            "I11 last_fall",
+            format!(
+                "last_fall {} -> {}, expected {expect_fall} (recorded {:?})",
+                pre.last_fall, post.last_fall, fx.wrote
+            ),
+        ));
+    }
     // the old schedule run forward to now (time), then what the action did
     // to the valuation price on top of it
     let on_schedule = pre.unlock.as_ref().map(|u| u.at(post.t));
@@ -1555,24 +1596,17 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         fx.up += unit_delta + 1;
         stat("note: unsmoothed rise (unlock_secs 0)".into());
     }
-    if unit_delta > 0
-        && matches!(a, A::SetUnlockSecs(..))
-        && std::env::var("FUZZ_STRICT_ALL").is_err()
-    {
-        fx.exempt = Some(Exempt::Known(
-            "KNOWN F-A: set_unlock_secs releases the locked rise at once",
-        ));
-    }
     if pre.raw_capped()
-        && matches!(a, A::SetPrice(..) | A::ForcePrice(..))
+        && fx.wrote.is_some()
         && post
-            .target()
-            .zip(pre.target())
-            .is_some_and(|(p1, p0)| p1 > p0)
+            .unlock
+            .as_ref()
+            .zip(pre.unlock.as_ref())
+            .is_some_and(|(u1, u0)| u1.target > u0.target)
         && std::env::var("FUZZ_STRICT_ALL").is_err()
     {
         fx.exempt = Some(Exempt::Known(
-            "KNOWN F-C: a rise lifts the raw cap and releases the deferral at once",
+            "KNOWN F-E: a rise lifts the raw cap a retracement left on a deferral",
         ));
     }
     if post.t > pre.t {
@@ -1587,7 +1621,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 .max(0)
             + (pre.deferred - post.deferred).max(0)
             + 3;
-        // the held surplus can grow back as its cap (a tenth of gross)
+        // the held surplus can grow back as its cap (half of gross)
         // rises with time
         fx.down += (post.deferred - pre.deferred).max(0) + (post.held - pre.held).max(0) + 3;
     }
@@ -1755,7 +1789,7 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         ));
     }
     // I7 total_assets = gross - held surplus, gross = liquid + deployed, the
-    // held surplus = min(the modelled release, gross / 10); the adapter's
+    // held surplus = min(the modelled release, gross / 2); the adapter's
     // value = min(cash + units x unlocked - deferred, cash + units x raw),
     // cash = idle + in transit
     if let Some(ta) = s.ta {
@@ -1768,7 +1802,7 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         };
         let gross = s.liquid + tv;
         let raw_held = w.raw_held(s.t);
-        let held = raw_held.min(gross.max(0) / 10);
+        let held = raw_held.min(gross.max(0) / 2);
         if s.held != held || ta != (gross - held).max(0) {
             return Err(fail(
                 w,
@@ -1777,7 +1811,7 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                     "ta {ta}, held {} (model raw {} cap {}), liquid {} deployed {tv}",
                     s.held,
                     raw_held,
-                    gross / 10,
+                    gross / 2,
                     s.liquid
                 ),
             ));
@@ -1989,10 +2023,9 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         })
         .collect();
     let pps_tol = |ta: i128, sup: i128| 2 * ((ta + 1 + sup) / (sup + 1)) + 3;
-    let post_capped = s.ta.is_some() && w.raw_held(s.t) > s.held;
-    if (fx.pre_capped || post_capped) && std::env::var("FUZZ_STRICT_ALL").is_err() {
-        w.jump_skip
-            .get_or_insert("KNOWN F-D: the held-surplus cap binds (gross/10)");
+    if fx.pre_capped || (s.ta.is_some() && w.raw_held(s.t) > s.held) {
+        // strict all the same: recorded to see how often it binds
+        stat("note: held-surplus cap (gross/2) binding".into());
     }
     if let Some(x) = fx.exempt {
         w.jump_skip.get_or_insert(match x {
@@ -2288,19 +2321,17 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
     assert!(profit <= 2, "Mallory sandwich profit {profit} stroops");
 }
 
-// ---------------------------------------------------------------- open findings
+// ---------------------------------------------------------------- tenth-pass findings
 //
-// PoCs for what the fuzzer found. Each asserts the behaviour the contracts
-// document; they fail on the current code, hence `ignore`.
-// Run: cargo test -p agama-integration-tests open_finding -- --ignored --nocapture
+// PoCs of what the fuzzer found on the ninth and tenth passes, kept as
+// regressions that assert the fixed behaviour.
 
-/// F-A: `set_unlock_secs` rebases the running release at the price released
-/// so far, but with 0 the whole locked rise reaches `total_assets` in that
-/// one owner call, which is not pause-gated: a deposit placed just before it
-/// takes a pro-rata share, as F1 did before fills were deferred.
+/// Was F-A: `set_unlock_secs(0)` during a release put the whole locked rise
+/// into `total_assets` in that one owner call (not pause-gated), and a
+/// deposit just before it took a pro-rata share. A running release now keeps
+/// at least its remaining time.
 #[test]
-#[ignore = "open finding F-A"]
-fn open_finding_fa_set_unlock_secs_releases_the_locked_rise_at_once() {
+fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     let w = poc_world();
     let (alice, mallory) = (w.users[0].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
@@ -2380,16 +2411,12 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     );
 }
 
-/// F-C: after a fall, the raw cap holds the adapter at `cash + units x raw`
-/// while the subscription's negative deferral is still running off. The
-/// next rise lifts the cap at once: `unlocked_price` restarts from the price
-/// released so far (no step there), but the value jumps by
-/// `min(deferral left, units x rise)` in the reporter's push. The push is
-/// public on Ethereum first, so a deposit placed just before it takes a
-/// pro-rata share of a step the unlock exists to prevent.
+/// Was F-C: after a fall, the raw cap held the adapter at `cash + units x
+/// raw` while a subscription's negative deferral was still running off, and
+/// the next rise lifted the cap at once (`min(deferral left, units x rise)`
+/// in one reporter push). A fall now voids the negative deferral for good.
 #[test]
-#[ignore = "open finding F-C"]
-fn open_finding_fc_a_rise_after_a_capped_fall_releases_the_deferral_at_once() {
+fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let w = poc_world();
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
@@ -2415,6 +2442,7 @@ fn open_finding_fc_a_rise_after_a_capped_fall_releases_the_deferral_at_once() {
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
     let ta0 = w.vault.total_assets();
     let deferred = w.tenka.deferred();
+    assert_eq!(deferred, 0, "the fall voided the subscription's deferral");
     w.oracle
         .set_price(&w.reporter, &tkusd(), &(ONE * 999 / 1000), &t);
     let ta1 = w.vault.total_assets();
@@ -2431,15 +2459,13 @@ fn open_finding_fc_a_rise_after_a_capped_fall_releases_the_deferral_at_once() {
     assert!(profit <= 2, "Mallory profit {profit}");
 }
 
-/// F-D: `held_surplus` is capped at a tenth of gross assets. When a capped
-/// queue payment leaves a surplus above that cap (a request that dwarfs the
-/// rest of the vault, e.g. a whale exit after two weekly NAV steps), the
-/// part above the cap reaches `total_assets` in the permissionless
-/// `process_redeems` call itself, the step the surplus release exists to
-/// prevent. A deposit sized to keep the cap binding captures part of it.
+/// Was F-D: with `held_surplus` capped at a tenth of gross assets, a whale
+/// exit (1.9M queued against 50k, two weekly NAV steps) left a surplus above
+/// the cap, released in the permissionless `process_redeems` itself; while
+/// the cap bound, deposits and withdrawals stepped the price too. At half of
+/// gross the same exit stays below the cap.
 #[test]
-#[ignore = "open finding F-D"]
-fn open_finding_fd_surplus_above_the_cap_is_released_at_process() {
+fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
     let w = poc_world();
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_900_000 * USDC), &alice, &alice, &alice);
@@ -2483,14 +2509,13 @@ fn open_finding_fd_surplus_above_the_cap_is_released_at_process() {
     // value change on the shares still out, in stroops
     let step = ((ta1 + 1) * (s0 + 1) - (s1 + 1) * (ta0 + 1)) / (s0 + 1);
     std::println!(
-        "F-D: surplus held {} (cap binding); one process_redeems stepped the remaining shares' value by {} USDC; \
+        "F-D: surplus held {}; one process_redeems stepped the remaining shares' value by {} USDC; \
          Bob {bob0} -> {bob1}; Mallory profit {profit} stroops ({} USDC) after 0 s",
         w.vault.held_surplus(),
         step / USDC,
         profit / USDC
     );
-    // while the cap still binds, a deposit raises it: the held surplus grows
-    // by a tenth of the deposit, which every holder pays for at once
+    // a deposit after it does not move the share price either
     let carol = Address::generate(&w.e);
     w.sac.mint(&carol, &(100_000 * USDC));
     let bob2 = w.vault.preview_redeem(&w.vault.balance(&bob));
@@ -2498,10 +2523,71 @@ fn open_finding_fd_surplus_above_the_cap_is_released_at_process() {
     let bob3 = w.vault.preview_redeem(&w.vault.balance(&bob));
     let carol_value = w.vault.preview_redeem(&w.vault.balance(&carol));
     std::println!(
-        "F-D: a 100k deposit while the cap binds moves Bob {bob2} -> {bob3} ({} USDC); Carol's 100k is worth {carol_value}",
+        "F-D: a 100k deposit moves Bob {bob2} -> {bob3} ({} USDC); Carol's 100k is worth {carol_value}",
         (bob3 - bob2) / USDC
     );
     assert!(step <= 3, "process_redeems stepped the share price");
     assert!(profit <= 2, "Mallory profit {profit}");
     assert!(bob2 - bob3 <= 2, "a deposit stepped the share price down");
+}
+
+// ---------------------------------------------------------------- open findings
+//
+// PoCs that assert the documented behaviour and fail on the current code,
+// hence `ignore`. Run:
+// cargo test -p agama-integration-tests open_finding -- --ignored --nocapture
+
+/// F-E: a lower push that stays above the price released so far (a partial
+/// retracement of a locked rise) is not a fall in `record_unlock`: no
+/// `last_fall`, so a subscription's negative deferral is not voided. It now
+/// exceeds what the units can still gain, the raw cap binds, and the next
+/// rise lifts it at once: `min(cap gap, units x rise)` in one reporter push,
+/// as in F-C.
+#[test]
+#[ignore = "open finding F-E"]
+fn open_finding_fe_a_rise_after_a_partial_retracement_releases_the_deferral() {
+    let w = poc_world();
+    let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
+    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
+    w.tenka.dispatch(&(2_000_000 * USDC));
+    // +0.4% step, a subscription at the raw price during its release
+    let t = w.now() + 600;
+    w.e.ledger().set_timestamp(t);
+    let raw = ONE * 1004 / 1000;
+    w.oracle.set_price(&w.reporter, &tkusd(), &raw, &t);
+    let units = 2_000_000 * USDC * 1_000_000 / raw;
+    w.tenka.confirm_subscription(&val(units, raw), &units);
+    // a day later the NAV is revised to +0.2%: lower, but above the
+    // released price, so not a fall
+    let t = w.now() + DAY;
+    w.e.ledger().set_timestamp(t);
+    let fall0 = w.oracle.last_fall(&tkusd());
+    w.oracle
+        .set_price(&w.reporter, &tkusd(), &(ONE * 1002 / 1000), &t);
+    assert_eq!(w.oracle.last_fall(&tkusd()), fall0, "not dated as a fall");
+    let deferred = w.tenka.deferred();
+    // then the NAV is back at +0.5%; Mallory deposits just before the push
+    let d = 1_000_000 * USDC;
+    w.vault.deposit(&d, &mallory, &mallory, &mallory);
+    let ta0 = w.vault.total_assets();
+    let t = w.now() + 5;
+    w.e.ledger().set_timestamp(t);
+    let ta0b = w.vault.total_assets();
+    w.oracle
+        .set_price(&w.reporter, &tkusd(), &(ONE * 1005 / 1000), &t);
+    let ta1 = w.vault.total_assets();
+    let out = w.vault.max_withdraw(&mallory);
+    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
+    let profit = out + left - d;
+    std::println!(
+        "F-E: deferral left {deferred}; TA {ta0} (5 s later {ta0b}) -> {ta1} (+{} USDC) on one set_price; \
+         Mallory profit {profit} stroops ({} USDC) after 5 s",
+        (ta1 - ta0b) / USDC,
+        profit / USDC
+    );
+    assert!(ta1 - ta0b <= 2, "a reporter push stepped the share price");
+    assert!(profit <= 2, "Mallory profit {profit}");
 }
