@@ -56,7 +56,9 @@ jobs:
           restore-keys: keeper-state-
       - name: Keeper round
         run: |
-          args=(--deployment deployments/testnet-app.json --once --state keeper-state.json)
+          # testnet staging: Tenka's Sepolia vault logs no weekly NAV, so its
+          # price is relayed even when the fund NAV is old (never on mainnet)
+          args=(--deployment deployments/testnet-app.json --once --state keeper-state.json --allow-stale-nav)
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
           fi
