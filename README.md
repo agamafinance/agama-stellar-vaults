@@ -12,10 +12,8 @@ flowchart LR
     U[User] -- "USDC deposit / agUSD redeem (SEP-56)" --> V["agUSD Vault<br/>SEP-56 + SEP-41<br/>FIFO redemption queue"]
     V -- "total_value()" --> E["Allocation Engine<br/>reserve floor · caps"]
     E -- "release / allocate" --> V
-    E --> PC["Private credit adapter<br/>Tenka tkUSD (Ethereum)"]
-    E --> EF["Etherfuse adapter<br/>CETES / USTRY (Stellar SAC)"]
-    PC -- "lastprice (SEP-40)" --> O["Agama Oracle<br/>SEP-40"]
-    EF -- "lastprice (SEP-40)" --> O
+    E --> PC["Private credit adapter<br/>Tenka tkUSD (Ethereum, via CCTP)"]
+    PC -- "lastprice (SEP-40)" --> O["Agama Oracle<br/>SEP-40 · TKUSD feed"]
     R[Reporters] -- "set_price" --> O
 ```
 
@@ -25,7 +23,6 @@ flowchart LR
 | Allocation Engine | `contracts/allocation-engine` | OZ `Ownable`, `Pausable` |
 | Oracle | `contracts/oracle` | SEP-40, OZ `Ownable` |
 | Private credit adapter | `adapters/private-credit` | `StrategyAdapter`, reads SEP-40 |
-| Etherfuse adapter | `adapters/etherfuse` | `StrategyAdapter`, holds the Stablebond SAC, reads SEP-40 |
 | Shared interfaces | `crates/agama-interfaces` | SEP-40 types, adapter / engine / vault clients |
 
 - How it works: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)

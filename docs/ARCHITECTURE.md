@@ -82,23 +82,6 @@ idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶
 `max_age` (14 days: Tenka treats a NAV as stale after one missed week). Every fill the operator reports is
 checked against the oracle price within `max_slippage_bps`.
 
-### Etherfuse Stablebonds
-
-Stablebonds (CETES, USTRY, TESOURO) are classic Stellar assets with a Stellar Asset Contract, bought and sold
-through Etherfuse's API by a KYB'd account, not through an on-chain pool. The adapter follows the same
-operator-settled model, except the bonds sit on the adapter itself:
-
-```
-idle USDC ──dispatch──▶ usdc_in_transit ──confirm_purchase(usdc, bonds)──▶ bonds on the adapter
-    ▲                        │                                                 │
-    └─────cancel_transit─────┘                              dispatch_bonds ────┘
-    └──────settle_sale(bonds, usdc) ◀── bonds_in_transit ◀────────────────────┘
-```
-
-`confirm_purchase` pulls the bonds from the operator and `settle_sale` pulls the USDC, in the same call as the
-bookkeeping. `total_value = idle + usdc_in_transit + (bonds held + bonds_in_transit) × price`, price from a SEP-40
-feed (Etherfuse publishes one on-chain: base USD, 14 decimals), refused when older than `max_age` (1 hour).
-
 ## Oracle
 
 SEP-40 read interface (`lastprice`, `price`, `prices`, `decimals`, `resolution`, `base`, `assets`), so
@@ -115,7 +98,7 @@ the future. Freshness is checked by each consumer.
 | --- | --- | --- |
 | Owner (multisig) | all | configure, register adapters, caps, pause, force a price |
 | Curator | engine | allocate / deallocate |
-| Operator | private credit and Etherfuse adapters | dispatch, confirm purchases / subscriptions, settle sales / redemptions |
+| Operator | private credit adapter | dispatch, confirm subscriptions, settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |
 | Anyone | vault | process the redemption queue |
 
@@ -124,9 +107,9 @@ the future. Freshness is checked by each consumer.
 `scripts/keeper.py` runs the off-chain duties, each round (default every 5 minutes):
 
 - relays the tkUSD share price (`MasterVault.convertToAssets(1e6)` on Ethereum) to the `TKUSD` feed;
-- relays the Stablebond price from Etherfuse's SEP-40 aggregator, with Etherfuse's timestamp;
 - processes the redemption queue when liquidity allows (simulated first, sent only if a request clears);
-- checks that the vault values (no stale price) and alerts otherwise.
+- checks that the vault values (no stale price) and alerts otherwise;
+- once a day, extends the TTL of every contract instance.
 
 A price move beyond a feed's deviation bound is never pushed by the keeper: it alerts, and the owner decides
 (`force_price`).

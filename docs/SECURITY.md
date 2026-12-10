@@ -25,8 +25,6 @@
 - **Owner** (intended: multisig) can change the engine, register adapters, set caps, pause, change the
   adapter operator and force an oracle price. A compromised owner can redirect capital via a malicious adapter.
 - **Curator** decides allocations, bounded by caps and the reserve floor.
-- **Etherfuse operator** executes Stablebond orders through the Etherfuse API; bonds are held on the adapter, so
-  only in-transit amounts depend on the operator.
 - **Bridge route** (`set_bridge`, owner): decides the Ethereum account bridged USDC is minted to. With the owner
   compromised it can be pointed elsewhere; production puts it behind the owner multisig, and the recipient must
   be the Agama Safe that holds the tkUSD, not an EOA (testnet uses the Agama Sepolia account).
@@ -34,8 +32,8 @@
   off-chain tkUSD position and reports unit counts. Fills are bounded by
   the oracle price (`max_slippage_bps`); the position itself must be reconciled against Ethereum from events.
 - **Reporters** set prices within the deviation bound per `resolution` window; larger moves need the owner.
-- **Owner write-offs**: `write_off_transit` (both adapters) and `write_off_sale` (Etherfuse) recognise a loss on
-  amounts handed to the operator that will not come back. `max_slippage_bps` is capped at 500.
+- **Owner write-offs**: `write_off_transit` recognises a loss on amounts handed to the operator that will not
+  come back; it requires the vault paused. `max_slippage_bps` is capped at 500.
 
 ## Design choices
 
@@ -60,17 +58,14 @@ no exit fee, and one stale adapter price freezes valuation for the whole vault.
 
 ## Pre-audit hardening (Dec 2026, second pass)
 
-Four independent reviews (vault and queue, engine, Tenka adapter and CCTP, oracle and Etherfuse) and a stateful
+Four independent reviews (vault and queue, engine, Tenka adapter and CCTP, oracle and a since-removed Etherfuse adapter) and a stateful
 fuzzing harness. Fixed, each with a regression test:
 
 - **Queue at zero NAV** (medium): `process_redeems` burned queued shares for 0 USDC after a total write-down, handing
   the recovery to the remaining holders. It now stops; `max_deposit` / `max_mint` return 0 in that state too.
 - **Dust request blocking Tenka** (medium): any pending request, however small, blocked every `dispatch`. The adapter
   now holds back only the queue's shortfall (`queue_shortfall_given`, summed without re-entry).
-- **Dust bonds** (medium): bonds sent to the Etherfuse adapter by anyone changed its value and could make an empty
-  adapter depend on a stale price (freezing the vault). Held bonds are now an internal count, capped by the real
-  balance (an issuer clawback lowers it); the owner can `recognise_bonds` a real surplus. Bonds returned by plain
-  transfer are not counted until recognised, so check `bonds` against the balance before `remove_adapter`.
+- **Dust bonds** (medium, Etherfuse adapter): fixed, then moot: the adapter was removed (Agama is 100% tkUSD).
 - **Oracle window boundary** (low): a reporter could move a price 2x the bound upward across a window boundary
   (3x peak to trough). A push is now bounded against both the current and the previous window's anchor: any
   price is within `max_deviation_bps` of both, so the swing between two prices is at most 2x the bound, never a
@@ -108,8 +103,6 @@ temporarily; caps are allocation-time (see invariant 7).
 
 ## Open points before mainnet
 
-- Etherfuse: KYB of the operator account, API order flow (quote, order, webhooks), and whether to read Etherfuse's
-  SEP-40 aggregator directly instead of relaying it through the Agama oracle.
 - Tenka integration (see `docs/TENKA_VERIFICATION.md`): official Sepolia address book and source commit, KYC of the
   Agama account on Sepolia (Tenka's KYC desk role is unassigned there, only Tenka can grant it), USDC↔AUSD swap
   or USDC acceptance (the CCTP route Stellar → Sepolia is live and tested), spread fee vs `max_slippage_bps`, and a production reporter relaying
@@ -122,4 +115,22 @@ temporarily; caps are allocation-time (see invariant 7).
 reporter accounts and generated users, relaying the live tkUSD share price from Tenka's Sepolia Master Vault. It
 checks every invariant above after each phase and asserts the expected refusals (access control, caps, reserve
 floor, oracle deviation, fill bounds, queue ordering, pause, stale price). Last run: `deployments/testnet-battery.log`.
-CETES is priced from Etherfuse's live mainnet SEP-40 aggregator, relayed into the testnet oracle.
+
+## Fifth pass (Soroban resource limits) and scope change
+
+Every entry point was measured against mainnet's per-transaction limits (protocol 30: 400M instructions,
+40 MiB memory, 400 footprint entries, 200 writes, 16 KiB of events) at the worst case the engine allows
+(10 adapters, queues of 10–150).
+
+- **`process_redeems` event size** (medium): each paid request emits two events (376 bytes), so a call with
+  `max` ≥ 45 exceeded the 16 KiB event limit and failed. A call now pays at most `MAX_PAID_PER_CALL = 40`;
+  callers loop on the return value. Nothing could lock: a smaller `max` always worked.
+- **Repeated valuation** (medium, headroom): `redeem` valued the vault four times (engine and every adapter and
+  oracle each time), using about 62% of the memory limit at 10 adapters. Each entry point now takes one
+  `Snapshot` (liquid, deployed, supply) and derives every conversion and limit from it. The Tenka adapter caches
+  the USDC and oracle decimals.
+- **Storage TTL** (low): reads never extend an instance's TTL. Deposits and exits now extend the vault's
+  instance, and the keeper extends every contract instance daily.
+
+Scope: Agama allocates 100% to Tenka tkUSD. The Etherfuse Stablebond adapter and the CETES feed were removed;
+the engine keeps its multi-adapter interface (caps, up to 10 adapters) for future strategies.
