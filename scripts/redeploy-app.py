@@ -34,7 +34,7 @@ import urllib.request
 
 ap = argparse.ArgumentParser()
 ap.add_argument("deployment", nargs="?", default="deployments/testnet-app.json")
-ap.add_argument("--force", action="store_true", help="open the feed even if >1% off the old oracle")
+ap.add_argument("--force", action="store_true", help="open the feed even if >1%% off the old oracle")
 A = ap.parse_args()
 
 DEP = A.deployment
