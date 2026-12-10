@@ -522,3 +522,16 @@ fn a_one_stroop_donation_does_not_reopen_a_written_off_vault() {
         .is_err());
     assert_eq!(s.vault.max_deposit(&mallory), 0);
 }
+
+#[test]
+fn deposits_and_exits_leave_a_sep41_trail() {
+    use soroban_sdk::testutils::Events as _;
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    // events of the last invocation, as XDR debug text
+    let last = |s: &Setup| std::format!("{:?}", s.e.events().all().events());
+    s.deposit(&alice, 100 * USDC);
+    assert!(last(&s).contains("StringM(mint)"));
+    s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
+    assert!(last(&s).contains("StringM(burn)"));
+}

@@ -15,6 +15,8 @@ use stellar_contract_utils::{
 };
 use stellar_tokens::{
     fungible::{
+        burnable::emit_burn,
+        emit_mint,
         total_supply::{total_supply, TotalSupplyOverrides},
         ContractOverrides,
     },
@@ -174,6 +176,8 @@ impl VaultOverrides for AgamaVault {
         }
         Vault::deposit_internal(e, &receiver, assets, shares, &from, &operator);
         emit_deposit(e, &operator, &from, &receiver, assets, shares);
+        // SEP-41 trail: share balances can be rebuilt from token events alone.
+        emit_mint(e, &receiver, shares);
         shares
     }
 
@@ -199,6 +203,8 @@ impl VaultOverrides for AgamaVault {
         let assets = to_assets(e, shares, Rounding::Ceil);
         Vault::deposit_internal(e, &receiver, assets, shares, &from, &operator);
         emit_deposit(e, &operator, &from, &receiver, assets, shares);
+        // SEP-41 trail: share balances can be rebuilt from token events alone.
+        emit_mint(e, &receiver, shares);
         assets
     }
 
@@ -231,6 +237,7 @@ impl VaultOverrides for AgamaVault {
         let shares = to_shares(e, assets, Rounding::Ceil);
         Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
         emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
+        emit_burn(e, &owner, shares);
         shares
     }
 
@@ -265,6 +272,7 @@ impl VaultOverrides for AgamaVault {
         }
         Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
         emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
+        emit_burn(e, &owner, shares);
         assets
     }
 }
