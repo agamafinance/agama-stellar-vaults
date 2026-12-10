@@ -211,6 +211,9 @@ enum DataKey {
     LossBudget,
     /// The current loss window: (start, loss booked in it).
     LossWindow,
+    /// (amount, start, end): fill gains or losses against the unlocked
+    /// valuation, released linearly until `end`.
+    Deferred,
 }
 
 /// Length of the fill-loss window.
@@ -438,11 +441,66 @@ fn units_value(e: &Env, c: &Config, units: i128, read: Read) -> i128 {
     .unwrap_or_else(|| panic_with_error!(e, AdapterError::Overflow))
 }
 
-/// The position's value: `idle + in_transit + units × unlocked price`.
+/// The position's value: `idle + in_transit + units × unlocked price`, less
+/// what is still deferred.
 fn value(e: &Env, c: &Config) -> i128 {
     idle(e, c)
         + get(e, &DataKey::InTransit)
         + units_value(e, c, get(e, &DataKey::Units), Read::Unlocked)
+        - deferred(e)
+}
+
+/// The part of past fills' raw-versus-unlocked difference not released yet.
+/// A fill trades units at the raw price while they are valued at the
+/// unlocked one: booking the difference at once would release the locked
+/// part of a NAV rise in one step (a redemption) or drop and re-release it
+/// (a subscription), both front-runnable. It is released on the oracle's own
+/// schedule instead (stateful fuzz, ninth pass).
+fn deferred(e: &Env) -> i128 {
+    let Some((amount, start, end)) = e
+        .storage()
+        .instance()
+        .get::<_, (i128, u64, u64)>(&DataKey::Deferred)
+    else {
+        return 0;
+    };
+    let now = e.ledger().timestamp();
+    if now >= end || end <= start {
+        return 0;
+    }
+    // remaining fraction of the span
+    let span = (end - start) as i128;
+    let left = (end - now) as i128;
+    amount.checked_mul(left).map_or(amount, |v| v / span)
+}
+
+/// Defers the raw-versus-unlocked difference of `units` just traded.
+fn defer(e: &Env, c: &Config, units: i128, fill: Fill) {
+    let raw = units_value(e, c, units, Read::Raw);
+    let unlocked = units_value(e, c, units, Read::Unlocked);
+    let gap = raw - unlocked;
+    if gap <= 0 {
+        return;
+    }
+    let now = e.ledger().timestamp();
+    let feed_end = UnlockedPriceClient::new(e, &c.oracle).unlock_end(&c.feed);
+    if feed_end <= now {
+        return;
+    }
+    let signed = match fill {
+        Fill::Redemption => gap,
+        Fill::Subscription => -gap,
+    };
+    let old_end = e
+        .storage()
+        .instance()
+        .get::<_, (i128, u64, u64)>(&DataKey::Deferred)
+        .map_or(0, |d| d.2);
+    let end = feed_end.max(old_end);
+    let amount = deferred(e) + signed;
+    e.storage()
+        .instance()
+        .set(&DataKey::Deferred, &(amount, now, end));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -484,6 +542,7 @@ fn try_fill(
     if loss > 0 {
         charge_loss(e, c, loss, uncounted)?;
     }
+    defer(e, c, units, fill);
     Ok(())
 }
 
@@ -512,8 +571,10 @@ fn loss_windows(e: &Env) -> (u64, i128, i128, i128) {
         .get::<_, (u64, i128, i128, i128)>(&DataKey::LossWindow);
     match stored {
         Some(w) if now < w.0.saturating_add(LOSS_WINDOW_SECS) => w,
-        Some((start, loss, _, base)) if now < start.saturating_add(2 * LOSS_WINDOW_SECS) => {
-            (now, 0, loss, base)
+        // the carried loss counts, but the base is measured afresh: a stale
+        // high base must not outlive the position (ninth-pass review)
+        Some((start, loss, _, _)) if now < start.saturating_add(2 * LOSS_WINDOW_SECS) => {
+            (now, 0, loss, 0)
         }
         _ => (now, 0, 0, 0),
     }
@@ -532,7 +593,7 @@ fn charge_loss(e: &Env, c: &Config, loss: i128, uncounted: i128) -> Result<(), A
     // A fresh budget measures on today's value; while losses are counted
     // (this window's or the carried one's), on the larger of that and the
     // value the first of them was measured on.
-    let base = if used == 0 && prev == 0 {
+    let base = if used == 0 {
         now_value
     } else {
         now_value.max(stored_base)
@@ -897,6 +958,11 @@ impl PrivateCreditAdapter {
         }
         put(e, &DataKey::Unbooked, unbooked - usdc);
         UnbookedReleased { usdc }.publish(e);
+    }
+
+    /// Fill differences still being released into `total_value`.
+    pub fn deferred(e: &Env) -> i128 {
+        deferred(e)
     }
 
     pub fn unbooked(e: &Env) -> i128 {

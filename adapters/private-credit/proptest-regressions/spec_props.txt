@@ -7,3 +7,5 @@
 cc 1ad0b2d77e775a4012a7bce27db2a0e672279fdb61aa98e7f8aca98d7e3085bf # shrinks to budget = 42, unlock = 0, ops = [Receive(24, 0, false), Subscribe(20, 92), Tick(124177, 0), Tick(190061, 0), Subscribe(13, 0), Tick(174915, 0), Redeem(51, 0), Tick(115643, 0), Subscribe(67, 95)]
 cc 41c7448e39ce1d80e7aa562a266cfdc56a9c73bfc35d40846b9787f77c26287d # shrinks to budget = 11, unlock = 0, ops = [Relay(10000000), Subscribe(1, 1), Redeem(83, 0), Hold(31), Subscribe(15, 95)]
 cc c76784da8c6ec5626b33cff158af336cf2ce83ff7c7ae96a5fa771be90d2d4a7 # shrinks to budget = 1, unlock = 0, ops = [Receive(2, 51, false)]
+cc 24a4ba0d0d68cf0f7ab1195f8df5767d95d6904dcff66253498cf16add1d46a5 # shrinks to budget = 1, unlock = 604800, ops = [Tick(0, 1), Relay(10000000), Redeem(1, 0)]
+cc 66813ffb180e627077e78e9f59a3a6c1b3f17cfd92a33e1a275653ab0a038e92 # shrinks to offs = [(26, 30, 0), (4, 55, 113619), (2, 40, 0), (1, 0, 0), (1, 0, 0), (1, 0, 0), (1, 0, 0), (1, 0, 157), (5, 41, 141441), (18, 47, 126746), (22, 50, 81937), (4, 21, 133255), (11, 49, 159719), (19, 45, 71983), (1, 54, 64572), (19, 22, 167510), (4, 13, 29005), (12, 88, 118072)]

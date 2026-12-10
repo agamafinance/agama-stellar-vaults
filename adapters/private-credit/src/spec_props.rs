@@ -21,7 +21,10 @@ fn check_value(s: &S) {
     let price = s.oracle.unlocked_price(&feed()).unwrap().price;
     let units = s.a.units() * price / TK;
     assert_eq!(s.a.available(), bal - unbooked);
-    assert_eq!(s.a.total_value(), bal - unbooked + s.a.in_transit() + units);
+    assert_eq!(
+        s.a.total_value(),
+        bal - unbooked + s.a.in_transit() + units - s.a.deferred()
+    );
 }
 
 fn raw(s: &S) -> i128 {
@@ -91,7 +94,7 @@ impl Model {
         let (start, used) = s.a.loss_window();
         let carried = s.a.loss_carried();
         let now_value = s.a.total_value() - uncounted;
-        let base = if used == 0 && carried == 0 {
+        let base = if used == 0 {
             now_value
         } else {
             now_value.max(s.a.loss_base())
@@ -310,10 +313,8 @@ proptest! {
                 prop_assert_eq!(used, 0);
                 prop_assert!(used_before == 0 || now >= start + LOSS_WINDOW_SECS);
                 start = st;
-                // a carried loss keeps the base it was measured on
-                if s.a.loss_carried() == 0 {
-                    max_value = s.a.total_value();
-                }
+                // each window measures its budget afresh
+                max_value = s.a.total_value();
             }
             max_value = max_value.max(s.a.total_value());
             let units = (s.a.units() * pct as i128 / 100).max(1);
@@ -324,8 +325,11 @@ proptest! {
             prop_assert!(st == start || used_before == 0);
             start = st;
             used_before = used;
+            // the carried loss was measured on its own window's value; it
+            // only bounds this window once a loss is charged in it
+            let carried = if used > 0 { s.a.loss_carried() } else { 0 };
             prop_assert!(
-                (used + s.a.loss_carried()) * BPS <= max_value * bps,
+                (used + carried) * BPS <= max_value * bps,
                 "{} lost in a window, budget of {}", used, max_value
             );
         }

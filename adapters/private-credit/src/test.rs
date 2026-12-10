@@ -848,10 +848,13 @@ fn the_valuation_unlocks_a_rise_fills_use_the_raw_price() {
     assert_eq!(s.a.total_value(), 100 * USDC);
     s.e.ledger().set_timestamp(101 * DAY + WEEK / 2);
     assert_eq!(s.a.total_value(), 100 * USDC + USDC / 20);
-    // a redemption at the raw price loses nothing against it
+    // a redemption at the raw price loses nothing against it, and does not
+    // release the locked half of the step at once (stateful fuzz F1)
     s.mint.mint(&s.operator, &(100 * USDC));
+    let v = s.a.total_value();
     s.a.settle_redemption(&(50 * TK), &(50 * USDC * 1001 / 1000));
     assert_eq!(s.a.loss_window().1, 0);
+    assert!((s.a.total_value() - v).abs() <= 1, "no jump");
     // one paid at the half-unlocked price is short of the raw value
     s.a.settle_redemption(&(20 * TK), &(20 * USDC * 10005 / 10000));
     assert_eq!(s.a.loss_window().1, 20 * USDC / 2_000);
@@ -1076,4 +1079,29 @@ fn unbooked_usdc_can_be_released_with_the_vault_paused() {
     s.a.release_unbooked(&(50 * USDC));
     assert_eq!(s.a.unbooked(), 0);
     assert_eq!(s.a.available(), 50 * USDC);
+}
+
+#[test]
+fn a_fill_during_an_unlock_does_not_move_the_value() {
+    // Stateful fuzz F1: a fill at the raw price booked the locked part of a
+    // NAV rise at once (redemption up, subscription down), front-runnable.
+    let s = setup();
+    s.oracle.set_unlock_secs(&feed(), &WEEK);
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(1_000 * USDC));
+    s.a.confirm_subscription(&(500 * USDC), &(500 * TK));
+    s.price(PRICE_ONE * 1004 / 1000, 101 * DAY); // +0.4%
+    s.e.ledger().set_timestamp(101 * DAY + 60);
+    s.mint.mint(&s.operator, &(1_000 * USDC));
+    let v0 = s.a.total_value();
+    // redeem everything at the raw price
+    s.a.settle_redemption(&(500 * TK), &(500 * USDC * 1004 / 1000));
+    assert!((s.a.total_value() - v0).abs() <= 1);
+    // subscribe again at the raw price
+    let v1 = s.a.total_value();
+    s.a.confirm_subscription(&(251 * USDC), &(250 * TK));
+    assert!((s.a.total_value() - v1).abs() <= 2 * USDC / 1000 + 1);
+    // the difference is released on the oracle's schedule
+    s.e.ledger().set_timestamp(101 * DAY + WEEK);
+    assert_eq!(s.a.deferred(), 0);
 }
