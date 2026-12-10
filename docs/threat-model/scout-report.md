@@ -17,7 +17,6 @@ th:first-child {min-width: 20%;width: 20%;}
 | <span style="color:green">Crate</span> | <span style="color:green">Status</span> | <span style="color:green">Critical</span> | <span style="color:green">Medium</span> | <span style="color:green">Minor</span> | <span style="color:green">Enhancement</span> | 
 | - | - | - | - | - | - | 
 | agama_allocation_engine | Analyzed | 0 | 0 | 0 | 0 | 
-| agama_etherfuse_adapter | Analyzed | 0 | 0 | 0 | 0 | 
 | agama_integration_tests | <span style="color:red">Compilation errors</span> | N/A | N/A | N/A | N/A | 
 | agama_interfaces | Analyzed | 0 | 0 | 0 | 0 | 
 | agama_oracle | Analyzed | 0 | 0 | 0 | 0 | 
