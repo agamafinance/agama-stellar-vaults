@@ -6,7 +6,8 @@
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
 #   [RESERVE_BPS=0] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] \
-#   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address>] \
+#   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
+#    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
 #   ./scripts/deploy-testnet.sh
 #
 # SOURCE is the owner. Roles default to the owner; on mainnet the owner is a
@@ -63,6 +64,10 @@ if [ -n "${CCTP_RECIPIENT:-}" ]; then
   R=$(echo "$CCTP_RECIPIENT" | tr 'A-F' 'a-f' | sed 's/^0x//')
   BRIDGE="{\"token_messenger\":\"$CCTP_MESSENGER\",\"domain\":${CCTP_DOMAIN:-0},\"mint_recipient\":\"000000000000000000000000$R\",\"max_fee_bps\":0,\"min_finality\":2000}"
   invoke "$TENKA" set_bridge --bridge "$BRIDGE"
+  # Redemptions come back minted to the adapter itself (receive_redemption).
+  if [ -n "${CCTP_TRANSMITTER:-}" ]; then
+    invoke "$TENKA" set_transmitter --transmitter "$CCTP_TRANSMITTER"
+  fi
 fi
 
 invoke "$VAULT" set_engine --engine "$ENGINE"
