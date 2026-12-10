@@ -495,3 +495,24 @@ fn noise_does_not_restart_a_running_unlock() {
         ONE + 2 * step
     );
 }
+
+#[test]
+fn chained_small_rises_near_the_end_do_not_release_fast() {
+    // Ninth pass: keeping the end time for any rise of at most 1 bp let a
+    // reporter chain such rises in the last minute of a release and get
+    // them out almost at once.
+    let (e, rep, c) = unlocking();
+    let step = ONE / 1_000;
+    push(&e, &c, &rep, ONE + step, T0 + 10);
+    let t = T0 + 10 + WEEK - 60;
+    let mut p = ONE + step;
+    for i in 0..50 {
+        p += p / 10_000; // +1 bp
+        push(&e, &c, &rep, p, t + i);
+    }
+    // an hour later almost none of the extra ~0.5% is out
+    let out = unlocked_at(&e, &c, t + 3_600);
+    assert!(out < ONE + step + (p - ONE - step) / 100, "{out} of {p}");
+    // a week later all of it is
+    assert_eq!(unlocked_at(&e, &c, t + 50 + WEEK), p);
+}

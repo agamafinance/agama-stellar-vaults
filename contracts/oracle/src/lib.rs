@@ -351,27 +351,47 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
                 return;
             }
             let end = u.start.saturating_add(u.secs);
-            let running = now < end && u.target > u.base;
-            // Keep the running unlock's end time for a move that stays within
-            // what is still locked, or adds at most 1 bp to it: rounding noise
-            // in the relayed price must not restart the release (it would
-            // never finish), and a stale read just below the target must not
-            // wipe it. A fall below the released price applies at once; a
-            // real new rise starts its own full release.
-            let small_rise = price > u.target && (price - u.target).saturating_mul(BPS) <= u.target;
-            if running && price >= cur && (price < u.target || small_rise) {
+            let remaining = end.saturating_sub(now);
+            if price < cur {
+                // a fall below what is released applies at once
+                Unlock {
+                    base: price,
+                    target: price,
+                    start: now,
+                    secs,
+                }
+            } else if remaining == 0 || u.target <= u.base {
+                // nothing running: a rise starts a full release
                 Unlock {
                     base: cur,
                     target: price,
                     start: now,
-                    secs: end - now,
+                    secs,
                 }
             } else {
+                // A move while a release runs keeps its end time for what was
+                // already locked; any part above the old target gets at least
+                // its full share of `secs`: the release takes
+                // max(remaining, secs * new_part / locked_after). Rounding
+                // noise or a stale read below the target keeps the end time,
+                // while chained small rises near the end cannot release a
+                // step faster than `unlock_secs` would (full review, ninth
+                // pass).
+                let new_part = (price - u.target).max(0);
+                let locked = price - cur;
+                let span = if new_part == 0 || locked == 0 {
+                    remaining
+                } else {
+                    let share = (secs as i128)
+                        .checked_mul(new_part)
+                        .map_or(secs as i128, |v| v / locked);
+                    (remaining as i128).max(share) as u64
+                };
                 Unlock {
-                    base: if price >= cur { cur } else { price },
+                    base: cur,
                     target: price,
                     start: now,
-                    secs,
+                    secs: span.min(secs).max(1),
                 }
             }
         }
