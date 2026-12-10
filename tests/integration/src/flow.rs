@@ -408,3 +408,25 @@ fn with_unlocking_a_fall_reaches_the_share_price_at_once() {
         .set_price(&s.reporter, &tkusd(), &(ONE * 999 / 1000), &T_PUSH);
     assert_eq!(s.vault.total_assets(), 999_000 * USDC);
 }
+
+#[test]
+fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
+    // Full review F4: unbooked USDC is outside `total_value` and `available`,
+    // so removing the adapter stranded it.
+    let s = deploy();
+    let alice = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.engine.allocate(&s.tenka.address, &(100 * USDC));
+    s.vault.pause(&s.owner);
+    s.tenka.hold_received(&(40 * USDC));
+    s.vault.unpause(&s.owner);
+    assert!(s.engine.try_remove_adapter(&s.tenka.address).is_err());
+    // released back to idle, the removal returns everything to the vault
+    s.vault.pause(&s.owner);
+    s.tenka.release_unbooked(&(40 * USDC));
+    s.vault.unpause(&s.owner);
+    let before = s.vault.total_assets();
+    s.engine.remove_adapter(&s.tenka.address);
+    assert_eq!(s.usdc.balance(&s.tenka.address), 0);
+    assert_eq!(s.vault.total_assets(), before);
+}

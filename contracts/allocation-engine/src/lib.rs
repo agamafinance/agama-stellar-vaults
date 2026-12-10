@@ -33,8 +33,8 @@ mod test;
 
 use agama_interfaces::{AllocationEngineView, StrategyAdapterClient, VaultLiquidityClient, BPS};
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
-    Env, Map, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    Address, Env, Map, Symbol, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::pausable::{self, Pausable};
@@ -316,7 +316,12 @@ impl AllocationEngine {
         if idle > 0 {
             client.withdraw(&idle, &vault(e));
         }
-        if client.total_value() != 0 {
+        // USDC still on the adapter after its idle balance came back is held
+        // outside the books (unbooked receipts): removing the adapter would
+        // strand it. The owner releases or books it first.
+        if client.total_value() != 0
+            || token::Client::new(e, &client.asset()).balance(&adapter) != 0
+        {
             panic_with_error!(e, EngineError::AdapterNotEmpty);
         }
         let mut list = adapters(e);
