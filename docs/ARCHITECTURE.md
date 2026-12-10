@@ -24,9 +24,11 @@ Private credit cannot be sold back within a block, so exits have two paths:
    queued shares are worth today (rounded up). The queue is always covered first, so a later holder cannot
    jump it, and a small request cannot close exits for everyone.
 2. **Queued** (`request_redeem` → `process_redeems` → `claim`), ERC-7540 style:
-   - `request_redeem` moves shares into the vault's custody. They stay in the supply and keep earning.
+   - `request_redeem` moves shares into the vault's custody. They stay in the supply, but stop earning: the
+     request records its value when made, and is paid the lower of that and its value when processed.
    - `process_redeems(max)` (permissionless) walks the queue in order, at most `max` entries per call
-     (cancelled ones count), and returns how many it consumed. Each request is priced at that moment, its
+     (cancelled ones count), and returns how many it consumed. A request capped at its quote burns only the shares
+     the payment is worth and returns the rest to the owner (processing never moves the share price); its
      shares are burned and its USDC is set aside in `reserved_assets`. Processing stops at the first request
      the liquidity cannot cover.
    - `claim` pays the holder. It works while the vault is paused.
@@ -62,8 +64,8 @@ With a bridge set (`set_bridge`, owner), `dispatch` approves Circle's TokenMesse
 and calls `deposit_for_burn`: the USDC is burned on Stellar and minted on Ethereum to the configured account
 (`mint_recipient`, the Agama account that subscribes tkUSD at Tenka). It never passes through a Stellar account,
 so the operator can start a dispatch but cannot choose where it goes. CCTP carries 6-decimal USDC, so a bridged
-dispatch must be a multiple of 10 stroops (`NotBridgeable`); Circle may keep up to `max_fee_bps` (capped at 1%)
-as the fast-transfer fee. Without a bridge, `dispatch` sends the USDC to the operator as before.
+dispatch must be a multiple of 10 stroops (`NotBridgeable`); the fee ceiling is 0 (`MAX_BRIDGE_FEE_BPS`): CCTP V2
+standard transfers to Ethereum are free; a route with a fee needs a new adapter. Without a bridge, `dispatch` sends the USDC to the operator as before.
 
 The way back is a CCTP transfer from Ethereum straight to the adapter. The Agama account burns the redemption
 proceeds with `mintRecipient` and `destinationCaller` both set to the adapter's 32-byte contract id (Circle's

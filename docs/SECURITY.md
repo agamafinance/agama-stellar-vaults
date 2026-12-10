@@ -15,9 +15,10 @@
 7. After every `allocate`: free liquidity (liquid USDC minus what the queue is owed) ≥ floor, and each adapter /
    originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
    push an adapter's share above its cap without any allocation; the curator rebalances, nothing is forced.
-8. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
-9. A queued request is worth at least 1 USDC, with no exception: queue spam costs 1 USDC of locked value per
-   entry. Positions under 1 USDC leave through `redeem` / `withdraw` or the agUSD/USDC pool.
+8. A missing or stale price makes `total_assets` panic while the adapter holds units: no entry or exit happens
+   at an unpriced NAV, and the `max_*` views return 0 instead of reverting.
+9. A queued request is worth at least 1 USDC when it is made, with no exception: queue spam costs 1 USDC of
+   locked value per entry. Positions under 1 USDC leave through `redeem` / `withdraw` or the agUSD/USDC pool.
 10. Tenka `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
 
 ## Trust assumptions
@@ -42,7 +43,7 @@
 - Decimals offset 0: agUSD has USDC's 7 decimals. The OpenZeppelin virtual share still applies, and
   **deployment must seed the vault with a first deposit that is never redeemed** (inflation / donation attack;
   see `donation_attack_is_unprofitable_after_seed_deposit`).
-- Queued redemptions are priced when processed, not when requested (the holder keeps the yield and the risk
+- Queued redemptions are priced when processed, not when requested (superseded by the seventh pass: paid the lower of the two values; the holder
   until then).
 - No fees in this version.
 - Deposits are refused when shares exist but `total_assets` is zero (a full write-down).
@@ -77,7 +78,7 @@ fuzzing harness. Fixed, each with a regression test:
   window a depositor could time. Finality must be 1000 or 2000.
 - **Reserve floor** (low): computed on free liquidity, not on USDC already owed to the queue.
 - **Dust blocking `remove_adapter`** (low): idle USDC is swept back to the vault before the emptiness check.
-- **Queue spam** (low): 1 USDC minimum per request (whole balance excepted); a processing call values the vault once.
+- **Queue spam** (low): 1 USDC minimum per request (no exception since the sixth pass); a processing call values the vault once.
 - **Storage TTL** (low): curator operations extend the engine's instance TTL.
 - **Ownership** (info): `renounce_ownership` is disabled on every contract. Transfer and burn events are emitted for
   queue escrow, cancellation and processing; adapters emit `OperatorSet` / `LimitsSet`.
@@ -213,3 +214,44 @@ supply-chain run (`docs/threat-model/scout-triage.md`), and Certora Sunbeam spec
 Residual, documented: a fill during an unlock moves the share price by at most the locked part of the step on
 that fill; the budget window is fixed, so up to twice the budget can be lost across a boundary; the budget must
 be sized to Tenka's real spreads before mainnet.
+
+## Eighth pass (fresh interaction review, off-chain review, runbook, formal checks)
+
+A fresh full review of how the features interact (with PoCs), an off-chain review of the keeper, scripts and
+app, an operator runbook (`docs/RUNBOOK.md`) whose gaps were fixed, and the Sunbeam / z3 / proptest specs
+updated. Fixed:
+
+- **Queue surplus jump** (medium, PoC 476 USDC sandwich on 1M): paying a request its capped quote burned all its
+  shares, stepping the share price up for anyone calling the permissionless `process_redeems`. Only the shares
+  the payment is worth are burned (rounded up); the rest go back to the owner. `MAX_PAID_PER_CALL` is 28 for
+  the extra transfer event.
+- **`force_price` released a running unlock** (medium, PoC 500 to 3,000 USDC): the halt runbook re-forces the
+  last price, and a step past the bound was forced in at once. A forced price now follows the push rules:
+  the current target keeps its release, a rise is released over `unlock_secs`, a fall applies at once.
+- **Unlock restarted by noise** (low): a change within the locked part, or a rise of at most 1 bp, keeps the
+  running release's end time. A stale read below the target no longer wipes it.
+- **Loss budget across a window boundary** (low): the previous window's loss counts until it ended a full
+  window ago, so any 7-day span loses at most the budget.
+- **Loss budget after a large redemption** (low, liveness): the budget is measured on the value when the
+  window's first loss was charged (or more), not on what a large redemption left. A `receive_redemption`
+  outside the slippage band or the budget holds the USDC unbooked instead of reverting (the message would
+  expire).
+- **Stranded unbooked USDC** (low): `release_unbooked` (owner, vault paused) turns it back into idle USDC.
+  Release it before `remove_adapter`, which does not see it.
+- **Retroactive cancel delay** (info): the delay is fixed per request (`unlock_ledger`).
+- **Closing deposits without locking exits**: `set_deposits_closed` (owner, error 3012); migrations retire the
+  old vault with it instead of pausing.
+- **Nothing dispatched while paused**: `dispatch` refuses with 6017 while the vault is paused.
+- **`max_age` capped** at 15 days (`MAX_PRICE_AGE`): a stale Tenka NAV cannot keep the vault open longer.
+- **Events**: `book_received` emits `ReceivedBooked`, distinct from `RedemptionSettled`; `UnbookedReleased`.
+- **Oracle**: unlock interpolation is checked (an overflow returns the target instead of trapping).
+- **Off-chain**: the keeper reads Tenka from at least 3 agreeing RPCs at one pinned block, checks the chain id,
+  confirms falls and large moves over two rounds, pushes only on ≥1 bp or a new NAV, takes its settings from
+  the deployment file, alerts to a webhook, and runs with an unprivileged key. Deploy scripts are resumable
+  and idempotent. The app's bridge sets `destinationCaller` to Circle's forwarder (a zero caller let anyone
+  strand a user's USDC), can resume a burn, validates amounts, and checks what the wallet signs.
+
+Residual: a fill during an unlock still moves the share price by at most the locked part of the step on that
+fill; `remove_adapter` does not see unbooked USDC (release it first); Sunbeam's prover needs a Certora key to
+run (the specs and the z3 proofs run locally).
+
