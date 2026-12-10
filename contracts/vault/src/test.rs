@@ -714,7 +714,8 @@ fn a_held_surplus_does_not_make_a_solvent_vault_look_written_off() {
     s.return_capital(1_000 * USDC);
     s.vault.process_redeems(&5);
     s.engine.set_value(&(85 * USDC)); // a 15% loss on what is deployed
-    assert!(s.vault.total_assets() >= 85 * USDC);
+    // the held part is at most half the gross: never read as written off
+    assert!(s.vault.total_assets() >= 95 * USDC / 2);
     assert!(s.vault.max_redeem(&bob) > 0);
     let carol = s.user(USDC);
     s.vault.deposit(&USDC, &carol, &carol, &carol);

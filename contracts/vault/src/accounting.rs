@@ -66,18 +66,18 @@ pub struct Snapshot {
 pub const SURPLUS_RELEASE_SECS: u64 = 7 * 86_400;
 
 /// What is left of the queue surplus, released linearly, and never more than
-/// a tenth of the gross assets: the surplus belongs to the remaining holders,
-/// so a loss must not let it make a solvent vault read as written off
-/// (tenth-pass review). A real surplus is a week's gain on a queued request
-/// (about 0.1% of it); the cap binds only when such a request dwarfs the rest
-/// of the vault, and a large deposit raises the cap rather than profiting.
+/// half the gross assets: the surplus belongs to the remaining holders, so a
+/// loss must not let it make a solvent vault read as written off (tenth-pass
+/// review). A real surplus is a week's gain on a queued request (about 0.1%
+/// of it): the cap binds only when that request is hundreds of times the
+/// rest of the vault (stateful fuzz F-D found a tenth too tight).
 pub fn held_surplus(e: &Env) -> i128 {
     held_surplus_of(e, liquid_assets(e) + deployed_assets(e))
 }
 
 /// `held_surplus` for a known gross (`liquid + deployed`).
 pub fn held_surplus_of(e: &Env, gross: i128) -> i128 {
-    raw_held_surplus(e).min(gross.max(0) / 10)
+    raw_held_surplus(e).min(gross.max(0) / 2)
 }
 
 fn raw_held_surplus(e: &Env) -> i128 {
