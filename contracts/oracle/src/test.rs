@@ -46,7 +46,7 @@ fn sep40_metadata() {
 #[test]
 fn reporter_pushes_and_sep40_reads() {
     let (e, _, rep, c) = setup();
-    c.set_price(&rep, &tkusd(), &ONE, &999_000);
+    c.force_price(&tkusd(), &ONE, &999_000);
     c.set_price(&rep, &tkusd(), &(ONE + ONE / 100), &999_500);
     let r = Sep40OracleClient::new(&e, &c.address);
     assert_eq!(
@@ -72,7 +72,7 @@ fn reporter_pushes_and_sep40_reads() {
 #[test]
 fn deviation_bound_and_forced_override() {
     let (_, _, rep, c) = setup();
-    c.set_price(&rep, &tkusd(), &ONE, &999_000);
+    c.force_price(&tkusd(), &ONE, &999_000);
     // +3% > 2% bound
     assert!(c
         .try_set_price(&rep, &tkusd(), &(ONE * 103 / 100), &999_001)
@@ -85,7 +85,7 @@ fn deviation_bound_and_forced_override() {
 #[test]
 fn timestamps_must_increase_and_not_be_in_the_future() {
     let (_, _, rep, c) = setup();
-    c.set_price(&rep, &tkusd(), &ONE, &999_000);
+    c.force_price(&tkusd(), &ONE, &999_000);
     assert!(c.try_set_price(&rep, &tkusd(), &ONE, &999_000).is_err());
     assert!(c.try_set_price(&rep, &tkusd(), &ONE, &2_000_000).is_err());
 }
@@ -107,7 +107,8 @@ fn rejects_unknown_feeds_bad_prices_and_strangers() {
 #[test]
 fn history_is_a_bounded_ring() {
     let (e, _, rep, c) = setup();
-    for i in 0..(HISTORY as u64 + 5) {
+    c.force_price(&tkusd(), &ONE, &900_000);
+    for i in 1..(HISTORY as u64 + 5) {
         c.set_price(&rep, &tkusd(), &ONE, &(900_000 + i));
     }
     let r = Sep40OracleClient::new(&e, &c.address);
@@ -131,16 +132,50 @@ fn only_owner_adds_feeds() {
 #[test]
 fn chained_pushes_cannot_walk_past_the_bound_within_a_window() {
     let (e, _, rep, c) = setup();
-    c.set_price(&rep, &tkusd(), &ONE, &999_000);
+    c.force_price(&tkusd(), &ONE, &999_000);
     // +1.5% then another +1.5%: each step is inside 2%, the sum is not
     c.set_price(&rep, &tkusd(), &(ONE * 1015 / 1000), &999_001);
     assert!(c
         .try_set_price(&rep, &tkusd(), &(ONE * 1030 / 1000), &999_002)
         .is_err());
-    // a new window measures from the price it opens on
+    // the next window still checks against the previous one: crossing the
+    // boundary does not reset the bound
     e.ledger().set_timestamp(1_000_000 + 86_400);
-    c.set_price(&rep, &tkusd(), &(ONE * 1030 / 1000), &1_000_100);
+    assert!(c
+        .try_set_price(&rep, &tkusd(), &(ONE * 1030 / 1000), &1_000_100)
+        .is_err());
+    c.set_price(&rep, &tkusd(), &(ONE * 1020 / 1000), &1_000_100);
+    // one more window and the walk can continue from there
+    e.ledger().set_timestamp(1_000_000 + 2 * 86_400);
+    c.set_price(&rep, &tkusd(), &(ONE * 1030 / 1000), &1_000_150);
     // a forced price is the new reference
     c.force_price(&tkusd(), &(ONE * 90 / 100), &1_000_200);
     c.set_price(&rep, &tkusd(), &(ONE * 91 / 100), &1_000_300);
+}
+
+#[test]
+fn a_reporter_cannot_open_a_feed() {
+    let (_, _, rep, c) = setup();
+    // An unbounded first price would become every later push's reference.
+    assert!(c
+        .try_set_price(&rep, &tkusd(), &(1_000 * ONE), &999_000)
+        .is_err());
+    c.force_price(&tkusd(), &ONE, &999_000);
+    c.set_price(&rep, &tkusd(), &(ONE * 101 / 100), &999_001);
+}
+
+#[test]
+fn a_move_across_a_window_boundary_is_bounded_once() {
+    // Audit case: +2% at the end of a window, +2% one second into the next.
+    let (e, _, rep, c) = setup();
+    let t0 = 1_000_000u64;
+    c.force_price(&tkusd(), &ONE, &(t0 - 10));
+    c.set_price(&rep, &tkusd(), &ONE, &t0); // opens the window at t0
+    e.ledger().set_timestamp(t0 + 86_399);
+    c.set_price(&rep, &tkusd(), &(ONE * 102 / 100), &(t0 + 86_399));
+    e.ledger().set_timestamp(t0 + 86_401);
+    assert!(c
+        .try_set_price(&rep, &tkusd(), &(ONE * 102 * 102 / 10_000), &(t0 + 86_401))
+        .is_err());
+    assert_eq!(c.lastprice(&tkusd()).unwrap().price, ONE * 102 / 100);
 }

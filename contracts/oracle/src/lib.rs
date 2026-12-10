@@ -50,6 +50,9 @@ pub enum OracleError {
     FutureTimestamp = 4004,
     DeviationTooLarge = 4005,
     FeedExists = 4006,
+    RenounceDisabled = 4007,
+    /// A feed's first price is set by the owner (`force_price`).
+    NoAnchor = 4008,
 }
 
 #[contracttype]
@@ -77,6 +80,9 @@ enum DataKey {
     /// the current window (`price`) and when that window opened (`timestamp`,
     /// ledger time).
     Anchor(Asset),
+    /// The previous window's anchor price: a push is bounded against both, so
+    /// a move straddling a window boundary is still bounded once.
+    PrevAnchor(Asset),
 }
 
 #[contractevent]
@@ -155,24 +161,46 @@ fn set_anchor(e: &Env, asset: &Asset, price: i128) {
     p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
-/// The window's reference price, opening a new window from `prev` when the
-/// current one is older than `resolution`.
-fn anchor(e: &Env, asset: &Asset, prev: &PriceData) -> PriceData {
+fn set_prev_anchor(e: &Env, asset: &Asset, price: i128) {
+    let key = DataKey::PrevAnchor(asset.clone());
+    let p = e.storage().persistent();
+    p.set(&key, &price);
+    p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// The current window's reference price and the previous window's, opening a
+/// new window from `prev` when the current one is older than `resolution`.
+/// Bounding a push against both keeps a move that straddles a boundary (end
+/// of one window, start of the next) within one `max_deviation_bps`.
+fn anchors(e: &Env, asset: &Asset, prev: &PriceData) -> (i128, i128) {
     let now = e.ledger().timestamp();
-    let current: Option<PriceData> = e
-        .storage()
-        .persistent()
-        .get(&DataKey::Anchor(asset.clone()));
+    let res = resolution(e);
+    let p = e.storage().persistent();
+    let current: Option<PriceData> = p.get(&DataKey::Anchor(asset.clone()));
     match current {
-        Some(a) if now < a.timestamp.saturating_add(resolution(e)) => a,
-        _ => {
+        Some(a) if now < a.timestamp.saturating_add(res) => {
+            let before: i128 = p
+                .get(&DataKey::PrevAnchor(asset.clone()))
+                .unwrap_or(a.price);
+            (a.price, before)
+        }
+        // The previous window is the one that just ended: keep its anchor.
+        Some(a) if now < a.timestamp.saturating_add(res.saturating_mul(2)) => {
+            set_prev_anchor(e, asset, a.price);
             set_anchor(e, asset, prev.price);
-            PriceData {
-                price: prev.price,
-                timestamp: now,
-            }
+            (prev.price, a.price)
+        }
+        // Longer gap: the last price is the only reference.
+        _ => {
+            set_prev_anchor(e, asset, prev.price);
+            set_anchor(e, asset, prev.price);
+            (prev.price, prev.price)
         }
     }
+}
+
+fn within_bound(price: i128, anchor: i128, bps: u32) -> bool {
+    (price - anchor).abs() * BPS <= anchor * bps as i128
 }
 
 fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
@@ -183,7 +211,13 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
         panic_with_error!(e, OracleError::FutureTimestamp);
     }
     let cfg = feed(e, asset);
-    if let Some(prev) = last(e, asset) {
+    let previous = last(e, asset);
+    // A reporter cannot open a feed: its first price would be unbounded and
+    // become the anchor every later push is measured against.
+    if previous.is_none() && !forced {
+        panic_with_error!(e, OracleError::NoAnchor);
+    }
+    if let Some(prev) = previous {
         if timestamp <= prev.timestamp {
             panic_with_error!(e, OracleError::StaleTimestamp);
         }
@@ -191,15 +225,17 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
             // Measured against the price at the start of the window, not the
             // previous push: a reporter cannot walk the price by chaining
             // small steps, the whole move per `resolution` is bounded.
-            let anchor = anchor(e, asset, &prev);
-            let diff = (price - anchor.price).abs();
-            if diff * BPS > anchor.price * cfg.max_deviation_bps as i128 {
+            let (anchor, before) = anchors(e, asset, &prev);
+            if !within_bound(price, anchor, cfg.max_deviation_bps)
+                || !within_bound(price, before, cfg.max_deviation_bps)
+            {
                 panic_with_error!(e, OracleError::DeviationTooLarge);
             }
         }
     }
     if forced {
         set_anchor(e, asset, price);
+        set_prev_anchor(e, asset, price);
     }
     let n = count(e, asset);
     let rec_key = DataKey::Record(asset.clone(), n % HISTORY);
@@ -354,4 +390,10 @@ impl Sep40Oracle for AgamaOracle {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for AgamaOracle {}
+impl Ownable for AgamaOracle {
+    /// Disabled: every contract needs its owner (pause, configuration,
+    /// write-offs); renouncing would freeze it.
+    fn renounce_ownership(e: &Env) {
+        panic_with_error!(e, OracleError::RenounceDisabled);
+    }
+}
