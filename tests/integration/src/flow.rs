@@ -86,13 +86,9 @@ fn deploy<'a>() -> System<'a> {
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&tkusd(), &500);
     oracle.add_feed(&Asset::Stellar(bond_id.clone()), &0);
-    oracle.set_price(&reporter, &tkusd(), &ONE, &(100 * DAY));
-    oracle.set_price(
-        &reporter,
-        &Asset::Stellar(bond_id.clone()),
-        &ONE,
-        &(100 * DAY),
-    );
+    // A feed's first price comes from the owner; reporters follow.
+    oracle.force_price(&tkusd(), &ONE, &(100 * DAY));
+    oracle.force_price(&Asset::Stellar(bond_id.clone()), &ONE, &(100 * DAY));
 
     let tenka_id = e.register(
         PrivateCreditAdapter,
@@ -290,4 +286,48 @@ fn credit_write_down_hits_every_holder_pro_rata() {
     assert_eq!(s.vault.total_assets(), 75 * USDC);
     let _ = &s.owner;
     assert_eq!(s.vault.preview_redeem(&(100 * USDC)), 75 * USDC);
+}
+
+#[test]
+fn a_dust_request_holds_back_only_what_the_queue_needs() {
+    // Audit case: with 0% reserve, a tiny request used to block every
+    // dispatch to Tenka. Now only the queue's shortfall stays idle.
+    let s = deploy();
+    s.engine.set_reserve_floor(&0);
+    s.engine.set_adapter_cap(&s.tenka.address, &10_000);
+    let alice = s.user(1_000_000 * USDC);
+    s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    let mallory = s.user(2 * USDC);
+    s.vault.deposit(&(2 * USDC), &mallory, &mallory, &mallory);
+    s.engine.allocate(&s.tenka.address, &(1_000_002 * USDC));
+    assert_eq!(s.vault.liquid_assets(), 0);
+    s.vault.request_redeem(&USDC, &mallory);
+    assert_eq!(s.vault.process_redeems(&5), 0);
+    // the whole position cannot leave, everything but the request can
+    assert!(s.tenka.try_dispatch(&(1_000_002 * USDC)).is_err());
+    s.tenka.dispatch(&(1_000_000 * USDC));
+    // the curator brings back what the queue needs, and it is paid
+    s.engine.deallocate(&s.tenka.address, &(2 * USDC));
+    assert_eq!(s.vault.process_redeems(&5), 1);
+    assert_eq!(s.vault.claimable(&mallory), USDC);
+}
+
+#[test]
+fn the_reserve_floor_does_not_count_usdc_owed_to_the_queue() {
+    // Audit case: allocate used to count queued exits' USDC towards the floor.
+    let s = deploy(); // floor 10%
+    let alice = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.vault.request_redeem(&(300 * USDC), &alice);
+    // 1000 liquid, 300 owed: 700 free, the floor needs 100 of it
+    assert!(s
+        .engine
+        .try_allocate(&s.tenka.address, &(601 * USDC))
+        .is_err());
+    s.engine.allocate(&s.tenka.address, &(600 * USDC));
+    s.vault.process_redeems(&5);
+    assert!(
+        s.vault.liquid_assets() >= 70 * USDC,
+        "floor still holds after the queue is paid"
+    );
 }
