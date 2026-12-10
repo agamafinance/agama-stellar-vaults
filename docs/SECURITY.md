@@ -4,12 +4,18 @@
 
 1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value()`
 2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
-3. `pending_shares` equals the agUSD held by the vault and the sum of shares in open requests.
+3. `pending_shares` equals the sum of shares in open requests, and the agUSD held by the vault is at least that
+   (agUSD sent to the vault address directly is stuck, not counted).
 4. No capital leaves the vault beyond free liquidity (liquid USDC minus the current value of `pending_shares`).
 5. Synchronous exits never exceed free liquidity, and are zero while paused.
 6. A `process_redeems(max)` call reads at most `max` queue entries, cancelled or not, and always saves the head.
-6. After every `allocate`: liquid USDC ≥ floor, and each adapter / originator / jurisdiction is within its cap.
-7. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
+   Nothing is processed while `total_assets` is zero with shares outstanding.
+7. After every `allocate`: free liquidity (liquid USDC minus what the queue is owed) ≥ floor, and each adapter /
+   originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
+   push an adapter's share above its cap without any allocation; the curator rebalances, nothing is forced.
+8. A missing or stale price makes `total_assets` panic: no entry or exit happens at an unpriced NAV.
+9. A queued request is worth at least 1 USDC, unless it is the holder's whole balance.
+10. Tenka `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
 
 ## Trust assumptions
 
@@ -48,6 +54,34 @@ synchronous exits and allocation for everyone; chained oracle pushes could walk 
 in transit could never be written down; slippage could be set to 100%; deposits after a total write-down were
 mispriced. Each has a regression test. Still open by design: no upgrade path, no timelock on owner setters,
 no exit fee, and one stale adapter price freezes valuation for the whole vault.
+
+## Pre-audit hardening (Dec 2026, second pass)
+
+Four independent reviews (vault and queue, engine, Tenka adapter and CCTP, oracle and Etherfuse) and a stateful
+fuzzing harness. Fixed, each with a regression test:
+
+- **Queue at zero NAV** (medium): `process_redeems` burned queued shares for 0 USDC after a total write-down, handing
+  the recovery to the remaining holders. It now stops; `max_deposit` / `max_mint` return 0 in that state too.
+- **Dust request blocking Tenka** (medium): any pending request, however small, blocked every `dispatch`. The adapter
+  now holds back only the queue's shortfall (`queue_shortfall_given`, summed without re-entry).
+- **Dust bonds** (medium): bonds sent to the Etherfuse adapter by anyone changed its value and could make an empty
+  adapter depend on a stale price (freezing the vault). Held bonds are now an internal count; the owner can
+  `recognise_bonds` a real surplus.
+- **Oracle window boundary** (low): a reporter could move a price twice the bound in two seconds across a window
+  boundary. A push is now bounded against both the current and the previous window's anchor.
+- **Oracle first price** (low): a reporter could open a feed at any price. The first price is the owner's
+  (`force_price`).
+- **CCTP fee** (low): `in_transit` is booked net of `max_fee`; the bridge fee may not exceed `max_slippage_bps`, and
+  finality must be 1000 or 2000.
+- **Reserve floor** (low): computed on free liquidity, not on USDC already owed to the queue.
+- **Dust blocking `remove_adapter`** (low): idle USDC is swept back to the vault before the emptiness check.
+- **Queue spam** (low): 1 USDC minimum per request (whole balance excepted); a processing call values the vault once.
+- **Storage TTL** (low): curator operations extend the engine's instance TTL.
+- **Ownership** (info): `renounce_ownership` is disabled on every contract. Transfer and burn events are emitted for
+  queue escrow, cancellation and processing; adapters emit `OperatorSet` / `LimitsSet`.
+
+Acknowledged, not changed: request-then-cancel is free (no fees by design) and lets a large holder reserve liquidity
+temporarily; caps are allocation-time (see invariant 7).
 
 ## Open points before mainnet
 
