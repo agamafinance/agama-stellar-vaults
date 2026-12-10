@@ -177,3 +177,28 @@ scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed
 
 Open: a single reporter (no quorum); if Circle ever requires a fee on Stellar burns, `dispatch` reverts and the
 fallback is `set_bridge(None)`; the residuals of the CCTP return above.
+
+## Seventh pass (diff review, economics, published Soroban audits, tooling)
+
+Five parallel reviews: an adversarial review of the day's diff, an economic attack study with PoCs
+(Soroswap pool, NAV steps, queue, operator fills), a second Security Portal pass mapping published audits of
+Reflector, Blend, YieldBlox, Allbridge, Axelar, DeFindex and Circle's Stellar CCTP source, a full Scout and
+supply-chain run (`docs/threat-model/scout-triage.md`), and Certora Sunbeam specs. Fixed:
+
+- **Request/cancel dead slots** (low): a request can be cancelled only 720 ledgers (about an hour) after it
+  was made, so dead queue slots are no longer free and liquidity cannot be reserved for free.
+- **Free yield at the head of the queue** (medium): a queued request is paid the lower of its value when
+  requested and when processed. A loss still reaches it, a gain stays with the holders who carry the risk.
+- **`max_*` views reverting** (low): `max_deposit`, `max_mint`, `max_withdraw`, `max_redeem` return 0 when the
+  vault cannot be valued (stale or halted price), as SEP-56 requires, instead of reverting.
+- **CCTP proceeds while the feed is halted** (low): `receive_redemption` completes the mint and holds the USDC
+  *unbooked* (outside `total_value`) when the price cannot be read; `book_received` books it within the fill
+  bound once repriced.
+- **Proceeds relayed by a third party** (medium): a burn with `destinationCaller = 0` relayed by anyone landed
+  as idle USDC while its units stayed booked (counted twice, no way to book it). The owner, with the vault
+  paused, sets it aside (`hold_received`) and the operator books it (`book_received`).
+- **Tooling**: Scout's clean result was an aborted run; it now analyses every crate. Toolchain and dependency
+  versions are pinned, CI builds `--locked`.
+
+In progress: profit unlocking (price rises released linearly over 7 days, against NAV-step front-running) and a
+rolling loss budget on operator fills (against fill-band cycling).
