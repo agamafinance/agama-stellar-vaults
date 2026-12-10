@@ -65,8 +65,22 @@ pub struct Snapshot {
 /// value is released to the remaining holders.
 pub const SURPLUS_RELEASE_SECS: u64 = 7 * 86_400;
 
-/// What is left of the queue surplus, released linearly.
+/// What is left of the queue surplus, released linearly, and never more than
+/// a tenth of the gross assets: the surplus belongs to the remaining holders,
+/// so a loss must not let it make a solvent vault read as written off
+/// (tenth-pass review). A real surplus is a week's gain on a queued request
+/// (about 0.1% of it); the cap binds only when such a request dwarfs the rest
+/// of the vault, and a large deposit raises the cap rather than profiting.
 pub fn held_surplus(e: &Env) -> i128 {
+    held_surplus_of(e, liquid_assets(e) + deployed_assets(e))
+}
+
+/// `held_surplus` for a known gross (`liquid + deployed`).
+pub fn held_surplus_of(e: &Env, gross: i128) -> i128 {
+    raw_held_surplus(e).min(gross.max(0) / 10)
+}
+
+fn raw_held_surplus(e: &Env) -> i128 {
     let Some((amount, start, end)) = storage::queue_surplus(e) else {
         return 0;
     };
@@ -79,14 +93,21 @@ pub fn held_surplus(e: &Env) -> i128 {
         .map_or(amount, |v| v / (end - start) as i128)
 }
 
-/// Adds `amount` to the held surplus; the whole remainder is released over a
-/// fresh `SURPLUS_RELEASE_SECS`.
+/// Adds `amount` to the held surplus. The merged release ends at the
+/// amount-weighted average of the remainder's end and a full
+/// `SURPLUS_RELEASE_SECS` for the new part: a tiny addition barely moves it,
+/// so cheap capped requests cannot keep postponing the release (tenth pass).
 pub fn hold_surplus(e: &Env, amount: i128) {
     let now = e.ledger().timestamp();
-    storage::set_queue_surplus(
-        e,
-        (held_surplus(e) + amount, now, now + SURPLUS_RELEASE_SECS),
-    );
+    let rem = raw_held_surplus(e);
+    let rem_left = storage::queue_surplus(e).map_or(0, |s| s.2.saturating_sub(now)) as i128;
+    let total = rem + amount;
+    let left = if total > 0 {
+        (rem.saturating_mul(rem_left) + amount.saturating_mul(SURPLUS_RELEASE_SECS as i128)) / total
+    } else {
+        0
+    };
+    storage::set_queue_surplus(e, (total, now, now + (left.max(1) as u64)));
 }
 
 impl Snapshot {
@@ -114,7 +135,7 @@ impl Snapshot {
             liquid: liquid_assets(e),
             deployed,
             supply: total_supply(e),
-            held: held_surplus(e),
+            held: held_surplus_of(e, liquid_assets(e) + deployed),
         }
     }
 
@@ -220,7 +241,8 @@ impl AgamaVault {
 
 impl VaultOverrides for AgamaVault {
     fn total_assets(e: &Env) -> i128 {
-        (liquid_assets(e) + deployed_assets(e) - held_surplus(e)).max(0)
+        let gross = liquid_assets(e) + deployed_assets(e);
+        (gross - held_surplus_of(e, gross)).max(0)
     }
 
     fn convert_to_shares(e: &Env, assets: i128) -> i128 {

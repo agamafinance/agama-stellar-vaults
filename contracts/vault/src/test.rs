@@ -663,3 +663,59 @@ fn closing_deposits_leaves_exits_open() {
     s.vault.set_deposits_closed(&false);
     s.vault.deposit(&USDC, &alice, &alice, &alice);
 }
+
+#[test]
+fn tiny_capped_requests_cannot_keep_postponing_the_surplus() {
+    // Tenth-pass review: each capped payment restarted the whole 7-day
+    // release, so 1 USDC requests every day kept the surplus held.
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(1_000 * USDC);
+    let mallory = s.user(20 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 1_000 * USDC);
+    s.deposit(&mallory, 20 * USDC);
+    s.engine.pull(&(1_120 * USDC));
+    s.vault.request_redeem(&(100 * USDC), &alice);
+    s.engine.set_value(&(1_232 * USDC)); // +10% while she waits
+    s.return_capital(150 * USDC);
+    s.vault.process_redeems(&5);
+    let h0 = s.vault.held_surplus();
+    assert!((h0 - 10 * USDC).abs() <= 2, "{h0}");
+    for _ in 0..8 {
+        let shares = s.vault.convert_to_shares(&USDC) + 2;
+        s.vault.request_redeem(&shares, &mallory);
+        s.e.ledger().with_mut(|l| l.timestamp += 86_400);
+        let v = s.engine.total_value();
+        s.engine.set_value(&(v + v * 5 / 100 / 365));
+        assert_eq!(s.vault.process_redeems(&1), 1);
+    }
+    // eight days on, the original surplus is out (only the tiny additions,
+    // each on its own week, remain)
+    assert!(
+        s.vault.held_surplus() < h0 / 100,
+        "{}",
+        s.vault.held_surplus()
+    );
+}
+
+#[test]
+fn a_held_surplus_does_not_make_a_solvent_vault_look_written_off() {
+    // Tenth-pass review: after a large capped exit and a loss, the held
+    // surplus floored total_assets at 0 and closed the vault.
+    let s = setup();
+    let alice = s.user(990 * USDC);
+    let bob = s.user(10 * USDC);
+    s.deposit(&alice, 990 * USDC);
+    s.deposit(&bob, 10 * USDC);
+    s.engine.pull(&(1_000 * USDC));
+    s.vault.request_redeem(&(990 * USDC), &alice);
+    s.engine.set_value(&(1_100 * USDC)); // +10% while she waits
+    s.return_capital(1_000 * USDC);
+    s.vault.process_redeems(&5);
+    s.engine.set_value(&(85 * USDC)); // a 15% loss on what is deployed
+    assert!(s.vault.total_assets() >= 85 * USDC);
+    assert!(s.vault.max_redeem(&bob) > 0);
+    let carol = s.user(USDC);
+    s.vault.deposit(&USDC, &carol, &carol, &carol);
+}
