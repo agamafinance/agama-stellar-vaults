@@ -322,4 +322,10 @@ was caught within 150 sequences. Its first long runs (about 240,000 steps) found
   fall voids an earlier negative deferral for good.
 - **F-D**: a held-surplus cap at a tenth of the gross bound in whale exits (a 1.9M request against 50k),
   releasing the excess at once. The cap is now half the gross.
+- **F-E**: a partial retracement (a push below the target but above the released price) did not void the
+  deferral; the next rise released it at once (3,983 USDC). The oracle now dates every drop of the target. The
+  void is a fall: the deferral's value is lost at once, like any NAV fall.
+
+After the fixes the fuzzer runs with no known-finding exemption: about 240,000 strict steps (agent run) plus
+900 sequences of 200 steps locally, clean. Testnet: battery 192/192, app e2e 93/93.
 
