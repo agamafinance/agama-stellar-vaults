@@ -2,7 +2,8 @@
 
 ## Invariants
 
-1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value()`
+1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value() - held queue surplus` (floored at
+   0); an adapter's value is `idle + in_transit + units × unlocked price - deferred fill differences`.
 2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
 3. `pending_shares` equals the sum of shares in open requests, and the agUSD held by the vault is at least that
    (agUSD sent to the vault address directly is stuck, not counted).
@@ -222,14 +223,13 @@ app, an operator runbook (`docs/RUNBOOK.md`) whose gaps were fixed, and the Sunb
 updated. Fixed:
 
 - **Queue surplus jump** (medium, PoC 476 USDC sandwich on 1M): paying a request its capped quote burned all its
-  shares, stepping the share price up for anyone calling the permissionless `process_redeems`. Only the shares
-  the payment is worth are burned (rounded up); the rest go back to the owner. `MAX_PAID_PER_CALL` is 28 for
-  the extra transfer event.
+  shares, stepping the share price up for anyone calling the permissionless `process_redeems`. (Superseded in
+  the ninth pass: the gap is now released over 7 days.)
 - **`force_price` released a running unlock** (medium, PoC 500 to 3,000 USDC): the halt runbook re-forces the
   last price, and a step past the bound was forced in at once. A forced price now follows the push rules:
   the current target keeps its release, a rise is released over `unlock_secs`, a fall applies at once.
-- **Unlock restarted by noise** (low): a change within the locked part, or a rise of at most 1 bp, keeps the
-  running release's end time. A stale read below the target no longer wipes it.
+- **Unlock restarted by noise** (low): a change within the locked part keeps the running release's end time; a
+  stale read below the target no longer wipes it. (Rises: see the ninth pass.)
 - **Loss budget across a window boundary** (low): the previous window's loss counts until it ended a full
   window ago, so any 7-day span loses at most the budget.
 - **Loss budget after a large redemption** (low, liveness): the budget is measured on the value when the
@@ -254,4 +254,30 @@ updated. Fixed:
 Residual: a fill during an unlock still moves the share price by at most the locked part of the step on that
 fill; `remove_adapter` does not see unbooked USDC (release it first); Sunbeam's prover needs a Certora key to
 run (the specs and the z3 proofs run locally).
+
+## Ninth pass (stateful fuzz, review of the eighth-pass code)
+
+A stateful fuzzer over the real vault, engine, oracle and adapter (about 34,000 sequences, 2.6M steps; every
+accounting identity, authorization and pro-rata bound checked after each step) and an adversarial review of the
+code added in the eighth pass, each finding with a PoC. Fixed:
+
+- **Fill during an unlock** (medium, fuzz PoC 1,999 USDC on a 1M sandwich, up to 72,898 seen): fills trade at
+  the raw price while units are valued at the unlocked one, so a redemption booked the locked part of a NAV
+  rise at once (a subscription dropped it, then re-released it). The difference is now deferred and released on
+  the oracle's own schedule (`deferred`, oracle `unlock_end`).
+- **Queue refund gave the gain back** (low/medium, review PoC): the eighth-pass refund returned `worth − quote`
+  in shares, so a parked request kept its gain again. A capped payment burns all the request's shares, and the
+  gap is released to the remaining holders over 7 days (`SURPLUS_RELEASE_SECS`, `held_surplus`): no price step
+  to sandwich, no free yield at the head. `MAX_PAID_PER_CALL` back to 40 (two events per request).
+- **Chained rises released fast** (medium, review PoC ~7× faster): keeping a release's end time for part of a
+  rise let a reporter chain rises. Any rise above the target now restarts a full release of everything locked;
+  reads within the locked part keep the end time. The keeper filters moves under 1 bp.
+- **Loss-budget base outlived the position** (low/medium, review PoC 9.9% of what was left within one window):
+  the base was carried across windows. Each window now measures its budget afresh (the previous window's loss
+  still counts).
+
+Checked and holding (review): queue rounding and carried totals, per-request cancel delay, closed deposits on
+every entry path, `try_fill` writing nothing on error, held receipts value-neutral and re-checked on booking,
+`dispatch` refused while paused, `MAX_PRICE_AGE` on construction and `set_limits`. Informational, accepted:
+`book_received` and `release_unbooked` rely on the operator's reported units and the owner, as fills already do.
 
