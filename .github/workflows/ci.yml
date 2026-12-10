@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: wasm32v1-none
           components: rustfmt, clippy
@@ -18,11 +18,11 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - uses: taiki-e/install-action@v2
         with:
           tool: stellar-cli
       - name: Build Wasm
         run: stellar contract build
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
