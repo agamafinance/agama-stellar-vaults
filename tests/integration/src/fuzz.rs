@@ -809,9 +809,6 @@ enum Exempt {
     /// `force_price` below the released price: a write-down applies at once
     /// (a forced rise is released like a push and stays strict).
     ForcedFall,
-    /// An open finding with an ignored PoC at the end, exempt so the default
-    /// run stays green; `FUZZ_STRICT_ALL=1` checks it too.
-    Known(&'static str),
 }
 
 /// Facts about the step that the checks need.
@@ -2014,7 +2011,6 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             Exempt::HoldReceived => "hold_received",
             Exempt::ReleaseUnbooked => "release_unbooked",
             Exempt::ForcedFall => "forced fall",
-            Exempt::Known(f) => f,
         });
     }
     w.up_acc += fx.up;
