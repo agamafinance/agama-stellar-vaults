@@ -26,6 +26,7 @@ dependencies = [
  "agama-oracle",
  "agama-private-credit-adapter",
  "agama-vault",
+ "proptest",
  "soroban-sdk",
 ]
 
