@@ -33,5 +33,18 @@
     "minFinality": 2000,
     "maxFeeBps": 0,
     "messageTransmitter": "CBJ6MTCKKZG73PMDZCJMSFRD7DQEMI4FKDH7CGDSV4W6FHCRBCQAVVJY"
+  },
+  "tenka": {
+    "evmChainId": 11155111,
+    "rpcs": [
+      "https://ethereum-sepolia-rpc.publicnode.com",
+      "https://1rpc.io/sepolia",
+      "https://sepolia.gateway.tenderly.co",
+      "https://sepolia.rpc.thirdweb.com"
+    ],
+    "minRpcs": 3,
+    "confirmations": 3,
+    "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
+    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"
   }
 }

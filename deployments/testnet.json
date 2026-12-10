@@ -12,5 +12,18 @@
     "allocationEngine": "CAYYAS2LALIY2APNQX4DWWS76J63Q65YRGZT2K76XGORHTXXN5K3F6ZJ",
     "oracle": "CDUNQT2JXTOV2RVLOBYDIZ6GPKJD7DCLHXTCKP42PWLB4ZMOZZMLY4J4",
     "privateCreditAdapter": "CD5UV636X4KWH2XDMRK2KL3GVMEMUDYOSO6JGACYEZAC6V54CPR5ITEX"
+  },
+  "tenka": {
+    "evmChainId": 11155111,
+    "rpcs": [
+      "https://ethereum-sepolia-rpc.publicnode.com",
+      "https://1rpc.io/sepolia",
+      "https://sepolia.gateway.tenderly.co",
+      "https://sepolia.rpc.thirdweb.com"
+    ],
+    "minRpcs": 3,
+    "confirmations": 3,
+    "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
+    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"
   }
 }
