@@ -328,7 +328,16 @@ standard transfers charge no fee (`max_fee_bps` 0); each dispatch needs one
 mint transaction on Ethereum, so on mainnet `--sweep-min` is at least 1,000
 USDC and the curator and operator keys are not CI secrets. Testnet runs on
 GitHub Actions with `AGV_CURATOR_TOML` and `AGV_OPERATOR_TOML`; delete them to
-stop the sweep. With a 0% reserve floor nearly all USDC leaves the vault:
+stop the sweep.
+
+Then `scripts/cctp_relay.py` completes each burn on Ethereum: it finds the
+operator's burns through Horizon and Circle Iris and sends
+`receiveMessage(message, attestation)` from a dedicated relayer
+(`SEPOLIA_RELAYER_KEY`, no role, a little ETH; the burns name no destination
+caller and always mint to `tenkaBridge.recipient`, and a message to another
+recipient is refused). It also reports whether Agama's account holds Tenka KYC:
+until it does, the BID order and `confirm_subscription` stay manual and the
+USDC waits on the Agama account. With a 0% reserve floor nearly all USDC leaves the vault:
 exits go through the queue or the Soroswap pool.
 
 ### Ethereum side: Tenka orders
