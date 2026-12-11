@@ -61,7 +61,9 @@ jobs:
       - name: Restore round state
         uses: actions/cache/restore@v4
         with:
-          path: keeper-state.json
+          path: |
+            keeper-state.json
+            relay-state.json
           key: keeper-state-${{ github.run_id }}
           restore-keys: keeper-state-
       - name: Keeper round
@@ -84,10 +86,31 @@ jobs:
             echo "::warning::keeper raised alerts"
             grep "ALERT" keeper.log | sed 's/^/::warning::/'
           fi
+      - uses: foundry-rs/foundry-toolchain@v1
+        if: always()
+      - name: CCTP relay (Ethereum leg)
+        # completes the adapter's CCTP burns on Ethereum with a dedicated
+        # relayer (SEPOLIA_RELAYER_KEY, no role, a little ETH); skipped without it
+        if: always()
+        shell: bash
+        env:
+          RELAYER_KEY: ${{ secrets.SEPOLIA_RELAYER_KEY }}
+        run: |
+          [ -n "$RELAYER_KEY" ] || { echo "no relayer key, skipped"; exit 0; }
+          args=(--deployment deployments/testnet-app.json --state relay-state.json)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/cctp_relay.py "${args[@]}" | tee relay.log
+          if grep -q "ALERT" relay.log; then
+            grep "ALERT" relay.log | sed 's/^/::warning::/'
+          fi
       - name: Save round state
         # a dry run sends nothing, so its state is not kept
         if: always() && hashFiles('keeper-state.json') != '' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
         uses: actions/cache/save@v4
         with:
-          path: keeper-state.json
+          path: |
+            keeper-state.json
+            relay-state.json
           key: keeper-state-${{ github.run_id }}
