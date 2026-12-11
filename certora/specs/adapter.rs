@@ -1,4 +1,4 @@
-//! Certora Sunbeam rules for the private-credit (Tenka tkUSD) adapter and
+//! Certora Sunbeam rules for the private-credit (fund share) adapter and
 //! for `agama_interfaces::value_of`, the valuation it applies to its units.
 //!
 //! `agama-interfaces` is a plain rlib with no contract, so its rules are
@@ -20,10 +20,10 @@ use crate::{
     units_value, withdrawable, DataKey, Fill, PrivateCreditAdapter, Read, MAX_LOSS_BUDGET_BPS,
 };
 
-/// Realistic bounds, from `scripts/deploy-testnet.sh`: tkUSD 6 dp, USDC 7 dp,
+/// Realistic bounds, from `scripts/deploy-testnet.sh`: fund share 6 dp, USDC 7 dp,
 /// Agama oracle 7 dp (also checked at a Reflector-style 14 dp).
-/// - 7 dp oracle: units up to 10^18 (10^12 tkUSD), price up to 10^9 (100 USDC);
-/// - 14 dp oracle: units up to 10^15 (10^9 tkUSD), price up to 10^16 (100 USDC).
+/// - 7 dp oracle: units up to 10^18 (10^12 fund share), price up to 10^9 (100 USDC);
+/// - 14 dp oracle: units up to 10^15 (10^9 fund share), price up to 10^16 (100 USDC).
 const MAX_UNITS: i128 = 1_000_000_000_000_000_000;
 const MAX_PRICE: i128 = 1_000_000_000;
 const MAX_UNITS_14: i128 = 1_000_000_000_000_000;

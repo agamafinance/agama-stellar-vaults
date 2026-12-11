@@ -55,14 +55,14 @@ Call graph, with no path back into a contract that is already executing (Soroban
 Every adapter implements `StrategyAdapter`: `asset`, `total_value`, `available`, `deposit`, `withdraw`
 (the last two for the engine only).
 
-### Private credit (Tenka)
+### Private credit (the partner)
 
-Tenka's tkUSD is an ERC-4626 fund share on Ethereum, subscribed and redeemed through Tenka's KYC'd Matching
-Engine, with a weekly fund NAV from the Tenka Oracle.
+The partner's fund share is an ERC-4626 fund share on Ethereum, subscribed and redeemed through the partner's KYC'd Matching
+Engine, with a weekly fund NAV from the partner's oracle.
 
 With a bridge set (`set_bridge`, owner), `dispatch` approves Circle's TokenMessengerMinter for exactly the amount
 and calls `deposit_for_burn`: the USDC is burned on Stellar and minted on Ethereum to the configured account
-(`mint_recipient`, the Agama account that subscribes tkUSD at Tenka). It never passes through a Stellar account,
+(`mint_recipient`, the Agama account that subscribes fund share at the partner). It never passes through a Stellar account,
 so the operator can start a dispatch but cannot choose where it goes. CCTP carries 6-decimal USDC, so a bridged
 dispatch must be a multiple of 10 stroops (`NotBridgeable`); the fee ceiling is 0 (`MAX_BRIDGE_FEE_BPS`): CCTP V2
 standard transfers to Ethereum are free; a route with a fee needs a new adapter. Without a bridge, `dispatch` sends the USDC to the operator as before.
@@ -81,10 +81,10 @@ expiry on each message (about a day of Stellar ledgers on testnet): past it, the
 `settle_redemption` (the operator pays in and books in one call) stays for the no-bridge path, and
 `cancel_transit` for USDC never subscribed.
 
-**Current allocation: 100% Tenka.** The testnet app deployment runs one adapter, Tenka, with a 100% cap and a 0%
-reserve floor (`scripts/migrate-tenka-only.py`). The curator allocates all the vault's cash and the adapter burns
+**Current allocation: 100% to the partner.** The testnet app deployment runs one adapter, the partner's, with a 100% cap and a 0%
+reserve floor (`scripts/migrate-fund-only.py`). The curator allocates all the vault's cash and the adapter burns
 it to Ethereum. Instant exits are then limited to cash deposited since the last allocation; every other exit goes
-through the redeem queue (paid when Tenka redemptions come back through CCTP) or the Soroswap pool.
+through the redeem queue (paid when the partner redemptions come back through CCTP) or the Soroswap pool.
 
 ```
 idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶ units
@@ -93,8 +93,8 @@ idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶
                                      settle_redemption (no bridge)
 ```
 
-`total_value = idle + in_transit + units × unlocked_price(TKUSD)`, read from the Agama oracle (see below) and
-refused if older than `max_age` (14 days: Tenka treats a NAV as stale after one missed week). The unlocked price
+`total_value = idle + in_transit + units × unlocked_price(FSHARE)`, read from the Agama oracle (see below) and
+refused if older than `max_age` (14 days: the partner treats a NAV as stale after one missed week). The unlocked price
 releases each weekly NAV rise over the feed's `unlock_secs` (7 days on testnet) and applies falls at once, so the
 share price never jumps on a step that is public on Ethereum before it is relayed: a deposit timed just before the
 push and an exit just after earn only the part of the step released in between, like any other holder. Without
@@ -161,7 +161,7 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 
 `scripts/keeper.py` runs the off-chain duties, each round (default every 5 minutes):
 
-- relays the tkUSD share price (`MasterVault.convertToAssets(1e6)` on Ethereum) to the `TKUSD` feed;
+- relays the fund share price (`MasterVault.convertToAssets(1e6)` on Ethereum) to the `FSHARE` feed;
 - processes the redemption queue when liquidity allows (simulated first, sent only if a request clears);
 - checks that the vault values (no stale price) and alerts otherwise;
 - once a day, extends the TTL of every contract instance.

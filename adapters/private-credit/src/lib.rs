@@ -1,10 +1,10 @@
 #![no_std]
-//! # Private credit adapter (Tenka tkUSD)
+//! # Private credit adapter (fund share)
 //!
 //! Holds the vault's position in a private credit fund that settles outside
-//! Stellar. The first instance targets Tenka: its tkUSD is an ERC-4626 fund
-//! share on Ethereum, subscribed and redeemed through Tenka's KYC'd Matching
-//! Engine, with a weekly fund NAV published by the Tenka Oracle.
+//! Stellar. The first instance targets the partner: its fund share is an ERC-4626 fund
+//! share on Ethereum, subscribed and redeemed through the partner's KYC'd Matching
+//! Engine, with a weekly fund NAV published by the partner's oracle.
 //!
 //! The position moves through three on-chain buckets, each changed atomically
 //! with the USDC movement it describes, so nothing is ever counted twice:
@@ -18,7 +18,7 @@
 //!
 //! - `dispatch` (operator): with a bridge configured, burns idle USDC through
 //!   Circle CCTP straight to the Agama account on Ethereum, which subscribes
-//!   tkUSD there; the USDC never passes through a Stellar account. Without a
+//!   fund share there; the USDC never passes through a Stellar account. Without a
 //!   bridge it sends the USDC to the operator, who bridges it.
 //! - `confirm_subscription` (operator): books the units received.
 //! - `receive_redemption` (operator): completes the CCTP mint of redemption
@@ -29,7 +29,7 @@
 //!   adapter from the operator and removes the units redeemed, in the same call.
 //!
 //! Valuation: `idle + in_transit + units × price`, where the price is the
-//! Agama oracle's `unlocked_price` for tkUSD: each NAV rise released linearly
+//! Agama oracle's `unlocked_price` for fund share: each NAV rise released linearly
 //! over the feed's `unlock_secs`, falls at once, so a deposit timed around a
 //! known weekly step earns only the part of it released while it is held.
 //! A price older than `max_age` makes `total_value` panic, which stops vault
@@ -380,7 +380,7 @@ fn try_units_value(e: &Env, c: &Config, units: i128) -> Option<i128> {
 /// Hard ceiling on the fill tolerance the owner can configure.
 pub const MAX_SLIPPAGE_BPS: u32 = 500;
 
-/// Longest price age the owner can allow: Tenka's own staleness (14 days)
+/// Longest price age the owner can allow: the partner's own staleness (14 days)
 /// plus a day. Beyond it a stale NAV could keep the vault open.
 pub const MAX_PRICE_AGE: u64 = 15 * 86_400;
 
@@ -769,7 +769,7 @@ impl PrivateCreditAdapter {
         let c = config(e);
         c.operator.require_auth();
         positive(e, amount);
-        // Nothing leaves for Tenka while the vault is paused (an incident);
+        // Nothing leaves for the partner while the vault is paused (an incident);
         // fills and bookings still work, to bring value back.
         if VaultQueueClient::new(e, &EngineViewClient::new(e, &c.engine).vault()).paused() {
             panic_with_error!(e, AdapterError::VaultPaused);

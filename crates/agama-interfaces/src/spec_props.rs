@@ -43,7 +43,7 @@ fn overflow_threshold_deployed() {
     assert!(value_of(limit, price, 6, 7, 7).is_some());
     assert!(value_of(limit + 1, price, 6, 7, 7).is_none());
     std::println!(
-        "deployed value_of overflows above {limit} units = {} tkUSD",
+        "deployed value_of overflows above {limit} units = {} fund share",
         limit / 1_000_000
     );
 }

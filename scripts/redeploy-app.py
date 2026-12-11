@@ -3,13 +3,13 @@
 
     python3 scripts/redeploy-app.py [deployments/testnet-app.json] [--force]
 
-1. Deploys vault, engine, oracle (TKUSD feed) and the Tenka adapter with
-   `deploy-testnet.sh`: 100% Tenka, reserve floor 0, dispatch burns USDC
+1. Deploys vault, engine, oracle (FSHARE feed) and the private-credit adapter with
+   `deploy-testnet.sh`: 100% to the partner, reserve floor 0, dispatch burns USDC
    through CCTP to the Agama account on Ethereum Sepolia. The CCTP settings
-   (messenger, domain, recipient, messageTransmitter) and the `tenka` section
+   (messenger, domain, recipient, messageTransmitter) and the `partner` section
    come from the current deployment file.
-2. The owner opens the TKUSD feed at Tenka's live share price
-   (`MasterVault.convertToAssets(1e6)`, read from every RPC in the `tenka`
+2. The owner opens the FSHARE feed at the partner's live share price
+   (`MasterVault.convertToAssets(1e6)`, read from every RPC in the `partner`
    section, all must agree). Refused if it is more than 1% away from the old
    oracle's last price, unless `--force`.
 3. The owner seeds the vault (first deposit, never redeemed).
@@ -42,20 +42,21 @@ NET = "testnet"
 ONE = 10_000_000
 SEED = 100 * ONE
 POOL = 500 * ONE  # each side
-TKUSD = '{"Other":"TKUSD"}'
+FSHARE = '{"Other":"FSHARE"}'
 
 old = json.load(open(DEP))
+FSHARE = json.dumps({"Other": old.get("partner", {}).get("feedSymbol", "FSHARE")}, separators=(",", ":"))
 assert old["network"] == "testnet", "testnet only"
 OC = old["contracts"]
 USDC = old["usdc"]
 ROUTER = old["soroswap"]["router"]
-BR = old["tenkaBridge"]
-TENKA = old.get("tenka")
-if not TENKA:
-    raise SystemExit(f"{DEP} has no `tenka` section (see scripts/keeper.py)")
+BR = old["partnerBridge"]
+PARTNER = old.get("partner")
+if not PARTNER:
+    raise SystemExit(f"{DEP} has no `partner` section (see scripts/keeper.py)")
 for k in ("cctpTokenMessenger", "domain", "recipient", "messageTransmitter"):
     if BR.get(k) in (None, ""):
-        raise SystemExit(f"{DEP}: tenkaBridge.{k} missing")
+        raise SystemExit(f"{DEP}: partnerBridge.{k} missing")
 
 
 def sh(args, env=None):
@@ -97,7 +98,7 @@ def log(m):
 
 def eth_quorum(to, data):
     got = {}
-    for u in TENKA["rpcs"]:
+    for u in PARTNER["rpcs"]:
         try:
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
                                "params": [{"to": to, "data": data}, "latest"]}).encode()
@@ -106,8 +107,8 @@ def eth_quorum(to, data):
             got[u] = res["result"]
         except Exception as e:
             log(f"  RPC {u.split('//')[-1].split('/')[0]} failed ({type(e).__name__})")
-    if len(got) < TENKA.get("minRpcs", 3) or len(set(got.values())) != 1:
-        raise SystemExit(f"Tenka read: {len(got)} RPCs answered, values {sorted(set(got.values()))}: refusing")
+    if len(got) < PARTNER.get("minRpcs", 3) or len(set(got.values())) != 1:
+        raise SystemExit(f"The partner read: {len(got)} RPCs answered, values {sorted(set(got.values()))}: refusing")
     return next(iter(got.values()))
 
 
@@ -121,7 +122,7 @@ if partial:
                OPERATOR=addr("agv-operator"), REPORTER=addr("agv-reporter"), RESERVE_BPS="0",
                CANCEL_DELAY="12", OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
                CCTP_DOMAIN=str(BR["domain"]), CCTP_RECIPIENT=BR["recipient"],
-               CCTP_TRANSMITTER=BR["messageTransmitter"], TENKA_JSON=json.dumps(TENKA))
+               CCTP_TRANSMITTER=BR["messageTransmitter"], PARTNER_JSON=json.dumps(PARTNER))
     log("deploying" + (" (resuming)" if os.path.exists(tmp) else ""))
     print(sh(["./scripts/deploy-testnet.sh"], env=env))
 else:
@@ -129,27 +130,27 @@ else:
 new = json.load(open(tmp))
 C = new["contracts"]
 
-# ---------------------------------------------------------------- 2. open the TKUSD feed
-if view(C["oracle"], "lastprice", "--asset", TKUSD):
-    log("TKUSD feed already open")
+# ---------------------------------------------------------------- 2. open the FSHARE feed
+if view(C["oracle"], "lastprice", "--asset", FSHARE):
+    log("FSHARE feed already open")
 else:
-    mv = TENKA["masterVault"]
+    mv = PARTNER["masterVault"]
     dec = int(eth_quorum(mv, "0x313ce567"), 16)
     asset = "0x" + eth_quorum(mv, "0x38d52e0f")[-40:]
     adec = int(eth_quorum(asset, "0x313ce567"), 16)
     assets = int(eth_quorum(mv, "0x07a2d13a" + (10 ** dec).to_bytes(32, "big").hex()), 16)
     price = assets * ONE // 10 ** adec
-    ref = view(OC["oracle"], "lastprice", "--asset", TKUSD)
+    ref = view(OC["oracle"], "lastprice", "--asset", FSHARE)
     if ref:
         dev = abs(price - int(ref["price"])) * 10_000 / int(ref["price"])
-        log(f"Tenka {price / ONE:.7f} vs old oracle {int(ref['price']) / ONE:.7f} ({dev:.1f} bps)")
+        log(f"The partner {price / ONE:.7f} vs old oracle {int(ref['price']) / ONE:.7f} ({dev:.1f} bps)")
         if dev > 100 and not A.force:
-            raise SystemExit("Tenka price is more than 1% away from the old oracle's: refusing (--force)")
+            raise SystemExit("The partner price is more than 1% away from the old oracle's: refusing (--force)")
     elif not A.force:
         raise SystemExit("old oracle has no price to check against: refusing (--force)")
-    invoke("agama", C["oracle"], "force_price", "--asset", TKUSD, "--price", price,
+    invoke("agama", C["oracle"], "force_price", "--asset", FSHARE, "--price", price,
            "--timestamp", int(time.time()) - 30)
-    log(f"TKUSD feed opened at {price / ONE:.7f}")
+    log(f"FSHARE feed opened at {price / ONE:.7f}")
 
 
 def my_assets():
@@ -221,8 +222,8 @@ out = {
     "soroswap": {"router": ROUTER, "pair": pair},
     "usdcIssuer": old["usdcIssuer"],
     "retired": retired,
-    "tenkaBridge": BR,
-    "tenka": TENKA,
+    "partnerBridge": BR,
+    "partner": PARTNER,
 }
 with open(DEP, "w") as f:
     json.dump(out, f, indent=2)

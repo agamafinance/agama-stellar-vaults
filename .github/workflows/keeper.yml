@@ -1,7 +1,7 @@
 name: keeper
 
-# One keeper round (scripts/keeper.py --once) every hour: tkUSD price relay,
-# redemption queue, sweep of new deposits to Tenka, health checks, daily TTL
+# One keeper round (scripts/keeper.py --once) every hour: fund share price relay,
+# redemption queue, sweep of new deposits to the partner, health checks, daily TTL
 # extension. Each run lasts about a minute; nothing runs in between. Signers
 # come from repository secrets: AGV_REPORTER_TOML (oracle reporter),
 # AGV_KEEPER_TOML (fee payer, no role on any contract), and, for the sweep,
@@ -70,10 +70,10 @@ jobs:
         # bash -eo pipefail: a crashed round fails the job despite the tee
         shell: bash
         run: |
-          # testnet staging: Tenka's Sepolia vault logs no weekly NAV, so its
+          # testnet staging: the partner's Sepolia vault logs no weekly NAV, so its
           # price is relayed even when the fund NAV is old (never on mainnet)
           args=(--deployment deployments/testnet-app.json --once --state keeper-state.json --allow-stale-nav)
-          # sweep: new deposits go to Tenka (curator allocates, operator
+          # sweep: new deposits go to the partner (curator allocates, operator
           # dispatches through CCTP) when both keys are configured
           if [ -f "$HOME/.config/stellar/identity/agv-curator.toml" ]; then
             args+=(--curator agv-curator --operator agv-operator --sweep-min 1)

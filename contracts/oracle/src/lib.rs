@@ -7,8 +7,8 @@
 //!
 //! Feeds are keyed by SEP-40 [`Asset`]. The one feed in use:
 //!
-//! - `Other("TKUSD")`: the Tenka tkUSD share price in USDC, relayed from the
-//!   Tenka Master Vault on Ethereum (`convertToAssets(1e6)`).
+//! - `Other("FSHARE")`: the fund share price in USDC, relayed from the
+//!   partner's master vault on Ethereum (`convertToAssets(1e6)`).
 //!
 //! Writes:
 //!
@@ -23,7 +23,7 @@
 //! Freshness is the consumer's decision: every price carries its timestamp
 //! and each adapter enforces its own maximum age.
 //!
-//! Profit unlocking: tkUSD's NAV steps up once a week and the step is public
+//! Profit unlocking: the fund share's NAV steps up once a week and the step is public
 //! on Ethereum before it is relayed here, so a valuation that took it at once
 //! could be front-run (deposit before the push, exit after). Each feed has an
 //! `unlock_secs`: [`UnlockedPrice::unlocked_price`] releases every rise

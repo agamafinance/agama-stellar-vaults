@@ -13,7 +13,7 @@ use soroban_sdk::{
 use crate::{Config, PrivateCreditAdapter, PrivateCreditAdapterClient};
 
 const USDC: i128 = 10_000_000; // 7 dp on Stellar
-const TK: i128 = 1_000_000; // tkUSD: 6 dp
+const TK: i128 = 1_000_000; // fund share: 6 dp
 const PRICE_ONE: i128 = 10_000_000; // oracle: 7 dp
 const DAY: u64 = 86_400;
 
@@ -71,7 +71,7 @@ mod mocks {
 use mocks::{MockEngine, MockVault, MockVaultClient};
 
 fn feed() -> Asset {
-    Asset::Other(symbol_short!("TKUSD"))
+    Asset::Other(symbol_short!("FSHARE"))
 }
 
 fn setup<'a>() -> S<'a> {
@@ -146,7 +146,7 @@ fn full_cycle_keeps_value_continuous() {
     assert_eq!(s.a.units(), 100 * TK);
     assert_eq!(s.a.total_value(), 100 * USDC);
 
-    // a week of yield: tkUSD +0.2%
+    // a week of yield: fund share +0.2%
     s.price(PRICE_ONE * 1002 / 1000, 107 * DAY);
     assert_eq!(s.a.total_value(), 100 * USDC * 1002 / 1000);
 
@@ -645,7 +645,7 @@ fn receive_books_the_minted_delta() {
     let s = setup();
     let t = with_units(&s);
     let operator_before = s.usdc.balance(&s.operator);
-    // a week of yield, then half redeemed: 50 tkUSD at 1.002 = 50.1 USDC (6 dp on Ethereum)
+    // a week of yield, then half redeemed: 50 fund share at 1.002 = 50.1 USDC (6 dp on Ethereum)
     s.price(PRICE_ONE * 1002 / 1000, 107 * DAY);
     let m = cctp_message(&s.e, 1, &s.a.address, Some(&s.a.address), 50_100_000, 0);
     s.a.receive_redemption(&(50 * TK), &m, &ok(&s.e));
@@ -1130,7 +1130,7 @@ fn a_carried_loss_is_judged_on_its_own_base() {
     );
 }
 
-// Tenka entries and exits go through ERC-4626 rounding and an AUSD/USDC pool
+// The partner entries and exits go through ERC-4626 rounding and an AUSD/USDC pool
 // (about 2.5 bps each way): a fill exactly at a NAV other than 1 already loses
 // a few stroops, so a zero budget would refuse every real fill.
 #[test]

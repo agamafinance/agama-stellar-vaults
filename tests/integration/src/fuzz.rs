@@ -1,4 +1,4 @@
-//! Stateful sequence fuzzer: vault + engine + oracle + Tenka adapter, real
+//! Stateful sequence fuzzer: vault + engine + oracle + private-credit adapter, real
 //! contracts, SAC USDC, a mock CCTP MessageTransmitter. Random interleavings
 //! of user / curator / operator / owner / reporter actions, time and
 //! donations; system invariants checked after every step.
@@ -361,7 +361,7 @@ struct W<'a> {
     vault: AgamaVaultContractClient<'a>,
     engine: AllocationEngineClient<'a>,
     oracle: AgamaOracleClient<'a>,
-    tenka: PrivateCreditAdapterClient<'a>,
+    partner: PrivateCreditAdapterClient<'a>,
     nonce: u64,
     // model
     honest: bool,
@@ -402,7 +402,7 @@ struct Snap {
     vault_self: i128,
     seed_bal: i128,
     engine_tv: Option<i128>,
-    tenka_tv: Option<i128>,
+    partner_tv: Option<i128>,
     units: i128,
     in_transit: i128,
     unbooked: i128,
@@ -445,8 +445,8 @@ impl Snap {
     }
 }
 
-fn tkusd() -> Asset {
-    Asset::Other(symbol_short!("TKUSD"))
+fn fshare() -> Asset {
+    Asset::Other(symbol_short!("FSHARE"))
 }
 
 fn val(units: i128, price: i128) -> i128 {
@@ -499,13 +499,13 @@ impl<'a> W<'a> {
         let oracle = AgamaOracleClient::new(&e, &oracle_id);
         oracle.set_reporter(&reporter, &true);
         let unlock = [0u64, 3_600, DAY, 7 * DAY][(s.unlock_secs % 4) as usize];
-        oracle.add_feed(&tkusd(), &(DEV_BPS as u32), &unlock);
+        oracle.add_feed(&fshare(), &(DEV_BPS as u32), &unlock);
         oracle.force_price(
-            &tkusd(),
+            &fshare(),
             &(ONE * (9_000 + s.price0 as i128) / 10_000),
             &(100 * DAY),
         );
-        let tenka_id = e.register(
+        let partner_id = e.register(
             PrivateCreditAdapter,
             (
                 owner.clone(),
@@ -514,7 +514,7 @@ impl<'a> W<'a> {
                     asset: usdc_id.clone(),
                     operator: operator.clone(),
                     oracle: oracle_id.clone(),
-                    feed: tkusd(),
+                    feed: fshare(),
                     unit_decimals: 6,
                     max_age: MAX_AGE,
                     max_slippage_bps: 100,
@@ -525,15 +525,15 @@ impl<'a> W<'a> {
         vault.set_engine(&engine_id);
         let engine = AllocationEngineClient::new(&e, &engine_id);
         engine.register_adapter(
-            &tenka_id,
-            &symbol_short!("TENKA"),
+            &partner_id,
+            &symbol_short!("PARTNER"),
             &symbol_short!("LU"),
             &10_000,
         );
         engine.set_reserve_floor(&[0u32, 0, 1_000, 2_500][(s.floor_bps % 4) as usize]);
-        let tenka = PrivateCreditAdapterClient::new(&e, &tenka_id);
+        let partner = PrivateCreditAdapterClient::new(&e, &partner_id);
         let transmitter = e.register(FuzzTransmitter, (usdc_id.clone(),));
-        tenka.set_transmitter(&Some(transmitter.clone()));
+        partner.set_transmitter(&Some(transmitter.clone()));
         let sac = StellarAssetClient::new(&e, &usdc_id);
         let usdc_c = TokenClient::new(&e, &usdc_id);
         sac.mint(&transmitter, &(i64::MAX as i128));
@@ -558,15 +558,15 @@ impl<'a> W<'a> {
             sac.mint(&donor, &seed_units);
             vault.deposit(&seed_units, &donor, &donor, &donor);
             engine.set_reserve_floor(&0);
-            engine.allocate(&tenka_id, &seed_units);
-            tenka.dispatch(&seed_units);
-            let p = oracle.lastprice(&tkusd()).unwrap().price;
+            engine.allocate(&partner_id, &seed_units);
+            partner.dispatch(&seed_units);
+            let p = oracle.lastprice(&fshare()).unwrap().price;
             let units = seed_units * 1_000_000 / p;
-            tenka.confirm_subscription(&val(units, p), &units);
+            partner.confirm_subscription(&val(units, p), &units);
             let back = seed_units - val(units, p);
             if back > 0 {
                 sac.mint(&operator, &back);
-                tenka.cancel_transit(&back);
+                partner.cancel_transit(&back);
             }
             engine.set_reserve_floor(&[0u32, 0, 1_000, 2_500][(s.floor_bps % 4) as usize]);
         }
@@ -577,7 +577,7 @@ impl<'a> W<'a> {
             vault,
             engine,
             oracle,
-            tenka,
+            partner,
             nonce: 0,
             owner,
             operator,
@@ -638,9 +638,9 @@ impl<'a> W<'a> {
                 requests.push((id, r));
             }
         }
-        let adapter = self.tenka.address.clone();
-        let cfg = self.tenka.config();
-        let last = self.oracle.lastprice(&tkusd());
+        let adapter = self.partner.address.clone();
+        let cfg = self.partner.config();
+        let last = self.oracle.lastprice(&fshare());
         Snap {
             t: self.now(),
             seq: self.e.ledger().sequence(),
@@ -654,20 +654,20 @@ impl<'a> W<'a> {
             vault_self: v.balance(&v.address),
             seed_bal: v.balance(&self.donor),
             engine_tv: ok(self.engine.try_total_value()),
-            tenka_tv: ok(self.tenka.try_total_value()),
-            units: self.tenka.units(),
-            in_transit: self.tenka.in_transit(),
-            unbooked: self.tenka.unbooked(),
-            available: self.tenka.available(),
-            deferred: self.tenka.deferred(),
+            partner_tv: ok(self.partner.try_total_value()),
+            units: self.partner.units(),
+            in_transit: self.partner.in_transit(),
+            unbooked: self.partner.unbooked(),
+            available: self.partner.available(),
+            deferred: self.partner.deferred(),
             adapter_usdc: self.usdc.balance(&adapter),
             raw: last.clone().map(|p| p.price),
             raw_ts: last.map(|p| p.timestamp),
-            unlocked: self.oracle.unlocked_price(&tkusd()).map(|p| p.price),
-            unlock: self.oracle.unlock_state(&tkusd()),
-            unlock_end: self.oracle.unlock_end(&tkusd()),
-            last_fall: self.oracle.last_fall(&tkusd()),
-            halted: self.oracle.is_halted(&tkusd()),
+            unlocked: self.oracle.unlocked_price(&fshare()).map(|p| p.price),
+            unlock: self.oracle.unlock_state(&fshare()),
+            unlock_end: self.oracle.unlock_end(&fshare()),
+            last_fall: self.oracle.last_fall(&fshare()),
+            halted: self.oracle.is_halted(&fshare()),
             paused: v.paused(),
             closed: v.deposits_closed(),
             cancel_delay: v.cancel_delay(),
@@ -679,11 +679,11 @@ impl<'a> W<'a> {
             head,
             tail,
             requests,
-            loss_window: self.tenka.loss_window(),
-            loss_carried: self.tenka.loss_carried(),
-            loss_base: self.tenka.loss_base(),
-            loss_prev_base: self.tenka.loss_prev_base(),
-            loss_bps: self.tenka.loss_budget_bps(),
+            loss_window: self.partner.loss_window(),
+            loss_carried: self.partner.loss_carried(),
+            loss_base: self.partner.loss_base(),
+            loss_prev_base: self.partner.loss_prev_base(),
+            loss_bps: self.partner.loss_budget_bps(),
         }
     }
 
@@ -695,7 +695,7 @@ impl<'a> W<'a> {
     fn last_price(&self) -> i128 {
         // the raw last record, readable even while halted
         self.oracle
-            .unlock_state(&tkusd())
+            .unlock_state(&fshare())
             .map(|u| u.target)
             .unwrap_or(ONE)
     }
@@ -759,7 +759,7 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
         let (start, used, prev, stored_base, prev_base) = w.loss.windows(pre.t);
         // the adapter's value at the time of the charge: unchanged by the
         // call so far (`receive_redemption` takes the minted USDC back out)
-        let now_value = pre.tenka_tv.ok_or(FillErr::NoPrice)?;
+        let now_value = pre.partner_tv.ok_or(FillErr::NoPrice)?;
         let base = if used == 0 {
             now_value
         } else {
@@ -1084,7 +1084,10 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         }
         A::Allocate(x) => {
             let amount = x.of(pre.liquid);
-            let r = rec("allocate", w.engine.try_allocate(&w.tenka.address, &amount));
+            let r = rec(
+                "allocate",
+                w.engine.try_allocate(&w.partner.address, &amount),
+            );
             fx.up += 2;
             fx.down += 2;
             format!("allocate({amount}) -> {r:?}")
@@ -1093,13 +1096,13 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let amount = x.of(pre.available);
             let r = rec(
                 "deallocate",
-                w.engine.try_deallocate(&w.tenka.address, &amount),
+                w.engine.try_deallocate(&w.partner.address, &amount),
             );
             format!("deallocate({amount}) -> {r:?}")
         }
         A::Dispatch(x) => {
             let amount = x.of(pre.adapter_usdc - pre.unbooked);
-            let r = rec("dispatch", w.tenka.try_dispatch(&amount));
+            let r = rec("dispatch", w.partner.try_dispatch(&amount));
             if r.is_some() && pre.paused {
                 return Err(fail(
                     w,
@@ -1112,7 +1115,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         A::CancelTransit(x) => {
             let amount = x.of(pre.in_transit);
             w.fund_operator(amount);
-            let r = rec("cancel_transit", w.tenka.try_cancel_transit(&amount));
+            let r = rec("cancel_transit", w.partner.try_cancel_transit(&amount));
             format!("cancel_transit({amount}) -> {r:?}")
         }
         A::Confirm(x, o) => {
@@ -1126,7 +1129,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let model = model_fill(w, &pre, usdc, units, Fill::Subscription);
             let r = rec(
                 "confirm_subscription",
-                w.tenka.try_confirm_subscription(&usdc, &units),
+                w.partner.try_confirm_subscription(&usdc, &units),
             );
             let pc = usdc > 0 && units > 0 && usdc <= pre.in_transit;
             fill_outcome(
@@ -1151,7 +1154,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let model = model_fill(w, &pre, usdc, units, Fill::Redemption);
             let r = rec(
                 "settle_redemption",
-                w.tenka.try_settle_redemption(&units, &usdc),
+                w.partner.try_settle_redemption(&units, &usdc),
             );
             let pc = usdc > 0 && units > 0 && units <= pre.units;
             fill_outcome(
@@ -1181,11 +1184,11 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let model = model_fill(w, &pre, usdc, units, Fill::Redemption);
             let r = rec(
                 "receive_redemption",
-                w.tenka.try_receive_redemption(&units, &msg, &att),
+                w.partner.try_receive_redemption(&units, &msg, &att),
             );
             let ran = r.is_some();
             if ran {
-                let post_units = w.tenka.units();
+                let post_units = w.partner.units();
                 let booked = post_units != pre.units;
                 if booked != model.is_ok() {
                     return Err(fail(w, "receive-model", format!(
@@ -1205,7 +1208,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                     )?;
                 } else {
                     // held unbooked: value-neutral, units unchanged
-                    let ub = w.tenka.unbooked();
+                    let ub = w.partner.unbooked();
                     if ub != pre.unbooked + usdc || post_units != pre.units {
                         return Err(fail(
                             w,
@@ -1216,14 +1219,14 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                             ),
                         ));
                     }
-                    let tv = ok(w.tenka.try_total_value());
-                    if pre.tenka_tv.is_some() && tv.is_some() && tv != pre.tenka_tv {
+                    let tv = ok(w.partner.try_total_value());
+                    if pre.partner_tv.is_some() && tv.is_some() && tv != pre.partner_tv {
                         return Err(fail(
                             w,
                             "receive-held",
                             format!(
                                 "held receipt moved the adapter value {:?} -> {tv:?}",
-                                pre.tenka_tv
+                                pre.partner_tv
                             ),
                         ));
                     }
@@ -1242,7 +1245,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let usdc = x.of(pre.unbooked);
             let units = (usdc * 1_000_000 / price.max(1)) * (BPS + *o as i128) / BPS;
             let model = model_fill(w, &pre, usdc, units, Fill::Redemption);
-            let r = rec("book_received", w.tenka.try_book_received(&units, &usdc));
+            let r = rec("book_received", w.partner.try_book_received(&units, &usdc));
             let pc = usdc > 0 && units > 0 && units <= pre.units && usdc <= pre.unbooked;
             fill_outcome(
                 w,
@@ -1258,7 +1261,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         }
         A::HoldReceived(x) => {
             let amount = x.of(pre.adapter_usdc - pre.unbooked);
-            let r = rec("hold_received", w.tenka.try_hold_received(&amount));
+            let r = rec("hold_received", w.partner.try_hold_received(&amount));
             if r.is_some() {
                 w.taint("hold_received");
                 fx.exempt = Some(Exempt::HoldReceived);
@@ -1274,7 +1277,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         }
         A::ReleaseUnbooked(x) => {
             let amount = x.of(pre.unbooked);
-            let r = rec("release_unbooked", w.tenka.try_release_unbooked(&amount));
+            let r = rec("release_unbooked", w.partner.try_release_unbooked(&amount));
             if r.is_some() {
                 w.taint("release_unbooked");
                 fx.exempt = Some(Exempt::ReleaseUnbooked);
@@ -1299,7 +1302,10 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         }
         A::WriteOff(x) => {
             let amount = x.of(pre.in_transit);
-            let r = rec("write_off_transit", w.tenka.try_write_off_transit(&amount));
+            let r = rec(
+                "write_off_transit",
+                w.partner.try_write_off_transit(&amount),
+            );
             if r.is_some() {
                 w.taint("write-off");
                 fx.exempt = Some(Exempt::WriteOff);
@@ -1344,7 +1350,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let v = [0u64, 60, 3_600, DAY, 7 * DAY, 30 * DAY, 30 * DAY + 1][(*s % 7) as usize];
             let r = rec(
                 "set_unlock_secs",
-                w.oracle.try_set_unlock_secs(&tkusd(), &v),
+                w.oracle.try_set_unlock_secs(&fshare(), &v),
             );
             if let (Some(_), Some(u)) = (r, &pre.unlock) {
                 // the running release goes on from what is released, never
@@ -1357,7 +1363,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                     start: t,
                     secs: v.max(remaining),
                 };
-                let got = w.oracle.unlock_state(&tkusd());
+                let got = w.oracle.unlock_state(&fshare());
                 if got.as_ref() != Some(&expect) {
                     return Err(fail(
                         w,
@@ -1372,7 +1378,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let p = (price * (BPS + *b as i128) / BPS).max(1);
             let r = rec(
                 "force_price",
-                w.oracle.try_force_price(&tkusd(), &p, &w.now()),
+                w.oracle.try_force_price(&fshare(), &p, &w.now()),
             );
             if r.is_some() {
                 fx.wrote = Some(p);
@@ -1385,7 +1391,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         }
         A::SetLossBudget(b) => {
             let v = [0u32, 1, 10, 50, 100, 101][(*b % 6) as usize];
-            let r = rec("set_loss_budget", w.tenka.try_set_loss_budget(&v));
+            let r = rec("set_loss_budget", w.partner.try_set_loss_budget(&v));
             format!("set_loss_budget({v}) -> {r:?}")
         }
         A::SetLimits(a, s) => {
@@ -1400,7 +1406,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 30 * DAY,
             ][(*a % 8) as usize];
             let slip = [0u32, 50, 100, 100, 300, 500, 501][(*s % 7) as usize];
-            let r = rec("set_limits", w.tenka.try_set_limits(&age, &slip));
+            let r = rec("set_limits", w.partner.try_set_limits(&age, &slip));
             let valid = age > 0 && age <= 15 * DAY && slip <= 500;
             if r.is_some() != valid {
                 return Err(fail(
@@ -1431,17 +1437,17 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             };
             let r = rec(
                 "set_price",
-                w.oracle.try_set_price(&w.reporter, &tkusd(), &p, &ts),
+                w.oracle.try_set_price(&w.reporter, &fshare(), &p, &ts),
             );
-            if r.is_some() && !w.oracle.is_halted(&tkusd()) {
+            if r.is_some() && !w.oracle.is_halted(&fshare()) {
                 fx.wrote = Some(p);
             }
-            if r.is_some() && w.oracle.lastprice(&tkusd()).map(|x| x.price) != pre.raw {
+            if r.is_some() && w.oracle.lastprice(&fshare()).map(|x| x.price) != pre.raw {
                 w.taint("price move");
             }
             format!(
                 "set_price({p}, ts {ts}) [{b} bps] -> {r:?} halted={}",
-                w.oracle.is_halted(&tkusd())
+                w.oracle.is_halted(&fshare())
             )
         }
         A::Advance(s, l) => {
@@ -1474,7 +1480,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         A::DonateAdapter(x) => {
             let amount = x.of(1_000 * USDC).max(1);
             w.sac.mint(&w.donor, &amount);
-            w.usdc.transfer(&w.donor, &w.tenka.address, &amount);
+            w.usdc.transfer(&w.donor, &w.partner.address, &amount);
             fx.up += amount;
             w.taint("donation");
             format!("donate_adapter({amount})")
@@ -1488,22 +1494,22 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let (name, r): (&str, bool) = match kind % 20 {
                 0 => (
                     "allocate",
-                    w.engine.try_allocate(&w.tenka.address, &USDC).is_ok(),
+                    w.engine.try_allocate(&w.partner.address, &USDC).is_ok(),
                 ),
                 1 => (
                     "deallocate",
-                    w.engine.try_deallocate(&w.tenka.address, &1).is_ok(),
+                    w.engine.try_deallocate(&w.partner.address, &1).is_ok(),
                 ),
-                2 => ("dispatch", w.tenka.try_dispatch(&1).is_ok()),
+                2 => ("dispatch", w.partner.try_dispatch(&1).is_ok()),
                 3 => ("pause", w.vault.try_pause(&w.owner).is_ok()),
                 4 => (
                     "force_price",
-                    w.oracle.try_force_price(&tkusd(), &ONE, &w.now()).is_ok(),
+                    w.oracle.try_force_price(&fshare(), &ONE, &w.now()).is_ok(),
                 ),
                 5 => (
                     "set_price",
                     w.oracle
-                        .try_set_price(&w.reporter, &tkusd(), &price, &w.now())
+                        .try_set_price(&w.reporter, &fshare(), &price, &w.now())
                         .is_ok(),
                 ),
                 6 => (
@@ -1518,27 +1524,33 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 9 => ("claim", w.vault.try_claim(&u).is_ok()),
                 10 => (
                     "confirm_subscription",
-                    w.tenka.try_confirm_subscription(&1, &1).is_ok(),
+                    w.partner.try_confirm_subscription(&1, &1).is_ok(),
                 ),
-                11 => ("set_loss_budget", w.tenka.try_set_loss_budget(&100).is_ok()),
-                12 => ("release_unbooked", w.tenka.try_release_unbooked(&1).is_ok()),
-                13 => ("hold_received", w.tenka.try_hold_received(&1).is_ok()),
+                11 => (
+                    "set_loss_budget",
+                    w.partner.try_set_loss_budget(&100).is_ok(),
+                ),
+                12 => (
+                    "release_unbooked",
+                    w.partner.try_release_unbooked(&1).is_ok(),
+                ),
+                13 => ("hold_received", w.partner.try_hold_received(&1).is_ok()),
                 14 => (
                     "write_off_transit",
-                    w.tenka.try_write_off_transit(&1).is_ok(),
+                    w.partner.try_write_off_transit(&1).is_ok(),
                 ),
                 15 => (
                     "set_deposits_closed",
                     w.vault.try_set_deposits_closed(&true).is_ok(),
                 ),
-                16 => ("set_limits", w.tenka.try_set_limits(&DAY, &100).is_ok()),
+                16 => ("set_limits", w.partner.try_set_limits(&DAY, &100).is_ok()),
                 17 => (
                     "set_unlock_secs",
-                    w.oracle.try_set_unlock_secs(&tkusd(), &0).is_ok(),
+                    w.oracle.try_set_unlock_secs(&fshare(), &0).is_ok(),
                 ),
                 18 => (
                     "receive_redemption",
-                    w.tenka.try_receive_redemption(&1, &msg, &att).is_ok(),
+                    w.partner.try_receive_redemption(&1, &msg, &att).is_ok(),
                 ),
                 _ => ("unpause", w.vault.try_unpause(&w.owner).is_ok()),
             };
@@ -1774,11 +1786,11 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         ));
     }
     // I6 engine == sum adapters
-    if s.engine_tv != s.tenka_tv {
+    if s.engine_tv != s.partner_tv {
         return Err(fail(
             w,
             "I6 engine",
-            format!("engine {:?} adapter {:?}", s.engine_tv, s.tenka_tv),
+            format!("engine {:?} adapter {:?}", s.engine_tv, s.partner_tv),
         ));
     }
     // I7 total_assets = gross - held surplus, gross = liquid + deployed, the
@@ -2228,26 +2240,26 @@ fn regression_f1_redemption_fill_during_unlock_is_deferred() {
     let w = poc_world();
     let (alice, mallory) = (w.users[0].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    w.engine.allocate(&w.tenka.address, &(1_000_000 * USDC));
-    w.tenka.dispatch(&(1_000_000 * USDC));
-    w.tenka
+    w.engine.allocate(&w.partner.address, &(1_000_000 * USDC));
+    w.partner.dispatch(&(1_000_000 * USDC));
+    w.partner
         .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * 1_000_000));
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     // weekly NAV step +0.4%, visible on Ethereum first
     w.oracle
-        .set_price(&w.reporter, &tkusd(), &(ONE * 1004 / 1000), &t);
+        .set_price(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
     // Mallory deposits just before the operator books a redemption of all units
     let d = 1_000_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
     let ta0 = w.vault.total_assets();
-    let units = w.tenka.units();
+    let units = w.partner.units();
     let usdc = units * ONE * 1004 / 1000 / 1_000_000;
     w.fund_operator(usdc);
-    w.tenka.settle_redemption(&units, &usdc);
+    w.partner.settle_redemption(&units, &usdc);
     let ta1 = w.vault.total_assets();
     assert!(
-        w.tenka.deferred() > 3_000 * USDC,
+        w.partner.deferred() > 3_000 * USDC,
         "the locked part is deferred"
     );
     assert!((ta1 - ta0).abs() <= 2, "settle moved TA {ta0} -> {ta1}");
@@ -2268,9 +2280,9 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
-    w.tenka.dispatch(&(2_000_000 * USDC));
-    w.tenka
+    w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
+    w.partner.dispatch(&(2_000_000 * USDC));
+    w.partner
         .confirm_subscription(&(2_000_000 * USDC), &(2_000_000 * 1_000_000));
     let shares = w.vault.balance(&bob);
     w.vault.request_redeem(&shares, &bob);
@@ -2280,17 +2292,17 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
         let t = w.now() + 7 * DAY;
         w.e.ledger().set_timestamp(t);
         p = p * 1004 / 1000;
-        w.oracle.set_price(&w.reporter, &tkusd(), &p, &t);
+        w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
     }
     let t = w.now() + 7 * DAY;
     w.e.ledger().set_timestamp(t);
-    w.oracle.set_price(&w.reporter, &tkusd(), &p, &t);
+    w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
     // the operator brings 1.1M of units back
     let units = 1_100_000 * 1_000_000;
     let usdc = val(units, p);
     w.fund_operator(usdc);
-    w.tenka.settle_redemption(&units, &usdc);
-    w.engine.deallocate(&w.tenka.address, &usdc);
+    w.partner.settle_redemption(&units, &usdc);
+    w.engine.deallocate(&w.partner.address, &usdc);
     let quote = w.vault.redeem_request(&0).unwrap().assets;
     let value = w.vault.preview_redeem(&shares);
     assert!(value - quote > 10_000 * USDC, "a real gap to release");
@@ -2327,19 +2339,19 @@ fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     let w = poc_world();
     let (alice, mallory) = (w.users[0].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    w.engine.allocate(&w.tenka.address, &(1_000_000 * USDC));
-    w.tenka.dispatch(&(1_000_000 * USDC));
-    w.tenka
+    w.engine.allocate(&w.partner.address, &(1_000_000 * USDC));
+    w.partner.dispatch(&(1_000_000 * USDC));
+    w.partner
         .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * 1_000_000));
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     // +0.4% NAV step, being released over 7 days
     w.oracle
-        .set_price(&w.reporter, &tkusd(), &(ONE * 1004 / 1000), &t);
+        .set_price(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
     let d = 1_000_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
     let ta0 = w.vault.total_assets();
-    w.oracle.set_unlock_secs(&tkusd(), &0);
+    w.oracle.set_unlock_secs(&fshare(), &0);
     let ta1 = w.vault.total_assets();
     let out = w.vault.max_withdraw(&mallory);
     w.vault.withdraw(&out, &mallory, &mallory, &mallory);
@@ -2365,29 +2377,29 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let (alice, bob) = (w.users[0].clone(), w.users[1].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
-    w.tenka.dispatch(&(2_000_000 * USDC));
+    w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
+    w.partner.dispatch(&(2_000_000 * USDC));
     // +0.4% step, then a subscription at the raw price during the release
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     let raw = ONE * 1004 / 1000;
-    w.oracle.set_price(&w.reporter, &tkusd(), &raw, &t);
+    w.oracle.set_price(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
-    w.tenka.confirm_subscription(&val(units, raw), &units);
-    let deferred0 = w.tenka.deferred();
+    w.partner.confirm_subscription(&val(units, raw), &units);
+    let deferred0 = w.partner.deferred();
     // a day later the NAV falls 1%, below everything released
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
     let low = ONE * 994 / 1000;
-    w.oracle.set_price(&w.reporter, &tkusd(), &low, &t);
-    let market = w.tenka.available() + w.tenka.in_transit() + val(w.tenka.units(), low);
-    let booked = w.tenka.total_value();
+    w.oracle.set_price(&w.reporter, &fshare(), &low, &t);
+    let market = w.partner.available() + w.partner.in_transit() + val(w.partner.units(), low);
+    let booked = w.partner.total_value();
     let excess = booked - market;
     let bob_now = w.vault.preview_redeem(&w.vault.balance(&bob));
     // six days on, with no further move, the deferral has run off
     let t = w.now() + 6 * DAY;
     w.e.ledger().set_timestamp(t);
-    w.oracle.set_price(&w.reporter, &tkusd(), &low, &t);
+    w.oracle.set_price(&w.reporter, &fshare(), &low, &t);
     let bob_later = w.vault.preview_redeem(&w.vault.balance(&bob));
     std::println!(
         "F-B: deferred at the fill {deferred0}; after the fall the adapter is valued {booked} vs units x price {market} \
@@ -2413,30 +2425,30 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
-    w.tenka.dispatch(&(2_000_000 * USDC));
+    w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
+    w.partner.dispatch(&(2_000_000 * USDC));
     // +0.4% step, a subscription at the raw price during its release
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     let raw = ONE * 1004 / 1000;
-    w.oracle.set_price(&w.reporter, &tkusd(), &raw, &t);
+    w.oracle.set_price(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
-    w.tenka.confirm_subscription(&val(units, raw), &units);
+    w.partner.confirm_subscription(&val(units, raw), &units);
     // a day later the NAV falls 1%: the value is capped at units x raw
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
     w.oracle
-        .set_price(&w.reporter, &tkusd(), &(ONE * 994 / 1000), &t);
+        .set_price(&w.reporter, &fshare(), &(ONE * 994 / 1000), &t);
     // a day later the NAV recovers 0.5%; Mallory deposits just before
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
     let d = 1_000_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
     let ta0 = w.vault.total_assets();
-    let deferred = w.tenka.deferred();
+    let deferred = w.partner.deferred();
     assert_eq!(deferred, 0, "the fall voided the subscription's deferral");
     w.oracle
-        .set_price(&w.reporter, &tkusd(), &(ONE * 999 / 1000), &t);
+        .set_price(&w.reporter, &fshare(), &(ONE * 999 / 1000), &t);
     let ta1 = w.vault.total_assets();
     let out = w.vault.max_withdraw(&mallory);
     w.vault.withdraw(&out, &mallory, &mallory, &mallory);
@@ -2462,9 +2474,9 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_900_000 * USDC), &alice, &alice, &alice);
     w.vault.deposit(&(50_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.tenka.address, &(1_950_000 * USDC));
-    w.tenka.dispatch(&(1_950_000 * USDC));
-    w.tenka
+    w.engine.allocate(&w.partner.address, &(1_950_000 * USDC));
+    w.partner.dispatch(&(1_950_000 * USDC));
+    w.partner
         .confirm_subscription(&(1_950_000 * USDC), &(1_950_000 * 1_000_000));
     let shares = w.vault.balance(&alice);
     w.vault.request_redeem(&shares, &alice);
@@ -2474,18 +2486,18 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
         let t = w.now() + 7 * DAY;
         w.e.ledger().set_timestamp(t);
         p = p * 1004 / 1000;
-        w.oracle.set_price(&w.reporter, &tkusd(), &p, &t);
+        w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
     }
     let t = w.now() + 7 * DAY;
     w.e.ledger().set_timestamp(t);
-    w.oracle.set_price(&w.reporter, &tkusd(), &p, &t);
+    w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
     // the operator brings back enough for her quote
     let quote = w.vault.redeem_request(&0).unwrap().assets;
     let units = quote * 1_000_000 / p + 1_000_000;
     let usdc = val(units, p);
     w.fund_operator(usdc);
-    w.tenka.settle_redemption(&units, &usdc);
-    w.engine.deallocate(&w.tenka.address, &usdc);
+    w.partner.settle_redemption(&units, &usdc);
+    w.engine.deallocate(&w.partner.address, &usdc);
     // Mallory deposits just before the permissionless process call
     let d = 30_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
@@ -2541,27 +2553,27 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.tenka.address, &(2_000_000 * USDC));
-    w.tenka.dispatch(&(2_000_000 * USDC));
+    w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
+    w.partner.dispatch(&(2_000_000 * USDC));
     // +0.4% step, a subscription at the raw price during its release
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     let raw = ONE * 1004 / 1000;
-    w.oracle.set_price(&w.reporter, &tkusd(), &raw, &t);
+    w.oracle.set_price(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
-    w.tenka.confirm_subscription(&val(units, raw), &units);
+    w.partner.confirm_subscription(&val(units, raw), &units);
     // a day later the NAV is revised to +0.2%: lower, but above the
     // released price, so not a fall
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
-    let fall0 = w.oracle.last_fall(&tkusd());
+    let fall0 = w.oracle.last_fall(&fshare());
     w.oracle
-        .set_price(&w.reporter, &tkusd(), &(ONE * 1002 / 1000), &t);
+        .set_price(&w.reporter, &fshare(), &(ONE * 1002 / 1000), &t);
     assert!(
-        w.oracle.last_fall(&tkusd()) > fall0,
+        w.oracle.last_fall(&fshare()) > fall0,
         "a target drop is dated"
     );
-    let deferred = w.tenka.deferred();
+    let deferred = w.partner.deferred();
     // then the NAV is back at +0.5%; Mallory deposits just before the push
     let d = 1_000_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
@@ -2570,7 +2582,7 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     w.e.ledger().set_timestamp(t);
     let ta0b = w.vault.total_assets();
     w.oracle
-        .set_price(&w.reporter, &tkusd(), &(ONE * 1005 / 1000), &t);
+        .set_price(&w.reporter, &fshare(), &(ONE * 1005 / 1000), &t);
     let ta1 = w.vault.total_assets();
     let out = w.vault.max_withdraw(&mallory);
     w.vault.withdraw(&out, &mallory, &mallory, &mallory);

@@ -1,6 +1,6 @@
 # Operator runbook
 
-For the people who run Agama in production: the owner multisig, the curator (engine), the operator (Tenka
+For the people who run Agama in production: the owner multisig, the curator (engine), the operator (the partner
 adapter) and the reporter / keeper (oracle). Every command and error code below is taken from the contracts on
 this branch (`contracts/`, `adapters/private-credit`, `crates/agama-interfaces`) and from `scripts/`. Read
 `docs/ARCHITECTURE.md` first; this document only says what to do.
@@ -9,11 +9,11 @@ this branch (`contracts/`, `adapters/private-credit`, `crates/agama-interfaces`)
 
 ```sh
 NET=mainnet                      # stellar-cli network alias
-VAULT=C...   ENGINE=C...   ORACLE=C...   TENKA=C...     # deployments/<net>.json "contracts"
+VAULT=C...   ENGINE=C...   ORACLE=C...   PARTNER=C...     # deployments/<net>.json "contracts"
 OWNER=G...                       # owner multisig account (same address on all four contracts)
 CURATOR=agv-curator  OPERATOR=agv-operator  REPORTER=agv-reporter   # stellar-cli key aliases
 VIEWER=G...                      # any funded account, used as the simulation source for views
-TKUSD='{"Other":"TKUSD"}'
+FSHARE='{"Other":"FSHARE"}'
 
 # Views are simulated, never sent.
 view() { local id=$1; shift
@@ -31,13 +31,13 @@ sym() { echo "{\"symbol\":\"$1\"}" | stellar xdr encode --type ScVal; }
 stellar events --network "$NET" --id "$ORACLE" --start-ledger "$FROM" --topic "$(sym feed_halted),**"
 ```
 
-Units: USDC and agUSD have 7 decimals (`10000000` = 1), tkUSD units 6 decimals, oracle prices 7 decimals.
+Units: USDC and agUSD have 7 decimals (`10000000` = 1), fund share units 6 decimals, oracle prices 7 decimals.
 `stellar contract invoke` reports a contract failure as `Error(Contract, #N)`; the table at the end decodes `N`.
 Circle's own contracts also use 4-digit codes (e.g. `#6906` `InvalidDestinationCaller`, `#7301`
 `InvalidMintRecipient`): a code outside the Agama table comes from Circle.
 
 The keeper (`scripts/keeper.py`) logs `ALERT` lines; every alert it can raise is listed in the scenario it
-belongs to. Before mainnet its `TENKA_MASTER_VAULT`, `TENKA_ORACLE` and `SEPOLIA_RPC` constants must point to
+belongs to. Before mainnet its `PARTNER_MASTER_VAULT`, `PARTNER_ORACLE` and `SEPOLIA_RPC` constants must point to
 Ethereum mainnet, and it runs with the unprivileged `agv-keeper` fee payer by default (`--caller`), never the curator key.
 
 ## Daily checks
@@ -45,32 +45,32 @@ Ethereum mainnet, and it runs with the unprivileged `agv-keeper` fee payer by de
 | Check | Command | Healthy |
 | --- | --- | --- |
 | Keeper alive, no `ALERT` | keeper log | one `INFO vault: total ...` line per round |
-| Feed not halted | `view $ORACLE is_halted --asset "$TKUSD"` | `false` |
-| Feed fresh | `view $ORACLE lastprice --asset "$TKUSD"` | `timestamp` < 6 h old (`--refresh`) and ≪ `max_age` |
-| Tenka NAV fresh | keeper (no `Tenka's last fund NAV` alert) | NAV < 14 days old |
-| Unlock state | `view $ORACLE unlock_state --asset "$TKUSD"` | `target` = last price |
+| Feed not halted | `view $ORACLE is_halted --asset "$FSHARE"` | `false` |
+| Feed fresh | `view $ORACLE lastprice --asset "$FSHARE"` | `timestamp` < 6 h old (`--refresh`) and ≪ `max_age` |
+| The partner NAV fresh | keeper (no `The partner's last fund NAV` alert) | NAV < 14 days old |
+| Unlock state | `view $ORACLE unlock_state --asset "$FSHARE"` | `target` = last price |
 | Vault values | `view $VAULT total_assets` | returns a number (a failure is a halt or a stale price) |
 | Share price, impairment | `total_assets` / `total_supply` | ≥ 0.01; near the expected NAV |
 | Paused flags | `view $VAULT paused`, `view $ENGINE paused` | `false`, `false` |
 | Queue | `view $VAULT pending_shares`, `view $VAULT queue_bounds` | `pending_shares` 0, or head moving |
 | Queue shortfall | `view $VAULT queue_shortfall_given --deployed $(view $ENGINE total_value)` | 0, or a return leg under way |
 | Claims reserved | `view $VAULT reserved_assets` | = sum of unclaimed `claimable` |
-| Adapter buckets | `view $TENKA units`, `in_transit`, `unbooked`, `available` | match Ethereum (below) |
-| Loss budget | `view $TENKA loss_window` vs `loss_budget_bps` × `total_value` / 10000 | used well under budget |
-| Bridge | `view $TENKA bridge`, `view $TENKA transmitter` | as in the deployment file, `max_fee_bps` 0 |
-| Roles | `view $ENGINE curator`, `view $TENKA config` (`operator`), `view $ORACLE is_reporter --reporter G..` | expected addresses |
+| Adapter buckets | `view $PARTNER units`, `in_transit`, `unbooked`, `available` | match Ethereum (below) |
+| Loss budget | `view $PARTNER loss_window` vs `loss_budget_bps` × `total_value` / 10000 | used well under budget |
+| Bridge | `view $PARTNER bridge`, `view $PARTNER transmitter` | as in the deployment file, `max_fee_bps` 0 |
+| Roles | `view $ENGINE curator`, `view $PARTNER config` (`operator`), `view $ORACLE is_reporter --reporter G..` | expected addresses |
 | Owner | `view <each> get_owner` | `$OWNER` on all four |
 | TTL | keeper `ttl: extended ...` lines | all four instances extended in the last 24 h |
 
-Reconciliation (Ethereum side, daily): the Safe's tkUSD balance = `units` (6 dp); CCTP burns from the adapter
+Reconciliation (Ethereum side, daily): the Safe's fund share balance = `units` (6 dp); CCTP burns from the adapter
 not yet minted on Ethereum + USDC on the Safe not yet subscribed = `in_transit`; each `RedemptionReceived` /
-`RedemptionSettled` matches a Tenka redemption and, for CCTP, a burn whose message hash is the event's
+`RedemptionSettled` matches a partner redemption and, for CCTP, a burn whose message hash is the event's
 `message_hash`. Any difference is an incident (scenarios 4, 5b, 8).
 
 ## 1. Oracle feed halted (a push past the bound)
 
 **Detection.** Oracle event `FeedHalted{asset, last, reported, timestamp}`; `is_halted` = `true`; keeper
-`ALERT tkUSD: ... moved past the bound; feed halted, vault frozen` (or `feed is halted` on `#4009`). The bound is
+`ALERT fund share: ... moved past the bound; feed halted, vault frozen` (or `feed is halted` on `#4009`). The bound is
 `max_deviation_bps` (50 deployed) against the current and the previous `resolution` window anchor (1 day).
 
 **Effect.** `lastprice`, `price`, `prices`, `unlocked_price` return `None`. Whenever the adapter holds `units`,
@@ -84,7 +84,7 @@ the agUSD/USDC Soroswap pool (which keeps trading at the old price).
 
 **Immediate actions.**
 
-1. Find out why: compare `reported` with `MasterVault.convertToAssets(1e6)` on Ethereum and Tenka's NAV log.
+1. Find out why: compare `reported` with `MasterVault.convertToAssets(1e6)` on Ethereum and the partner's NAV log.
    If the push was not genuine, treat it as a reporter compromise (scenario 8) and revoke first.
 2. Pause the vault so nothing trades across the reprice once the feed resumes:
    ```sh
@@ -96,17 +96,17 @@ the agUSD/USDC Soroswap pool (which keeps trading at the old price).
    - **A fall** (real loss): force the new price; falls apply at once.
      ```sh
      stellar contract invoke --network $NET --source $OWNER --build-only --id $ORACLE -- \
-       force_price --asset "$TKUSD" --price <NEW_PRICE_7DP> --timestamp $(( $(date +%s) - 30 )) | msig
+       force_price --asset "$FSHARE" --price <NEW_PRICE_7DP> --timestamp $(( $(date +%s) - 30 )) | msig
      ```
    - **A rise**: `force_price` applies a rise at once (it resets the unlock), handing the whole step to
      whoever is in the vault at that instant. To keep the rise unlocked over `unlock_secs`, clear the halt at the
      last price, widen the bound for one push, let the reporter push, restore the bound:
      ```sh
-     stellar contract invoke ... --id $ORACLE -- force_price --asset "$TKUSD" --price <LAST_PRICE> --timestamp <T1> | msig
-     stellar contract invoke ... --id $ORACLE -- set_max_deviation --asset "$TKUSD" --max_deviation_bps <WIDE> | msig
+     stellar contract invoke ... --id $ORACLE -- force_price --asset "$FSHARE" --price <LAST_PRICE> --timestamp <T1> | msig
+     stellar contract invoke ... --id $ORACLE -- set_max_deviation --asset "$FSHARE" --max_deviation_bps <WIDE> | msig
      stellar contract invoke --network $NET --source $REPORTER --id $ORACLE -- \
-       set_price --reporter $(stellar keys address $REPORTER) --asset "$TKUSD" --price <NEW_PRICE> --timestamp <T2>
-     stellar contract invoke ... --id $ORACLE -- set_max_deviation --asset "$TKUSD" --max_deviation_bps 50 | msig
+       set_price --reporter $(stellar keys address $REPORTER) --asset "$FSHARE" --price <NEW_PRICE> --timestamp <T2>
+     stellar contract invoke ... --id $ORACLE -- set_max_deviation --asset "$FSHARE" --max_deviation_bps 50 | msig
      ```
 5. Book any proceeds held during the halt (`book_received`, scenario 5a).
 6. Check `view $VAULT total_assets` and the share price, then unpause:
@@ -117,12 +117,12 @@ the agUSD/USDC Soroswap pool (which keeps trading at the old price).
 **Users see.** Deposits and exits revert (6005) during the halt, then `EnforcedPause` (1000) / `VaultExceededMax*`
 (407/408) while paused; claims and cancellations work. After unpause the share price reflects the new NAV.
 
-**Back to normal.** `is_halted` = `false`, the keeper logs `INFO tkUSD: pushed ...` on its next round, the queue
+**Back to normal.** `is_halted` = `false`, the keeper logs `INFO fund share: pushed ...` on its next round, the queue
 resumes (keeper `process_redeems`).
 
-## 2. tkUSD price stale
+## 2. fund share price stale
 
-Two causes, one effect: the adapter refuses a price older than `max_age` (14 days, `view $TENKA config`).
+Two causes, one effect: the adapter refuses a price older than `max_age` (14 days, `view $PARTNER config`).
 
 **a. Keeper or reporter down.** Detection: `lastprice.timestamp` older than `--refresh` (6 h) and growing; no
 keeper log. Once older than `max_age`, every valuation fails with `StalePrice` (6004), with the same reach as a
@@ -131,25 +131,25 @@ Action (reporter): restart the keeper (`python3 scripts/keeper.py --deployment <
 --caller <fee payer>`), or push by hand:
 ```sh
 stellar contract invoke --network $NET --source $REPORTER --id $ORACLE -- \
-  set_price --reporter $(stellar keys address $REPORTER) --asset "$TKUSD" --price <PRICE_7DP> --timestamp <NOW-5>
+  set_price --reporter $(stellar keys address $REPORTER) --asset "$FSHARE" --price <PRICE_7DP> --timestamp <NOW-5>
 ```
 After a gap longer than two windows the bound is measured against the last recorded price only; a NAV that
 drifted more than 50 bps in the meantime halts the feed (go to scenario 1). If the reporter key is lost, the
 owner adds a new one: `set_reporter --reporter <NEW_G> --allowed true` (scenario 8).
 
-**b. Tenka NAV older than 14 days.** The on-chain timestamp is the relay's, so `max_age` cannot see it. The keeper
-reads Tenka's NAV log and, past 14 days, stops relaying with `ALERT tkUSD: Tenka's last fund NAV is N days old;
+**b. The partner NAV older than 14 days.** The on-chain timestamp is the relay's, so `max_age` cannot see it. The keeper
+reads the partner's NAV log and, past 14 days, stops relaying with `ALERT fund share: the partner's last fund NAV is N days old;
 not relaying (the vault freezes once the feed passes max_age)`. The vault keeps trading at the last relayed price
 for up to another 14 days, then freezes with 6004.
-Action (owner): do not wait for `max_age`. Pause the vault (scenario 10) as soon as the alert fires and Tenka
+Action (owner): do not wait for `max_age`. Pause the vault (scenario 10) as soon as the alert fires and the partner
 cannot give a date. Do not raise `max_age` with `set_limits` to keep the vault open: it hides exactly this case.
 Never run the mainnet keeper with `--allow-stale-nav`.
 
 **Users see.** (a) Nothing until `max_age`, then 6004 on entries and exits. (b) Normal operation, then a pause.
 
-**Back to normal.** Fresh NAV from Tenka, then a reporter push (or `force_price` if halted), then unpause.
+**Back to normal.** Fresh NAV from the partner, then a reporter push (or `force_price` if halted), then unpause.
 
-## 3. A real loss at Tenka (NAV down)
+## 3. A real loss at the partner (NAV down)
 
 **Detection.** Keeper relays a lower price (`PriceUpdated{forced: false}` with a lower `price`), or halts on a
 fall larger than 50 bps (scenario 1). `unlock_state` shows `base = target = price`: a fall applies at once to
@@ -167,7 +167,7 @@ with `force_price` at the confirmed NAV, vault paused.
 - synchronous `withdraw` / `redeem` still pay from free liquidity at the impaired price, `cancel_redeem` and
   `claim` still work.
 
-Owner actions: keep the vault paused while the recovery is assessed; if value is recovered (Tenka repays, units
+Owner actions: keep the vault paused while the recovery is assessed; if value is recovered (the partner repays, units
 revalued), force the recovered price while paused (a forced rise is released over `unlock_secs` like a push; a fall applies at once) and unpause once
 `total_assets × 100 ≥ total_supply`. If nothing will be recovered, there is no on-chain wind-down: holders exit by
 `cancel_redeem` (after `cancel_delay` ledgers) and synchronous `redeem` of their share of whatever liquid USDC is
@@ -189,7 +189,7 @@ window.
 
 ```sh
 stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT -- pause --caller $OWNER | msig
-stellar contract invoke --network $NET --source $OWNER --build-only --id $TENKA -- write_off_transit --amount <USDC_7DP> | msig
+stellar contract invoke --network $NET --source $OWNER --build-only --id $PARTNER -- write_off_transit --amount <USDC_7DP> | msig
 view $VAULT total_assets
 stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT -- unpause --caller $OWNER | msig
 ```
@@ -198,18 +198,18 @@ Event `WrittenOff{amount}`. Holders take the loss at once through the share pric
 
 **If the money comes back later.** As USDC: transfer it (or have it minted) to the adapter while the vault is
 paused; it counts as idle at once. As units: there is no way to book them (`confirm_subscription` needs
-`usdc ≤ in_transit` and fails with 6002); redeem them at Tenka and bring the USDC back as above. Write off only
+`usdc ≤ in_transit` and fails with 6002); redeem them at the partner and bring the USDC back as above. Write off only
 what is certain to be lost.
 
 ## 5. CCTP
 
-The return leg: the Agama Safe redeems tkUSD at Tenka and burns the USDC on Ethereum (domain 0) with
+The return leg: the Agama Safe redeems fund share at the partner and burns the USDC on Ethereum (domain 0) with
 `mintRecipient` **and** `destinationCaller` both set to the adapter's 32-byte contract id
-(`stellar strkey decode $TENKA`). The operator fetches the message and attestation from Circle Iris
+(`stellar strkey decode $PARTNER`). The operator fetches the message and attestation from Circle Iris
 (`GET /v2/messages/0?transactionHash=<burn tx>`) and calls:
 
 ```sh
-stellar contract invoke --network $NET --source $OPERATOR --id $TENKA -- \
+stellar contract invoke --network $NET --source $OPERATOR --id $PARTNER -- \
   receive_redemption --units <UNITS_6DP> --message <MESSAGE_HEX> --attestation <ATTESTATION_HEX>
 ```
 
@@ -220,7 +220,7 @@ budget, the mint still completes and the USDC is held unbooked (5a): the message
 
 ### 5a. Message received while the feed is halted, or off the band or budget (held unbooked)
 
-**Detection.** `RedemptionReceived{units, usdc, booked: false, message_hash}`; `view $TENKA unbooked` > 0.
+**Detection.** `RedemptionReceived{units, usdc, booked: false, message_hash}`; `view $PARTNER unbooked` > 0.
 The USDC is on the adapter but outside `total_value` and `available`, and its units are still booked: the share
 price did not move.
 
@@ -228,7 +228,7 @@ price did not move.
 event (`ExceedsUnbooked` 6015 above `unbooked`; fill and budget checks as above):
 
 ```sh
-stellar contract invoke --network $NET --source $OPERATOR --id $TENKA -- book_received --units <UNITS> --usdc <USDC>
+stellar contract invoke --network $NET --source $OPERATOR --id $PARTNER -- book_received --units <UNITS> --usdc <USDC>
 ```
 
 Event `RedemptionSettled{units, usdc}`. Then the curator deallocates for the queue (scenario 7).
@@ -245,12 +245,12 @@ twice (idle USDC plus the units it replaced): the share price is too high and an
 1. Owner: pause the vault at once (scenario 10).
 2. Owner sets the USDC aside (requires the vault paused, 6012; at most `available`, 6015):
    ```sh
-   stellar contract invoke --network $NET --source $OWNER --build-only --id $TENKA -- hold_received --usdc <USDC_7DP> | msig
+   stellar contract invoke --network $NET --source $OWNER --build-only --id $PARTNER -- hold_received --usdc <USDC_7DP> | msig
    ```
    Event `ReceivedHeld{usdc}`.
 3. Operator books it against the units it redeemed (needs a readable price):
    ```sh
-   stellar contract invoke --network $NET --source $OPERATOR --id $TENKA -- book_received --units <UNITS> --usdc <USDC>
+   stellar contract invoke --network $NET --source $OPERATOR --id $PARTNER -- book_received --units <UNITS> --usdc <USDC>
    ```
 4. Owner unpauses. Fix the burn tooling so every burn sets `destinationCaller` to the adapter.
 
@@ -275,7 +275,7 @@ The new message has a new hash: reconcile by CCTP nonce, not only by `message_ha
 **Fallback (owner).** Clear the route; `dispatch` then transfers USDC to the operator, who bridges it off-chain:
 
 ```sh
-stellar contract invoke --network $NET --source $OWNER --build-only --id $TENKA -- set_bridge | msig   # no --bridge = None
+stellar contract invoke --network $NET --source $OWNER --build-only --id $PARTNER -- set_bridge | msig   # no --bridge = None
 ```
 
 Event `BridgeSet{bridge: None}`. This puts dispatched USDC in operator custody: only with a trusted operator key,
@@ -291,24 +291,24 @@ A route with a fee needs a new adapter (scenario 11). Restore the route with
 (`usdc − fair` for a subscription, `fair − usdc` for a redemption, gains not netted) is added to a 7-day window.
 A fill is refused when `used + loss > total_value × loss_budget_bps / 10000` (default 10, at most 100).
 
-**Detection.** The operator's call fails with `#6016`; `view $TENKA loss_window` returns `(start, used)`
+**Detection.** The operator's call fails with `#6016`; `view $PARTNER loss_window` returns `(start, used)`
 (a `start` more than 7 days ago means the window has expired and the next fill opens a new one).
 
 **Actions.**
 
-- First check the fills were honest (Tenka's spread on the trades). Repeated edge-of-band fills are the attack
+- First check the fills were honest (the partner's spread on the trades). Repeated edge-of-band fills are the attack
   the budget exists for (scenario 8, operator).
 - Wait for the window to expire (`start + 604800`), or have the owner raise the budget, at most 100
   (`InvalidConfig` 6008 above), then put it back:
   ```sh
-  stellar contract invoke --network $NET --source $OWNER --build-only --id $TENKA -- set_loss_budget --loss_budget_bps <BPS> | msig
+  stellar contract invoke --network $NET --source $OWNER --build-only --id $PARTNER -- set_loss_budget --loss_budget_bps <BPS> | msig
   ```
   Event `LossBudgetSet`.
 - A pending `receive_redemption` must be booked before its message expires (5c), or re-attested after.
 
-**Sizing.** Never 0: Tenka fills at the NAV still lose ERC-4626 rounding (shares rounded down) and the
+**Sizing.** Never 0: the partner fills at the NAV still lose ERC-4626 rounding (shares rounded down) and the
 AUSD/USDC Uniswap V3 pool (~2.5 bps each way), so a zero budget refuses every fill at a NAV other than 1.
-Primary subscriptions and redemptions at the NAV during the weekly settlement carry no Tenka fee.
+Primary subscriptions and redemptions at the NAV during the weekly settlement carry no the partner fee.
 Weekly budget ≥ (weekly fill volume / adapter value) × cost in bps, with a margin of 2×.
 Example: 10% of the book redeemed per week at a 20 bps spread needs 2 bps; the default 10 bps covers it. A full
 unwind (100% of the book in a week) at 20 bps needs 20 bps or more, so raise the budget for the unwind. The budget
@@ -317,9 +317,9 @@ shrinks the base. The fixed window allows up to twice the budget across a bounda
 
 **Users see.** Nothing directly; queued exits wait for the USDC that cannot be booked.
 
-### Sweep: deposits to Tenka
+### Sweep: deposits to the partner
 
-The keeper's hourly round allocates the vault's liquid USDC to the Tenka
+The keeper's hourly round allocates the vault's liquid USDC to the partner
 adapter (curator) and dispatches the adapter's idle USDC through CCTP
 (operator), when the queue is empty and each leg is at least `--sweep-min`.
 Each leg is simulated first: a reserve floor, a cap or a waiting queue makes
@@ -334,15 +334,15 @@ Then `scripts/cctp_relay.py` completes each burn on Ethereum: it finds the
 operator's burns through Horizon and Circle Iris and sends
 `receiveMessage(message, attestation)` from a dedicated relayer
 (`SEPOLIA_RELAYER_KEY`, no role, a little ETH; the burns name no destination
-caller and always mint to `tenkaBridge.recipient`, and a message to another
-recipient is refused). It also reports whether Agama's account holds Tenka KYC:
+caller and always mint to `partnerBridge.recipient`, and a message to another
+recipient is refused). It also reports whether Agama's account holds partner KYC:
 until it does, the BID order and `confirm_subscription` stay manual and the
 USDC waits on the Agama account. With a 0% reserve floor nearly all USDC leaves the vault:
 exits go through the queue or the Soroswap pool.
 
-### Ethereum side: Tenka orders
+### Ethereum side: the partner orders
 
-- Post every BID and ASK with its funds deposited (`deposit = true`): Tenka may revoke KYC for an order that is
+- Post every BID and ASK with its funds deposited (`deposit = true`): the partner may revoke KYC for an order that is
   matched and not honoured.
 - Weekly cycle: the NAV is updated on Thursday and orders are matched on Thursday or Friday. An order posted
   while the NAV update is running waits for the next cycle. Orders matched with a BLP can settle outside the
@@ -359,20 +359,20 @@ M requests, waiting for liquidity`. Size the need:
 ```sh
 DEPLOYED=$(view $ENGINE total_value)
 view $VAULT queue_shortfall_given --deployed $DEPLOYED     # USDC the queue needs beyond liquid assets
-view $TENKA available                                       # idle USDC the engine can take (less a deferred gain)
-view $TENKA deferred                                        # fill differences still being released
+view $PARTNER available                                       # idle USDC the engine can take (less a deferred gain)
+view $PARTNER deferred                                        # fill differences still being released
 ```
 
 `dispatch` already keeps that shortfall idle on the adapter (`QueueWaiting` 6010).
 
 **Order of calls.**
 
-1. **Operator** brings USDC back to the adapter: redeem tkUSD at Tenka, burn to the adapter, `receive_redemption`
+1. **Operator** brings USDC back to the adapter: redeem fund share at the partner, burn to the adapter, `receive_redemption`
    (section 5); without a bridge, `settle_redemption --units <U> --usdc <USDC>` (the operator pays in); USDC still
    with the operator and never subscribed (no-bridge path): `cancel_transit --amount <USDC>`.
 2. **Curator** moves it to the vault (`InsufficientIdle` 6001 above `available`; works with the engine paused):
    ```sh
-   stellar contract invoke --network $NET --source $CURATOR --id $ENGINE -- deallocate --adapter $TENKA --amount <USDC_7DP>
+   stellar contract invoke --network $NET --source $CURATOR --id $ENGINE -- deallocate --adapter $PARTNER --amount <USDC_7DP>
    ```
 3. **Anyone** (the keeper, every round, `--max 20`) processes the queue; each call pays at most 40, loop until it
    returns 0 or head = tail:
@@ -394,10 +394,10 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 
 | Key | Worst case | Rotate (owner multisig unless stated) |
 | --- | --- | --- |
-| Reporter | Push the TKUSD price up to 50 bps from both window anchors per day (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
-| Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$TENKA` (event `OperatorSet`). Check `view $TENKA bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
+| Reporter | Push the FSHARE price up to 50 bps from both window anchors per day (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
+| Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
 | Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0% today): fewer instant exits, no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
-| Ethereum operator (Safe signer or keeper EOA) | Post Tenka orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask Tenka not to match them meanwhile. |
+| Ethereum operator (Safe signer or keeper EOA) | Post the partner orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask the partner not to match them meanwhile. |
 | Owner | Everything: `set_engine` (after pausing) or `register_adapter` to a hostile contract, `set_bridge` to another recipient, `set_operator` + `set_bridge` None, `force_price`, `write_off_transit`, `set_limits` (`max_age` capped at 15 days, `MAX_PRICE_AGE`), `transfer_ownership` to itself. No on-chain recovery once the attacker controls the owner. | See below. |
 
 **Owner rotation.** The owner is a Stellar multisig account; a stolen signer below the threshold is removed at
@@ -409,7 +409,7 @@ stellar tx new set-options --network $NET --source $OWNER --signer <STOLEN_G> --
   | stellar tx send --network $NET        # classic operation: no simulate; needs the account's high threshold
 ```
 
-To move ownership to another account, on each of `$VAULT`, `$ENGINE`, `$ORACLE`, `$TENKA` (two steps, OpenZeppelin
+To move ownership to another account, on each of `$VAULT`, `$ENGINE`, `$ORACLE`, `$PARTNER` (two steps, OpenZeppelin
 `Ownable`):
 
 ```sh
@@ -443,13 +443,13 @@ stellar contract extend  --network $NET --source $VIEWER --id <C> --ledgers-to-e
 H=$(stellar contract info hash --network $NET --contract-id <C>)                              # Wasm code
 stellar contract restore --network $NET --source $VIEWER --wasm-hash $H
 stellar contract extend  --network $NET --source $VIEWER --wasm-hash $H --ledgers-to-extend 1036800
-# A persistent entry: build its key, e.g. vault Request(5) or Claimable(G...), oracle Halted(TKUSD)
+# A persistent entry: build its key, e.g. vault Request(5) or Claimable(G...), oracle Halted(FSHARE)
 K=$(echo '{"vec":[{"symbol":"Request"},{"u64":5}]}' | stellar xdr encode --type ScVal)
 stellar contract restore --network $NET --source $VIEWER --id $VAULT --key-xdr $K
 stellar contract extend  --network $NET --source $VIEWER --id $VAULT --key-xdr $K --ledgers-to-extend 1036800
 ```
 
-Oracle keys: `{"vec":[{"symbol":"Record"},{"vec":[{"symbol":"Other"},{"symbol":"TKUSD"}]},{"u32":<slot>}]}`,
+Oracle keys: `{"vec":[{"symbol":"Record"},{"vec":[{"symbol":"Other"},{"symbol":"FSHARE"}]},{"u32":<slot>}]}`,
 likewise `Count`, `Anchor`, `PrevAnchor`, `Feed`, `Unlock`, `Halted` with the asset only.
 
 **Users see.** Nothing, or a slightly higher fee on the call that restores.
@@ -488,7 +488,7 @@ operator (scenario 8).
 No contract can be upgraded, and the adapter's engine, oracle and feed, the engine's vault and the oracle's
 `resolution` are fixed at construction. Changing any of them means new contracts.
 
-**New adapter on the same vault and engine** (`scripts/migrate-tenka-only.py`):
+**New adapter on the same vault and engine** (`scripts/migrate-fund-only.py`):
 
 1. Owner deploys the adapter with the same config (`config` of the old one), `set_bridge`, and `set_transmitter`
    (the script omits it; without it `receive_redemption` fails with 6013).
@@ -498,7 +498,7 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
    redeemed, or written off.
 3. Owner `remove_adapter --adapter <OLD>` (`AdapterNotEmpty` 5005 while it holds value or any USDC after the idle sweep, e.g. unbooked receipts: book or
    `release_unbooked` them first; idle dust is swept first).
-4. Owner `register_adapter --adapter <NEW> --originator TENKA --jurisdiction LU --cap_bps 10000`, caps
+4. Owner `register_adapter --adapter <NEW> --originator PARTNER --jurisdiction LU --cap_bps 10000`, caps
    (`set_originator_cap`, `set_jurisdiction_cap`), `set_reserve_floor`.
 5. Curator `allocate`, operator `dispatch` (multiple of 10 stroops, `NotBridgeable` 6009).
 6. Record the old address under `retired` in the deployment file.
