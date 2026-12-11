@@ -140,7 +140,7 @@ impl S<'_> {
 #[test]
 fn allocate_and_deallocate_move_capital() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 10_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 10_000);
     s.engine.allocate(&a, &(60 * USDC));
     assert_eq!(s.bal(&a), 60 * USDC);
     assert_eq!(s.bal(&s.vault), 40 * USDC);
@@ -153,7 +153,7 @@ fn allocate_and_deallocate_move_capital() {
 #[test]
 fn total_value_includes_unrealised_yield() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 10_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 10_000);
     s.engine.allocate(&a, &(50 * USDC));
     MockAdapterClient::new(&s.e, &a).set_extra(&(3 * USDC));
     assert_eq!(s.engine.total_value(), 53 * USDC);
@@ -162,7 +162,7 @@ fn total_value_includes_unrealised_yield() {
 #[test]
 fn reserve_floor_is_enforced() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 10_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 10_000);
     s.engine.set_reserve_floor(&2_000); // 20% stays liquid
     assert!(s.engine.try_allocate(&a, &(81 * USDC)).is_err());
     s.engine.allocate(&a, &(80 * USDC));
@@ -172,7 +172,7 @@ fn reserve_floor_is_enforced() {
 #[test]
 fn adapter_cap_is_enforced() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 3_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 3_000);
     assert!(s.engine.try_allocate(&a, &(31 * USDC)).is_err());
     s.engine.allocate(&a, &(30 * USDC));
     s.engine.set_adapter_cap(&a, &5_000);
@@ -182,9 +182,10 @@ fn adapter_cap_is_enforced() {
 #[test]
 fn originator_cap_spans_adapters() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 10_000);
-    let b = s.adapter(symbol_short!("TENKA"), symbol_short!("FR"), 10_000);
-    s.engine.set_originator_cap(&symbol_short!("TENKA"), &5_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 10_000);
+    let b = s.adapter(symbol_short!("PARTNER"), symbol_short!("FR"), 10_000);
+    s.engine
+        .set_originator_cap(&symbol_short!("PARTNER"), &5_000);
     s.engine.allocate(&a, &(30 * USDC));
     assert!(s.engine.try_allocate(&b, &(21 * USDC)).is_err());
     s.engine.allocate(&b, &(20 * USDC));
@@ -193,7 +194,7 @@ fn originator_cap_spans_adapters() {
 #[test]
 fn jurisdiction_cap_spans_adapters() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 10_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 10_000);
     let b = s.adapter(symbol_short!("EFUSE"), symbol_short!("LU"), 10_000);
     s.engine.set_jurisdiction_cap(&symbol_short!("LU"), &4_000);
     s.engine.allocate(&a, &(25 * USDC));
@@ -204,7 +205,7 @@ fn jurisdiction_cap_spans_adapters() {
 #[test]
 fn caps_use_total_assets_including_deployed_value() {
     let s = setup(100 * USDC);
-    let a = s.adapter(symbol_short!("TENKA"), symbol_short!("LU"), 5_000);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 5_000);
     s.engine.allocate(&a, &(50 * USDC));
     // the position gains 10: total = 110, a = 60 > 55 cap
     MockAdapterClient::new(&s.e, &a).set_extra(&(10 * USDC));

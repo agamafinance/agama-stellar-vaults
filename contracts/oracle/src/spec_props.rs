@@ -16,8 +16,8 @@ use crate::{
 const ONE: i128 = 10_000_000;
 const RES: u64 = 86_400;
 
-fn tkusd() -> Asset {
-    Asset::Other(symbol_short!("TKUSD"))
+fn fshare() -> Asset {
+    Asset::Other(symbol_short!("FSHARE"))
 }
 
 fn setup<'a>(bps: u32, unlock_secs: u64) -> (Env, Address, AgamaOracleClient<'a>) {
@@ -33,16 +33,16 @@ fn setup<'a>(bps: u32, unlock_secs: u64) -> (Env, Address, AgamaOracleClient<'a>
     let c = AgamaOracleClient::new(&e, &id);
     let reporter = Address::generate(&e);
     c.set_reporter(&reporter, &true);
-    c.add_feed(&tkusd(), &bps, &unlock_secs);
-    c.force_price(&tkusd(), &ONE, &1_000_000);
+    c.add_feed(&fshare(), &bps, &unlock_secs);
+    c.force_price(&fshare(), &ONE, &1_000_000);
     (e, reporter, c)
 }
 
 fn anchors(e: &Env, c: &AgamaOracleClient) -> (i128, i128) {
     e.as_contract(&c.address, || {
         let p = e.storage().persistent();
-        let a: PriceData = p.get(&DataKey::Anchor(tkusd())).unwrap();
-        let prev: i128 = p.get(&DataKey::PrevAnchor(tkusd())).unwrap_or(a.price);
+        let a: PriceData = p.get(&DataKey::Anchor(fshare())).unwrap();
+        let prev: i128 = p.get(&DataKey::PrevAnchor(fshare())).unwrap_or(a.price);
         (a.price, prev)
     })
 }
@@ -74,33 +74,33 @@ proptest! {
         for (dt, mv_bps, force) in steps {
             let now = e.ledger().timestamp() + dt + 1;
             e.ledger().set_timestamp(now);
-            let before = c.lastprice(&tkusd());
-            let halted_before = c.is_halted(&tkusd());
+            let before = c.lastprice(&fshare());
+            let halted_before = c.is_halted(&fshare());
             let base = before.as_ref().map(|p| p.price).unwrap_or(ONE);
             let price = (base + base * mv_bps / BPS).max(1);
             if halted_before {
                 prop_assert!(before.is_none());
-                prop_assert!(r.price(&tkusd(), &now).is_none());
-                prop_assert!(r.prices(&tkusd(), &5).is_none());
-                prop_assert!(c.unlocked_price(&tkusd()).is_none());
-                prop_assert!(c.try_set_price(&rep, &tkusd(), &price, &now).is_err());
-                if force { c.force_price(&tkusd(), &price, &now); }
+                prop_assert!(r.price(&fshare(), &now).is_none());
+                prop_assert!(r.prices(&fshare(), &5).is_none());
+                prop_assert!(c.unlocked_price(&fshare()).is_none());
+                prop_assert!(c.try_set_price(&rep, &fshare(), &price, &now).is_err());
+                if force { c.force_price(&fshare(), &price, &now); }
                 continue;
             }
             let last = before.unwrap();
-            c.set_price(&rep, &tkusd(), &price, &now);
-            if c.is_halted(&tkusd()) {
+            c.set_price(&rep, &fshare(), &price, &now);
+            if c.is_halted(&fshare()) {
                 // not recorded: the raw record is still the previous one
-                let raw: Option<PriceData> = e.as_contract(&c.address, || crate::last(&e, &tkusd()));
+                let raw: Option<PriceData> = e.as_contract(&c.address, || crate::last(&e, &fshare()));
                 prop_assert_eq!(raw, Some(last));
-                prop_assert!(c.lastprice(&tkusd()).is_none());
-                prop_assert!(c.unlocked_price(&tkusd()).is_none());
+                prop_assert!(c.lastprice(&fshare()).is_none());
+                prop_assert!(c.unlocked_price(&fshare()).is_none());
             } else {
-                prop_assert_eq!(c.lastprice(&tkusd()).unwrap().price, price);
+                prop_assert_eq!(c.lastprice(&fshare()).unwrap().price, price);
                 let (a, prev) = anchors(&e, &c);
                 prop_assert!(within_bound(price, a, bps));
                 prop_assert!(within_bound(price, prev, bps));
-                let u = c.unlocked_price(&tkusd()).unwrap();
+                let u = c.unlocked_price(&fshare()).unwrap();
                 prop_assert!(u.price <= price);
                 prop_assert_eq!(u.timestamp, now);
             }
@@ -119,15 +119,15 @@ proptest! {
         for dt in steps {
             let now = e.ledger().timestamp() + dt + 1;
             e.ledger().set_timestamp(now);
-            let p = c.lastprice(&tkusd()).unwrap().price;
+            let p = c.lastprice(&fshare()).unwrap().price;
             // greedy walker: always the largest upward step that stays in bound
             let step = p + p * bps as i128 / BPS;
-            c.set_price(&rep, &tkusd(), &step, &now);
-            if c.is_halted(&tkusd()) { break; }
+            c.set_price(&rep, &fshare(), &step, &now);
+            if c.is_halted(&fshare()) { break; }
             let windows = ((now - t0) / RES) as u32 + 1;
             let mut cap = ONE as f64;
             for _ in 0..windows { cap *= 1.0 + bps as f64 / BPS as f64; }
-            prop_assert!((c.lastprice(&tkusd()).unwrap().price as f64) <= cap * 1.000001);
+            prop_assert!((c.lastprice(&fshare()).unwrap().price as f64) <= cap * 1.000001);
         }
     }
 
@@ -174,17 +174,17 @@ proptest! {
         for (dt, mv_bps, force) in steps {
             let now = e.ledger().timestamp() + dt;
             e.ledger().set_timestamp(now);
-            let Some(before) = c.unlocked_price(&tkusd()) else { break };
-            let last = c.lastprice(&tkusd()).unwrap().price;
+            let Some(before) = c.unlocked_price(&fshare()) else { break };
+            let last = c.lastprice(&fshare()).unwrap().price;
             prop_assert!(before.price <= last);
             let price = (last + last * mv_bps / BPS).max(1);
             if force {
-                c.force_price(&tkusd(), &price, &now);
+                c.force_price(&fshare(), &price, &now);
             } else {
-                c.set_price(&rep, &tkusd(), &price, &now);
+                c.set_price(&rep, &fshare(), &price, &now);
             }
-            if c.is_halted(&tkusd()) { break; }
-            let after = c.unlocked_price(&tkusd()).unwrap().price;
+            if c.is_halted(&fshare()) { break; }
+            let after = c.unlocked_price(&fshare()).unwrap().price;
             prop_assert!(after <= price);
             if price <= before.price {
                 prop_assert_eq!(after, price);
@@ -213,13 +213,13 @@ fn overflowing_push_halts_the_feed() {
     let (e, rep, c) = setup(200, 0);
     e.ledger().set_timestamp(1_000_100);
     let huge = i128::MAX / BPS + ONE + 1; // ~1.7e34
-    c.set_price(&rep, &tkusd(), &huge, &1_000_100);
-    assert!(c.is_halted(&tkusd()));
-    let raw: Option<PriceData> = e.as_contract(&c.address, || crate::last(&e, &tkusd()));
+    c.set_price(&rep, &fshare(), &huge, &1_000_100);
+    assert!(c.is_halted(&fshare()));
+    let raw: Option<PriceData> = e.as_contract(&c.address, || crate::last(&e, &fshare()));
     assert_eq!(raw.unwrap().price, ONE);
     // i128::MAX itself
     let (e, rep, c) = setup(200, 0);
     e.ledger().set_timestamp(1_000_100);
-    c.set_price(&rep, &tkusd(), &i128::MAX, &1_000_100);
-    assert!(c.is_halted(&tkusd()));
+    c.set_price(&rep, &fshare(), &i128::MAX, &1_000_100);
+    assert!(c.is_halted(&fshare()));
 }

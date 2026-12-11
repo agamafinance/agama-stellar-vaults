@@ -1,4 +1,4 @@
-//! End-to-end tests: vault, engine, oracle and the Tenka adapter wired together.
+//! End-to-end tests: vault, engine, oracle and the private-credit adapter wired together.
 #![no_std]
 #[cfg(test)]
 extern crate std;

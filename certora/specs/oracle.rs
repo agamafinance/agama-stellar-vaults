@@ -16,7 +16,7 @@ use crate::{
 };
 
 fn feed_asset() -> Asset {
-    Asset::Other(symbol_short!("TKUSD"))
+    Asset::Other(symbol_short!("FSHARE"))
 }
 
 /// Realistic price range: positive, at most 10^25 (a 14-decimal price of

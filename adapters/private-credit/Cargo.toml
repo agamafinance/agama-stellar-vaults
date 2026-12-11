@@ -1,6 +1,6 @@
 [package]
 name = "agama-private-credit-adapter"
-description = "Allocation Engine adapter for an off-chain / cross-chain private credit position (Tenka tkUSD)"
+description = "Allocation Engine adapter for an off-chain / cross-chain private credit position (fund share)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

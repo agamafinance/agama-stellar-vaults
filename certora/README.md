@@ -173,7 +173,7 @@ does.
 
 | Rule | States |
 |---|---|
-| `value_of_no_overflow_realistic` | `value_of` never overflows at 7 dp (units up to 10^12 tkUSD, price up to 100) |
+| `value_of_no_overflow_realistic` | `value_of` never overflows at 7 dp (units up to 10^12 fund share, price up to 100) |
 | `value_of_no_overflow_realistic_14dp` | same with a 14 dp (Reflector-style) price |
 | `value_of_monotonic_in_units` | more units never value lower (and overflow is monotonic) |
 | `value_of_monotonic_in_price` | a higher price never values lower |

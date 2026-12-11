@@ -29,11 +29,11 @@ struct System<'a> {
     vault: AgamaVaultContractClient<'a>,
     engine: AllocationEngineClient<'a>,
     oracle: AgamaOracleClient<'a>,
-    tenka: PrivateCreditAdapterClient<'a>,
+    partner: PrivateCreditAdapterClient<'a>,
 }
 
-fn tkusd() -> Asset {
-    Asset::Other(symbol_short!("TKUSD"))
+fn fshare() -> Asset {
+    Asset::Other(symbol_short!("FSHARE"))
 }
 
 fn deploy<'a>() -> System<'a> {
@@ -76,11 +76,11 @@ fn deploy<'a>() -> System<'a> {
     );
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&tkusd(), &500, &0);
+    oracle.add_feed(&fshare(), &500, &0);
     // A feed's first price comes from the owner; reporters follow.
-    oracle.force_price(&tkusd(), &ONE, &(100 * DAY));
+    oracle.force_price(&fshare(), &ONE, &(100 * DAY));
 
-    let tenka_id = e.register(
+    let partner_id = e.register(
         PrivateCreditAdapter,
         (
             owner.clone(),
@@ -89,7 +89,7 @@ fn deploy<'a>() -> System<'a> {
                 asset: usdc_id.clone(),
                 operator: operator.clone(),
                 oracle: oracle_id.clone(),
-                feed: tkusd(),
+                feed: fshare(),
                 unit_decimals: 6,
                 max_age: 14 * DAY,
                 max_slippage_bps: 100,
@@ -101,8 +101,8 @@ fn deploy<'a>() -> System<'a> {
     vault.set_engine(&engine_id);
     let engine = AllocationEngineClient::new(&e, &engine_id);
     engine.register_adapter(
-        &tenka_id,
-        &symbol_short!("TENKA"),
+        &partner_id,
+        &symbol_short!("PARTNER"),
         &symbol_short!("LU"),
         &10_000,
     );
@@ -117,7 +117,7 @@ fn deploy<'a>() -> System<'a> {
         vault,
         engine,
         oracle,
-        tenka: PrivateCreditAdapterClient::new(&e, &tenka_id),
+        partner: PrivateCreditAdapterClient::new(&e, &partner_id),
         e,
     }
 }
@@ -144,21 +144,21 @@ fn deposit_allocate_earn_queue_and_exit() {
     s.vault.deposit(&(400 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 2. Curator allocates 900 to Tenka, 100 stays (floor 10%).
-    s.engine.allocate(&s.tenka.address, &(900 * USDC));
-    assert!(s.engine.try_allocate(&s.tenka.address, &1).is_err()); // floor
+    // 2. Curator allocates 900 to the partner, 100 stays (floor 10%).
+    s.engine.allocate(&s.partner.address, &(900 * USDC));
+    assert!(s.engine.try_allocate(&s.partner.address, &1).is_err()); // floor
     assert_eq!(s.vault.liquid_assets(), 100 * USDC);
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 3. Operator bridges to Tenka and books the tkUSD units.
-    s.tenka.dispatch(&(900 * USDC));
-    s.tenka.confirm_subscription(&(900 * USDC), &(900 * TK));
+    // 3. Operator bridges to the partner and books the fund share units.
+    s.partner.dispatch(&(900 * USDC));
+    s.partner.confirm_subscription(&(900 * USDC), &(900 * TK));
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 4. A week passes: tkUSD +0.3%.
+    // 4. A week passes: fund share +0.3%.
     s.at(107 * DAY);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &(ONE * 1003 / 1000), &(107 * DAY));
+        .set_price(&s.reporter, &fshare(), &(ONE * 1003 / 1000), &(107 * DAY));
     let expected = 100 * USDC + 900 * USDC * 1003 / 1000;
     assert_eq!(s.vault.total_assets(), expected);
     let alice_value = s.vault.preview_redeem(&s.vault.balance(&alice));
@@ -171,13 +171,13 @@ fn deposit_allocate_earn_queue_and_exit() {
     assert_eq!(s.vault.max_withdraw(&bob), 0); // liquidity is owed to the queue
     assert_eq!(s.vault.process_redeems(&5), 0); // not enough liquidity
 
-    // 6. Tenka redeems part of the position; the operator bridges the USDC
+    // 6. The partner redeems part of the position; the operator bridges the USDC
     //    back and the curator brings it home.
     let units = 600 * TK;
     let back = 600 * USDC * 1003 / 1000;
     s.mint.mint(&s.operator, &back); // USDC bridged back from Ethereum
-    s.tenka.settle_redemption(&units, &back);
-    s.engine.deallocate(&s.tenka.address, &back);
+    s.partner.settle_redemption(&units, &back);
+    s.engine.deallocate(&s.partner.address, &back);
 
     // 7. The queue is processed and Alice claims.
     assert_eq!(s.vault.process_redeems(&5), 1);
@@ -198,9 +198,9 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
     let s = deploy();
     let alice = s.user(100 * USDC);
     s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.tenka.address, &(50 * USDC));
-    s.tenka.dispatch(&(50 * USDC));
-    s.tenka.confirm_subscription(&(50 * USDC), &(50 * TK));
+    s.engine.allocate(&s.partner.address, &(50 * USDC));
+    s.partner.dispatch(&(50 * USDC));
+    s.partner.confirm_subscription(&(50 * USDC), &(50 * TK));
 
     s.at(100 * DAY + 15 * DAY);
     let bob = s.user(10 * USDC);
@@ -213,7 +213,7 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
     assert_eq!(s.vault.max_redeem(&alice), 0);
 
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &ONE, &(115 * DAY));
+        .set_price(&s.reporter, &fshare(), &ONE, &(115 * DAY));
     s.vault.deposit(&(10 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 110 * USDC);
 }
@@ -223,12 +223,12 @@ fn credit_write_down_hits_every_holder_pro_rata() {
     let s = deploy();
     let alice = s.user(100 * USDC);
     s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.tenka.address, &(50 * USDC));
-    s.tenka.dispatch(&(50 * USDC));
-    s.tenka.confirm_subscription(&(50 * USDC), &(50 * TK));
+    s.engine.allocate(&s.partner.address, &(50 * USDC));
+    s.partner.dispatch(&(50 * USDC));
+    s.partner.confirm_subscription(&(50 * USDC), &(50 * TK));
 
     s.at(101 * DAY);
-    s.oracle.force_price(&tkusd(), &(ONE / 2), &(101 * DAY));
+    s.oracle.force_price(&fshare(), &(ONE / 2), &(101 * DAY));
     assert_eq!(s.vault.total_assets(), 75 * USDC);
     let _ = &s.owner;
     assert_eq!(s.vault.preview_redeem(&(100 * USDC)), 75 * USDC);
@@ -237,23 +237,23 @@ fn credit_write_down_hits_every_holder_pro_rata() {
 #[test]
 fn a_dust_request_holds_back_only_what_the_queue_needs() {
     // Audit case: with 0% reserve, a tiny request used to block every
-    // dispatch to Tenka. Now only the queue's shortfall stays idle.
+    // dispatch to the partner. Now only the queue's shortfall stays idle.
     let s = deploy();
     s.engine.set_reserve_floor(&0);
-    s.engine.set_adapter_cap(&s.tenka.address, &10_000);
+    s.engine.set_adapter_cap(&s.partner.address, &10_000);
     let alice = s.user(1_000_000 * USDC);
     s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     let mallory = s.user(2 * USDC);
     s.vault.deposit(&(2 * USDC), &mallory, &mallory, &mallory);
-    s.engine.allocate(&s.tenka.address, &(1_000_002 * USDC));
+    s.engine.allocate(&s.partner.address, &(1_000_002 * USDC));
     assert_eq!(s.vault.liquid_assets(), 0);
     s.vault.request_redeem(&USDC, &mallory);
     assert_eq!(s.vault.process_redeems(&5), 0);
     // the whole position cannot leave, everything but the request can
-    assert!(s.tenka.try_dispatch(&(1_000_002 * USDC)).is_err());
-    s.tenka.dispatch(&(1_000_000 * USDC));
+    assert!(s.partner.try_dispatch(&(1_000_002 * USDC)).is_err());
+    s.partner.dispatch(&(1_000_000 * USDC));
     // the curator brings back what the queue needs, and it is paid
-    s.engine.deallocate(&s.tenka.address, &(2 * USDC));
+    s.engine.deallocate(&s.partner.address, &(2 * USDC));
     assert_eq!(s.vault.process_redeems(&5), 1);
     assert_eq!(s.vault.claimable(&mallory), USDC);
 }
@@ -268,9 +268,9 @@ fn the_reserve_floor_does_not_count_usdc_owed_to_the_queue() {
     // 1000 liquid, 300 owed: 700 free, the floor needs 100 of it
     assert!(s
         .engine
-        .try_allocate(&s.tenka.address, &(601 * USDC))
+        .try_allocate(&s.partner.address, &(601 * USDC))
         .is_err());
-    s.engine.allocate(&s.tenka.address, &(600 * USDC));
+    s.engine.allocate(&s.partner.address, &(600 * USDC));
     s.vault.process_redeems(&5);
     assert!(
         s.vault.liquid_assets() >= 70 * USDC,
@@ -281,23 +281,24 @@ fn the_reserve_floor_does_not_count_usdc_owed_to_the_queue() {
 #[test]
 fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
     // Audit case: the push was refused and the vault kept paying par for up
-    // to max_age while tkUSD had fallen 20%.
+    // to max_age while fund share had fallen 20%.
     let s = deploy();
     s.engine.set_reserve_floor(&0);
-    s.engine.set_adapter_cap(&s.tenka.address, &10_000);
+    s.engine.set_adapter_cap(&s.partner.address, &10_000);
     let alice = s.user(1_000 * USDC);
     let bob = s.user(1_000 * USDC);
     s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
     s.vault.deposit(&(1_000 * USDC), &bob, &bob, &bob);
     s.vault.request_redeem(&(100 * USDC), &bob);
     s.vault.process_redeems(&5);
-    s.engine.allocate(&s.tenka.address, &(1_900 * USDC));
-    s.tenka.dispatch(&(1_900 * USDC));
-    s.tenka.confirm_subscription(&(1_900 * USDC), &(1_900 * TK));
+    s.engine.allocate(&s.partner.address, &(1_900 * USDC));
+    s.partner.dispatch(&(1_900 * USDC));
+    s.partner
+        .confirm_subscription(&(1_900 * USDC), &(1_900 * TK));
     s.at(100 * DAY + 600);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &(ONE * 8 / 10), &(100 * DAY + 600));
-    assert!(s.oracle.is_halted(&tkusd()));
+        .set_price(&s.reporter, &fshare(), &(ONE * 8 / 10), &(100 * DAY + 600));
+    assert!(s.oracle.is_halted(&fshare()));
     let carol = s.user(500 * USDC);
     assert!(
         s.vault
@@ -314,7 +315,7 @@ fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
     // the owner confirms the loss; the vault reopens at the new price
     s.at(100 * DAY + 700);
     s.oracle
-        .force_price(&tkusd(), &(ONE * 8 / 10), &(100 * DAY + 700));
+        .force_price(&fshare(), &(ONE * 8 / 10), &(100 * DAY + 700));
     assert!(s.vault.try_deposit(&USDC, &carol, &carol, &carol).is_ok());
 }
 
@@ -325,17 +326,17 @@ const WEEK: u64 = 7 * DAY;
 const T_DEPOSIT: u64 = 100 * DAY + 600;
 const T_PUSH: u64 = T_DEPOSIT + 5;
 
-/// 1M USDC from Alice, all of it in Tenka units, no reserve; rises released
+/// 1M USDC from Alice, all of it in the partner units, no reserve; rises released
 /// over `unlock` seconds.
 fn fully_invested<'a>(unlock: u64) -> System<'a> {
     let s = deploy();
-    s.oracle.set_unlock_secs(&tkusd(), &unlock);
+    s.oracle.set_unlock_secs(&fshare(), &unlock);
     s.engine.set_reserve_floor(&0);
     let alice = s.user(1_000_000 * USDC);
     s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.tenka.address, &(1_000_000 * USDC));
-    s.tenka.dispatch(&(1_000_000 * USDC));
-    s.tenka
+    s.engine.allocate(&s.partner.address, &(1_000_000 * USDC));
+    s.partner.dispatch(&(1_000_000 * USDC));
+    s.partner
         .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * TK));
     s
 }
@@ -350,7 +351,7 @@ fn front_run(s: &System, d: i128, hold: u64) -> i128 {
     s.vault.deposit(&d, &mallory, &mallory, &mallory);
     s.at(T_PUSH);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &(ONE * 1001 / 1000), &T_PUSH);
+        .set_price(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
     s.at(T_PUSH + hold);
     let out = s.vault.max_withdraw(&mallory);
     s.vault.withdraw(&out, &mallory, &mallory, &mallory);
@@ -384,7 +385,7 @@ fn after_unlock_secs_the_full_step_is_in_the_share_price() {
     let s = fully_invested(WEEK);
     s.at(T_PUSH);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &(ONE * 1001 / 1000), &T_PUSH);
+        .set_price(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
     assert_eq!(s.vault.total_assets(), 1_000_000 * USDC);
     s.at(T_PUSH + WEEK / 2);
     assert_eq!(s.vault.total_assets(), 1_000_500 * USDC);
@@ -393,7 +394,7 @@ fn after_unlock_secs_the_full_step_is_in_the_share_price() {
     // the keeper refreshing the same price meanwhile changes nothing
     s.oracle.set_price(
         &s.reporter,
-        &tkusd(),
+        &fshare(),
         &(ONE * 1001 / 1000),
         &(T_PUSH + WEEK),
     );
@@ -405,7 +406,7 @@ fn with_unlocking_a_fall_reaches_the_share_price_at_once() {
     let s = fully_invested(WEEK);
     s.at(T_PUSH);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &(ONE * 999 / 1000), &T_PUSH);
+        .set_price(&s.reporter, &fshare(), &(ONE * 999 / 1000), &T_PUSH);
     assert_eq!(s.vault.total_assets(), 999_000 * USDC);
 }
 
@@ -416,18 +417,18 @@ fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
     let s = deploy();
     let alice = s.user(1_000 * USDC);
     s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.tenka.address, &(100 * USDC));
+    s.engine.allocate(&s.partner.address, &(100 * USDC));
     s.vault.pause(&s.owner);
-    s.tenka.hold_received(&(40 * USDC));
+    s.partner.hold_received(&(40 * USDC));
     s.vault.unpause(&s.owner);
-    assert!(s.engine.try_remove_adapter(&s.tenka.address).is_err());
+    assert!(s.engine.try_remove_adapter(&s.partner.address).is_err());
     // released back to idle, the removal returns everything to the vault
     s.vault.pause(&s.owner);
-    s.tenka.release_unbooked(&(40 * USDC));
+    s.partner.release_unbooked(&(40 * USDC));
     s.vault.unpause(&s.owner);
     let before = s.vault.total_assets();
-    s.engine.remove_adapter(&s.tenka.address);
-    assert_eq!(s.usdc.balance(&s.tenka.address), 0);
+    s.engine.remove_adapter(&s.partner.address);
+    assert_eq!(s.usdc.balance(&s.partner.address), 0);
     assert_eq!(s.vault.total_assets(), before);
 }
 
@@ -436,7 +437,7 @@ fn rise_at(s: &System, bp_tenths: i128, t: u64) {
     s.at(t);
     s.oracle.set_price(
         &s.reporter,
-        &tkusd(),
+        &fshare(),
         &(ONE * (1000 + bp_tenths) / 1000),
         &t,
     );
@@ -451,23 +452,25 @@ fn a_full_exit_during_an_unlock_keeps_the_adapter_value_non_negative() {
     s.at(T_PUSH + 60);
     let paid = 1_000_000 * USDC * 1004 / 1000;
     s.mint.mint(&s.operator, &paid);
-    s.tenka.settle_redemption(&(1_000_000 * TK), &paid);
-    let d = s.tenka.deferred();
+    s.partner.settle_redemption(&(1_000_000 * TK), &paid);
+    let d = s.partner.deferred();
     assert!(d > 3_900 * USDC);
-    s.engine.deallocate(&s.tenka.address, &s.tenka.available());
-    assert!(s.tenka.total_value() >= 0);
-    assert!(s.tenka.available() == 0);
+    s.engine
+        .deallocate(&s.partner.address, &s.partner.available());
+    assert!(s.partner.total_value() >= 0);
+    assert!(s.partner.available() == 0);
     // released on schedule, it can then come home
     s.at(T_PUSH + WEEK + 1);
     s.oracle.set_price(
         &s.reporter,
-        &tkusd(),
+        &fshare(),
         &(ONE * 1004 / 1000),
         &(T_PUSH + WEEK + 1),
     );
-    assert_eq!(s.tenka.deferred(), 0);
-    s.engine.deallocate(&s.tenka.address, &s.tenka.available());
-    s.engine.remove_adapter(&s.tenka.address);
+    assert_eq!(s.partner.deferred(), 0);
+    s.engine
+        .deallocate(&s.partner.address, &s.partner.available());
+    s.engine.remove_adapter(&s.partner.address);
 }
 
 #[test]
@@ -477,17 +480,17 @@ fn a_fall_after_a_subscription_reaches_the_value_at_once() {
     let s = fully_invested(WEEK);
     let bob = s.user(1_000_000 * USDC);
     s.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
-    s.engine.allocate(&s.tenka.address, &(1_000_000 * USDC));
-    s.tenka.dispatch(&(1_000_000 * USDC));
+    s.engine.allocate(&s.partner.address, &(1_000_000 * USDC));
+    s.partner.dispatch(&(1_000_000 * USDC));
     rise_at(&s, 4, T_PUSH);
     s.at(T_PUSH + 60);
     let units = 1_000_000 * TK * 1000 / 1004;
-    s.tenka.confirm_subscription(&(1_000_000 * USDC), &units);
+    s.partner.confirm_subscription(&(1_000_000 * USDC), &units);
     s.at(T_PUSH + DAY);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &ONE, &(T_PUSH + DAY));
-    let fair = s.tenka.units() * USDC / TK; // units × 1.000
-    assert!(s.tenka.total_value() <= fair + s.tenka.available() + 1);
+        .set_price(&s.reporter, &fshare(), &ONE, &(T_PUSH + DAY));
+    let fair = s.partner.units() * USDC / TK; // units × 1.000
+    assert!(s.partner.total_value() <= fair + s.partner.available() + 1);
 }
 
 #[test]
@@ -497,17 +500,17 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     let s = fully_invested(WEEK);
     let bob = s.user(2_000_000 * USDC);
     s.vault.deposit(&(2_000_000 * USDC), &bob, &bob, &bob);
-    s.engine.allocate(&s.tenka.address, &(2_000_000 * USDC));
-    s.tenka.dispatch(&(2_000_000 * USDC));
+    s.engine.allocate(&s.partner.address, &(2_000_000 * USDC));
+    s.partner.dispatch(&(2_000_000 * USDC));
     rise_at(&s, 4, T_PUSH);
     s.at(T_PUSH + 60);
     let units = 2_000_000 * TK * 1000 / 1004;
-    s.tenka.confirm_subscription(&(2_000_000 * USDC), &units);
+    s.partner.confirm_subscription(&(2_000_000 * USDC), &units);
     s.at(T_PUSH + DAY);
     s.oracle
-        .set_price(&s.reporter, &tkusd(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
+        .set_price(&s.reporter, &fshare(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
     assert_eq!(
-        s.tenka.deferred(),
+        s.partner.deferred(),
         0,
         "a fall voids the subscription deferral"
     );
@@ -515,7 +518,7 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     s.at(T_PUSH + 2 * DAY);
     s.oracle.set_price(
         &s.reporter,
-        &tkusd(),
+        &fshare(),
         &(ONE * 995 / 1000),
         &(T_PUSH + 2 * DAY),
     );
