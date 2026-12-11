@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Ethereum leg of the keeper: completes the CCTP transfers the Tenka adapter
+dispatches, so the USDC lands on Agama's Ethereum account without a manual step.
+
+    RELAYER_KEY=0x... python3 scripts/cctp_relay.py --deployment deployments/testnet-app.json \
+        [--state relay-state.json] [--dry-run] [--lookback 50]
+
+Each run:
+
+1. Lists the operator's recent Stellar transactions (Horizon) and asks Circle
+   Iris for the CCTP message each one burned.
+2. For every message that is attested (`complete`), goes to the deployment's
+   recipient and whose nonce is not used yet on the Ethereum
+   MessageTransmitterV2, sends `receiveMessage(message, attestation)`.
+   Messages to another recipient are refused (alert), never relayed.
+3. Reports whether Agama's account holds Tenka KYC; without it no order can be
+   posted, so the subscription leg (BID order, then `confirm_subscription`)
+   waits and is reported as such.
+
+The relayer needs no role: the burns name no destination caller, so any funded
+account can complete them, and the USDC always goes to the burn's recipient.
+Keep it a dedicated key with a little ETH, never the Agama account's key.
+"""
+import argparse, json, os, subprocess, sys, time, urllib.request
+
+IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
+TRANSMITTER = {"testnet": "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275",
+               "mainnet": "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"}
+HORIZON = {"testnet": "https://horizon-testnet.stellar.org", "mainnet": "https://horizon.stellar.org"}
+USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+            "mainnet": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"}
+STELLAR_DOMAIN = 27
+TENKA_KYC = {"testnet": "0x8Dc74A57d63Ab702F532518Cd4033Dbcee52D639"}
+
+
+def log(level, msg):
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
+
+
+def get(url):
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "agama-keeper"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {}
+            err = e
+        except Exception as e:
+            err = e
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"{url}: {err}")
+
+
+def cast(*args):
+    p = subprocess.run(["cast", *args], capture_output=True, text=True)
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip()[-300:])
+    return p.stdout.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--deployment", required=True)
+    ap.add_argument("--state")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--lookback", type=int, default=50, help="operator transactions to scan")
+    a = ap.parse_args()
+    d = json.load(open(a.deployment))
+    net = d["network"]
+    rpc = d["tenka"]["rpcs"][0]
+    recipient = d["tenkaBridge"]["recipient"].lower()
+    operator = d["operator"]
+    st = {"done": []}
+    if a.state and os.path.exists(a.state):
+        st.update(json.load(open(a.state)))
+    key = os.environ.get("RELAYER_KEY")
+    if not key and not a.dry_run:
+        log("ALERT", "RELAYER_KEY not set; nothing relayed")
+        return 1
+
+    txs = get(f"{HORIZON[net]}/accounts/{operator}/transactions?order=desc&limit={a.lookback}")
+    hashes = [r["hash"] for r in txs.get("_embedded", {}).get("records", []) if r["successful"]]
+    relayed = pending = failed = 0
+    nonce = None
+    if key:
+        me = cast("wallet", "address", "--private-key", key)
+        nonce = int(cast("nonce", me, "--block", "pending", "--rpc-url", rpc))
+    for h in hashes:
+        if h in st["done"]:
+            continue
+        msgs = get(f"{IRIS[net]}/v2/messages/{STELLAR_DOMAIN}?transactionHash={h}").get("messages", [])
+        if not msgs:
+            continue
+        for m in msgs:
+            dm = m.get("decodedMessage") or {}
+            body = dm.get("decodedMessageBody") or {}
+            amount = int(body.get("amount", 0)) / 1e6
+            if m.get("status") != "complete" or not m.get("attestation", "").startswith("0x"):
+                pending += 1
+                log("INFO", f"cctp: {h[:10]} {amount:.2f} USDC waiting for Circle's attestation")
+                break
+            if (body.get("mintRecipient") or "").lower()[-40:] != recipient[-40:]:
+                log("ALERT", f"cctp: {h[:10]} mints to {body.get('mintRecipient')}, not Agama's account; not relayed")
+                st["done"].append(h)
+                break
+            used = int(cast("call", TRANSMITTER[net], "usedNonces(bytes32)(uint256)", m["eventNonce"], "--rpc-url", rpc).split()[0])
+            if used:
+                log("INFO", f"cctp: {h[:10]} {amount:.2f} USDC already received on Ethereum")
+                st["done"].append(h)
+                break
+            if a.dry_run:
+                log("INFO", f"cctp: DRY-RUN would receive {amount:.2f} USDC ({h[:10]})")
+                break
+            # one RPC and an explicit nonce: a load-balanced node can lag a
+            # transaction behind and hand back a stale nonce
+            try:
+                out = cast("send", TRANSMITTER[net], "receiveMessage(bytes,bytes)", m["message"], m["attestation"],
+                           "--rpc-url", rpc, "--private-key", key, "--nonce", str(nonce), "--json")
+                tx = json.loads(out)
+                if tx.get("status") not in ("0x1", 1, "1"):
+                    raise RuntimeError(f"receiveMessage reverted: {tx.get('transactionHash')}")
+            except RuntimeError as e:
+                failed += 1
+                log("ALERT", f"cctp: {h[:10]} {amount:.2f} USDC not received: {str(e)[-200:]}")
+                nonce = int(cast("nonce", me, "--block", "pending", "--rpc-url", rpc))
+                break
+            nonce += 1
+            log("INFO", f"cctp: received {amount:.2f} USDC on Ethereum, tx {tx['transactionHash']}")
+            relayed += 1
+            st["done"].append(h)
+            if a.state:
+                json.dump(st, open(a.state, "w"), indent=1)
+    st["done"] = st["done"][-500:]
+
+    bal = int(cast("call", USDC_ETH[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
+    log("ALERT" if failed else "INFO", f"cctp: {relayed} relayed, {failed} failed, {pending} awaiting attestation; Agama account holds {bal / 1e6:,.2f} USDC")
+    if net in TENKA_KYC:
+        kyc = int(cast("call", TENKA_KYC[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
+        if kyc:
+            log("INFO", "tenka: Agama's account holds Tenka KYC; orders can be posted")
+        else:
+            log("WARN", "tenka: Agama's account has no Tenka KYC on this deployment: the BID order and "
+                        "confirm_subscription wait for Tenka to whitelist it")
+    if a.state and not a.dry_run:
+        json.dump(st, open(a.state, "w"), indent=1)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
