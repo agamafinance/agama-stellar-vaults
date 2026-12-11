@@ -31,7 +31,13 @@ Each round:
 3. Health: valuation, halted feed, price age against the adapter's max_age,
    fill-loss budget use, unbooked USDC, in_transit unchanged for 20 h,
    reporter XLM balance. Each check is independent.
-4. Storage: once a day, extends every contract instance's TTL and every
+4. Sweep (only with `--curator` and `--operator`): when the queue is empty,
+   allocates the vault's liquid USDC to the Tenka adapter, then dispatches the
+   adapter's idle USDC through CCTP. Each leg runs only above `--sweep-min`
+   USDC, because every CCTP burn costs one mint transaction on Ethereum; the
+   engine still enforces the reserve floor and the caps, and the adapter keeps
+   what the queue needs. Both are simulated first and skipped on refusal.
+5. Storage: once a day, extends every contract instance's TTL and every
    contract's Wasm code TTL; a failure on one contract does not stop the rest.
 
 A move larger than the feed's deviation bound halts the feed on-chain (the
@@ -149,6 +155,11 @@ class Keeper:
         self.stall_rounds = a.stall_rounds
         self.min_xlm = a.min_xlm
         self.state_file = a.state
+        self.curator = a.curator
+        self.operator = a.operator
+        self.sweep_min = int(round(a.sweep_min * ONE))
+        if self.net == "mainnet" and (a.curator or a.operator) and a.sweep_min < 1000:
+            raise SystemExit("mainnet sweep needs --sweep-min of at least 1000 USDC (one Ethereum mint per dispatch)")
         self.s = {"round": 0, "last_block": 0, "last_log_count": None, "pending": None,
                   "last_pushed": None, "transit": None, "stall": 0, "last_ttl": 0}
         if self.state_file and os.path.exists(self.state_file):
@@ -404,6 +415,40 @@ class Keeper:
         n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20))
         self.log("INFO", f"queue: processed {n} requests")
 
+    def sweep(self):
+        if not (self.curator and self.operator):
+            return
+        if int(self.view(self.c["vault"], "pending_shares")) > 0:
+            self.log("INFO", "sweep: queue not empty, USDC stays for exits")
+            return
+        a = self.c["privateCreditAdapter"]
+        liquid = int(self.view(self.c["vault"], "liquid_assets"))
+        if liquid >= self.sweep_min:
+            self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
+                              "--adapter", a, "--amount", liquid, amount=liquid)
+        else:
+            self.log("INFO", f"sweep: vault liquid {liquid / ONE:.2f} USDC under --sweep-min, not allocated")
+        usdc = self.view(self.c["privateCreditAdapter"], "config")["asset"]
+        idle = int(self.view(usdc, "balance", "--id", a)) - int(self.view(a, "unbooked"))
+        idle -= idle % 10  # CCTP moves whole 6-decimal units
+        if idle >= self.sweep_min:
+            self.send_or_skip("dispatch", self.operator, a, "dispatch", "--amount", idle, amount=idle)
+        else:
+            self.log("INFO", f"sweep: adapter idle {idle / ONE:.2f} USDC under --sweep-min, not dispatched")
+
+    def send_or_skip(self, step, source, contract, fn, *args, amount):
+        try:
+            self.call(source, contract, fn, *args, send=False)
+        except RuntimeError as e:
+            self.log("INFO", f"sweep/{step}: {amount / ONE:.2f} USDC refused in simulation "
+                             f"({str(e).strip().splitlines()[-1][:160]})")
+            return
+        if self.dry:
+            self.log("INFO", f"sweep/{step}: DRY-RUN would move {amount / ONE:.2f} USDC")
+            return
+        self.call(source, contract, fn, *args)
+        self.log("INFO", f"sweep/{step}: {amount / ONE:.2f} USDC")
+
     def health(self):
         a = self.c["privateCreditAdapter"]
         checks = [("valuation", self.check_valuation), ("feed", self.check_feed),
@@ -514,7 +559,7 @@ class Keeper:
 
     def round(self):
         self.s["round"] += 1
-        for step in (self.tenka, self.queue, self.health, self.ttl):
+        for step in (self.tenka, self.queue, self.sweep, self.health, self.ttl):
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
@@ -556,6 +601,10 @@ def main():
     ap.add_argument("--min-xlm", type=float, default=50.0, help="alert below this reporter XLM balance")
     ap.add_argument("--allow-stale-nav", action="store_true",
                     help="relay even when Tenka's fund NAV is older than 14 days (testnet staging)")
+    ap.add_argument("--curator", help="identity allowed to allocate; enables the sweep with --operator")
+    ap.add_argument("--operator", help="identity allowed to dispatch; enables the sweep with --curator")
+    ap.add_argument("--sweep-min", type=float, default=1.0,
+                    help="smallest USDC amount the sweep allocates or dispatches (mainnet: at least 1000)")
     a = ap.parse_args()
     k = Keeper(a)
     if a.dry_run:

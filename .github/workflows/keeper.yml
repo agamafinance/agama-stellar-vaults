@@ -1,14 +1,17 @@
 name: keeper
 
-# One keeper round (scripts/keeper.py --once) every 30 minutes: tkUSD price
-# relay, redemption queue, health checks, daily TTL extension. Each run lasts
-# about a minute; nothing runs in between. Signers come from repository
-# secrets: AGV_REPORTER_TOML (oracle reporter) and AGV_KEEPER_TOML (fee payer,
-# no role on any contract). Round state survives between runs in the cache.
+# One keeper round (scripts/keeper.py --once) every hour: tkUSD price relay,
+# redemption queue, sweep of new deposits to Tenka, health checks, daily TTL
+# extension. Each run lasts about a minute; nothing runs in between. Signers
+# come from repository secrets: AGV_REPORTER_TOML (oracle reporter),
+# AGV_KEEPER_TOML (fee payer, no role on any contract), and, for the sweep,
+# AGV_CURATOR_TOML (allocate) and AGV_OPERATOR_TOML (dispatch). Without the
+# last two the sweep is skipped. These are testnet keys: on mainnet the curator
+# and operator stay off CI. Round state survives between runs in the cache.
 
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -40,11 +43,18 @@ jobs:
         env:
           REPORTER: ${{ secrets.AGV_REPORTER_TOML }}
           KEEPER: ${{ secrets.AGV_KEEPER_TOML }}
+          CURATOR: ${{ secrets.AGV_CURATOR_TOML }}
+          OPERATOR: ${{ secrets.AGV_OPERATOR_TOML }}
         run: |
           d="$HOME/.config/stellar/identity"
           mkdir -p "$d" && chmod 700 "$d"
           printf '%s\n' "$REPORTER" > "$d/agv-reporter.toml"
           printf '%s\n' "$KEEPER" > "$d/agv-keeper.toml"
+          if [ -n "$CURATOR" ] && [ -n "$OPERATOR" ]; then
+            printf '%s\n' "$CURATOR" > "$d/agv-curator.toml"
+            printf '%s\n' "$OPERATOR" > "$d/agv-operator.toml"
+            echo "sweep    on"
+          fi
           chmod 600 "$d"/*.toml
           echo "reporter $(stellar keys address agv-reporter)"
           echo "keeper   $(stellar keys address agv-keeper)"
@@ -61,6 +71,11 @@ jobs:
           # testnet staging: Tenka's Sepolia vault logs no weekly NAV, so its
           # price is relayed even when the fund NAV is old (never on mainnet)
           args=(--deployment deployments/testnet-app.json --once --state keeper-state.json --allow-stale-nav)
+          # sweep: new deposits go to Tenka (curator allocates, operator
+          # dispatches through CCTP) when both keys are configured
+          if [ -f "$HOME/.config/stellar/identity/agv-curator.toml" ]; then
+            args+=(--curator agv-curator --operator agv-operator --sweep-min 1)
+          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
           fi

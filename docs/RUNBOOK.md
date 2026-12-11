@@ -317,6 +317,20 @@ shrinks the base. The fixed window allows up to twice the budget across a bounda
 
 **Users see.** Nothing directly; queued exits wait for the USDC that cannot be booked.
 
+### Sweep: deposits to Tenka
+
+The keeper's hourly round allocates the vault's liquid USDC to the Tenka
+adapter (curator) and dispatches the adapter's idle USDC through CCTP
+(operator), when the queue is empty and each leg is at least `--sweep-min`.
+Each leg is simulated first: a reserve floor, a cap or a waiting queue makes
+it skip, not fail. Costs: Stellar fees are a fraction of a cent per call; CCTP
+standard transfers charge no fee (`max_fee_bps` 0); each dispatch needs one
+mint transaction on Ethereum, so on mainnet `--sweep-min` is at least 1,000
+USDC and the curator and operator keys are not CI secrets. Testnet runs on
+GitHub Actions with `AGV_CURATOR_TOML` and `AGV_OPERATOR_TOML`; delete them to
+stop the sweep. With a 0% reserve floor nearly all USDC leaves the vault:
+exits go through the queue or the Soroswap pool.
+
 ### Ethereum side: Tenka orders
 
 - Post every BID and ASK with its funds deposited (`deposit = true`): Tenka may revoke KYC for an order that is
