@@ -17,9 +17,11 @@
     "evmChainId": 11155111,
     "rpcs": [
       "https://ethereum-sepolia-rpc.publicnode.com",
-      "https://1rpc.io/sepolia",
       "https://sepolia.gateway.tenderly.co",
-      "https://sepolia.rpc.thirdweb.com"
+      "https://sepolia.rpc.thirdweb.com",
+      "https://ethereum-sepolia-public.nodies.app",
+      "https://1rpc.io/sepolia",
+      "https://eth-sepolia.api.onfinality.io/public"
     ],
     "minRpcs": 3,
     "confirmations": 3,
