@@ -6,14 +6,14 @@
   "operator": "GDO42BG4JVHQLKYYO5QSIEQLLUGRAU6VAAKV3PX3TCC3IUMCK45RYP4T",
   "reporter": "GDZVJJHDJNKHLW6YARC3S5IVFHCDFNNQUO7EDY6OU5UWI2NFOMCXX2S5",
   "reserveFloorBps": 1000,
-  "tenkaBridge": null,
+  "partnerBridge": null,
   "contracts": {
     "vault": "CB6QBWJL5DMTAUHJX3PBT4YAXE3IQNO563AWYYO5JLE7TX3QIJHT5JSA",
     "allocationEngine": "CB3JX3BCB7OLSTAYRGEP7DO4VDK43KAZ6P3DL5A32ODUOTLQ3DZ3ZJY7",
     "oracle": "CA6Z6JAXU7ZRMQCEID7UZYMSKTEMI2T5GUZHQ7HZPP7OFZVMLPS7DE2W",
     "privateCreditAdapter": "CAWOIRA27BS6EMWRV4PY7COZMN347R7XSX7CESSBUSPZBHMTRT7UTQTU"
   },
-  "tenka": {
+  "partner": {
     "evmChainId": 11155111,
     "rpcs": [
       "https://ethereum-sepolia-rpc.publicnode.com",
@@ -24,6 +24,7 @@
     "minRpcs": 3,
     "confirmations": 3,
     "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
-    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"
+    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0",
+    "feedSymbol": "TKUSD"
   }
 }

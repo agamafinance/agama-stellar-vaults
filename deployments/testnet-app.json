@@ -66,7 +66,7 @@
     "privateCreditAdapter@202612102104": "CAV6WCPBAQZH2DPPIQASR57LWFEZGUZ5NSMHIMHA6W2HLHTCKVLJBPGC",
     "soroswapPair@202612102104": "CCGAD6JXJX5H34XZLEAAMIX33LO37SNZK3BBNMIQZFDFI76RLRKPJIER"
   },
-  "tenkaBridge": {
+  "partnerBridge": {
     "cctpTokenMessenger": "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP",
     "domain": 0,
     "recipient": "0x4Ae5478e01cb01eb26C14c7011F283A13e6631Be",
@@ -74,7 +74,7 @@
     "maxFeeBps": 0,
     "messageTransmitter": "CBJ6MTCKKZG73PMDZCJMSFRD7DQEMI4FKDH7CGDSV4W6FHCRBCQAVVJY"
   },
-  "tenka": {
+  "partner": {
     "evmChainId": 11155111,
     "rpcs": [
       "https://ethereum-sepolia-rpc.publicnode.com",
@@ -86,6 +86,7 @@
     "minRpcs": 3,
     "confirmations": 3,
     "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
-    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"
+    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0",
+    "feedSymbol": "TKUSD"
   }
 }

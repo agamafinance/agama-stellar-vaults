@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ethereum leg of the keeper: completes the CCTP transfers the Tenka adapter
+"""Ethereum leg of the keeper: completes the CCTP transfers the private-credit adapter
 dispatches, so the USDC lands on Agama's Ethereum account without a manual step.
 
     RELAYER_KEY=0x... python3 scripts/cctp_relay.py --deployment deployments/testnet-app.json \
@@ -13,7 +13,7 @@ Each run:
    recipient and whose nonce is not used yet on the Ethereum
    MessageTransmitterV2, sends `receiveMessage(message, attestation)`.
    Messages to another recipient are refused (alert), never relayed.
-3. Reports whether Agama's account holds Tenka KYC; without it no order can be
+3. Reports whether Agama's account holds partner KYC; without it no order can be
    posted, so the subscription leg (BID order, then `confirm_subscription`)
    waits and is reported as such.
 
@@ -30,7 +30,7 @@ HORIZON = {"testnet": "https://horizon-testnet.stellar.org", "mainnet": "https:/
 USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
             "mainnet": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"}
 STELLAR_DOMAIN = 27
-TENKA_KYC = {"testnet": "0x8Dc74A57d63Ab702F532518Cd4033Dbcee52D639"}
+PARTNER_KYC = {"testnet": "0x8Dc74A57d63Ab702F532518Cd4033Dbcee52D639"}
 
 
 def log(level, msg):
@@ -69,8 +69,8 @@ def main():
     a = ap.parse_args()
     d = json.load(open(a.deployment))
     net = d["network"]
-    rpc = d["tenka"]["rpcs"][0]
-    recipient = d["tenkaBridge"]["recipient"].lower()
+    rpc = d["partner"]["rpcs"][0]
+    recipient = d["partnerBridge"]["recipient"].lower()
     operator = d["operator"]
     st = {"done": []}
     if a.state and os.path.exists(a.state):
@@ -136,13 +136,13 @@ def main():
 
     bal = int(cast("call", USDC_ETH[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
     log("ALERT" if failed else "INFO", f"cctp: {relayed} relayed, {failed} failed, {pending} awaiting attestation; Agama account holds {bal / 1e6:,.2f} USDC")
-    if net in TENKA_KYC:
-        kyc = int(cast("call", TENKA_KYC[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
+    if net in PARTNER_KYC:
+        kyc = int(cast("call", PARTNER_KYC[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
         if kyc:
-            log("INFO", "tenka: Agama's account holds Tenka KYC; orders can be posted")
+            log("INFO", "partner: Agama's account holds partner KYC; orders can be posted")
         else:
-            log("WARN", "tenka: Agama's account has no Tenka KYC on this deployment: the BID order and "
-                        "confirm_subscription wait for Tenka to whitelist it")
+            log("WARN", "partner: Agama's account has no partner KYC on this deployment: the BID order and "
+                        "confirm_subscription wait for the partner to whitelist it")
     if a.state and not a.dry_run:
         json.dump(st, open(a.state, "w"), indent=1)
     return 1 if failed else 0

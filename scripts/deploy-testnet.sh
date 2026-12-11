@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Deploys the Agama contracts to Stellar testnet and wires them together:
-# vault (agUSD), allocation engine, oracle (TKUSD feed) and the Tenka adapter,
+# vault (agUSD), allocation engine, oracle (FSHARE feed) and the private-credit adapter,
 # which takes 100% of the capital.
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
-#   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [TKUSD_MAX_AGE=<s>] [TKUSD_MAX_DEV_BPS=50] [TKUSD_UNLOCK_SECS=604800] \
+#   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=50] [FSHARE_UNLOCK_SECS=604800] \
 #   [CANCEL_DELAY=<ledgers, default 720>] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
 #    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
-#   [TENKA_JSON=<the deployment's "tenka" section; default: Sepolia staging>] \
+#   [PARTNER_JSON=<the deployment's "partner" section; default: Sepolia staging>] \
 #   ./scripts/deploy-testnet.sh
 #
 # SOURCE is the owner. Roles default to the owner; on mainnet the owner is a
@@ -41,24 +41,24 @@ RESERVE_BPS=${RESERVE_BPS:-0}
 # Fills settle at the NAV, but ERC-4626 rounding and the AUSD/USDC pool (~2.5 bps each way)
 # make every real fill lose a few bps: 0 would refuse them all. 10 bps of value a week.
 LOSS_BUDGET_BPS=${LOSS_BUDGET_BPS:-10}
-TKUSD_MAX_AGE=${TKUSD_MAX_AGE:-$((14*DAY))}
-# tkUSD moves about 0.1% a week; a tight bound limits what a stolen reporter
+FSHARE_MAX_AGE=${FSHARE_MAX_AGE:-$((14*DAY))}
+# fund share moves about 0.1% a week; a tight bound limits what a stolen reporter
 # key can do before the feed halts (each window is one day).
-TKUSD_MAX_DEV_BPS=${TKUSD_MAX_DEV_BPS:-50}
-# tkUSD's NAV steps once a week and the step is public on Ethereum before the
+FSHARE_MAX_DEV_BPS=${FSHARE_MAX_DEV_BPS:-50}
+# the fund share's NAV steps once a week and the step is public on Ethereum before the
 # push: the vault's valuation releases each rise over a week, so a deposit
 # timed around the push earns only the share of the step it held through.
-TKUSD_UNLOCK_SECS=${TKUSD_UNLOCK_SECS:-$((7*DAY))}
-# Where the keeper reads Tenka (see scripts/keeper.py): Sepolia staging.
-TENKA_JSON=${TENKA_JSON:-'{
+FSHARE_UNLOCK_SECS=${FSHARE_UNLOCK_SECS:-$((7*DAY))}
+# Where the keeper reads the partner (see scripts/keeper.py): Sepolia staging.
+PARTNER_JSON=${PARTNER_JSON:-'{
     "evmChainId": 11155111,
     "rpcs": ["https://ethereum-sepolia-rpc.publicnode.com", "https://1rpc.io/sepolia",
              "https://sepolia.gateway.tenderly.co", "https://sepolia.rpc.thirdweb.com"],
     "minRpcs": 3, "confirmations": 3,
     "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
     "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"}'}
-echo "$TENKA_JSON" | jq -e '.evmChainId and .rpcs and .masterVault and .oracle' >/dev/null \
-  || { echo "TENKA_JSON must have evmChainId, rpcs, masterVault and oracle" >&2; exit 1; }
+echo "$PARTNER_JSON" | jq -e '.evmChainId and .rpcs and .masterVault and .oracle' >/dev/null \
+  || { echo "PARTNER_JSON must have evmChainId, rpcs, masterVault and oracle" >&2; exit 1; }
 
 BRIDGE=null
 if [ -n "${CCTP_RECIPIENT:-}" ]; then
@@ -72,13 +72,13 @@ if [ -n "${CCTP_RECIPIENT:-}" ]; then
 fi
 
 # ---------------------------------------------------------------- progress file
-VAULT="" ENGINE="" ORACLE="" TENKA="" SEED=""
+VAULT="" ENGINE="" ORACLE="" PARTNER="" SEED=""
 if [ -f "$OUT" ] && [ "$(jq -r '.deployStatus // empty' "$OUT")" = partial ]; then
   [ "$(jq -r .usdc "$OUT")" = "$USDC" ] || { echo "$OUT is a partial deploy for another USDC" >&2; exit 1; }
   VAULT=$(jq -r '.contracts.vault // empty' "$OUT")
   ENGINE=$(jq -r '.contracts.allocationEngine // empty' "$OUT")
   ORACLE=$(jq -r '.contracts.oracle // empty' "$OUT")
-  TENKA=$(jq -r '.contracts.privateCreditAdapter // empty' "$OUT")
+  PARTNER=$(jq -r '.contracts.privateCreditAdapter // empty' "$OUT")
   SEED=$(jq -r '.deploySeed // empty' "$OUT")
   echo "resuming partial deploy from $OUT" >&2
 fi
@@ -87,14 +87,14 @@ SEED=${SEED:-$(openssl rand -hex 16)}
 save() { # $1 = partial | complete
   mkdir -p "$(dirname "$OUT")"
   jq -n --arg usdc "$USDC" --arg me "$ME" --arg cur "$CURATOR" --arg op "$OPERATOR" --arg rep "$REPORTER" \
-    --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson tenka "$TENKA_JSON" \
-    --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$TENKA" \
+    --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson partner "$PARTNER_JSON" \
+    --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$PARTNER" \
     --arg status "$1" --arg seed "$SEED" '
     {network: "testnet", usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
-     reserveFloorBps: $reserve, tenkaBridge: $bridge,
+     reserveFloorBps: $reserve, partnerBridge: $bridge,
      contracts: ({vault: $vault, allocationEngine: $engine, oracle: $oracle, privateCreditAdapter: $adapter}
                  | with_entries(select(.value != ""))),
-     tenka: $tenka}
+     partner: $partner}
     + (if $status == "partial" then {deployStatus: "partial", deploySeed: $seed} else {} end)' > "$OUT.tmp"
   mv "$OUT.tmp" "$OUT"
 }
@@ -138,21 +138,21 @@ deploy ORACLE agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --deci
 
 step "[ \"\$(view $ORACLE is_reporter --reporter $REPORTER)\" = true ]" \
   invoke "$ORACLE" set_reporter --reporter "$REPORTER" --allowed true
-step "view $ORACLE feed_config --asset '{\"Other\":\"TKUSD\"}'" \
-  invoke "$ORACLE" add_feed --asset '{"Other":"TKUSD"}' --max_deviation_bps "$TKUSD_MAX_DEV_BPS" \
-  --unlock_secs "$TKUSD_UNLOCK_SECS"
+step "view $ORACLE feed_config --asset '{\"Other\":\"FSHARE\"}'" \
+  invoke "$ORACLE" add_feed --asset '{"Other":"FSHARE"}' --max_deviation_bps "$FSHARE_MAX_DEV_BPS" \
+  --unlock_secs "$FSHARE_UNLOCK_SECS"
 save partial
 
-deploy TENKA agama_private_credit_adapter --owner "$ME" --config "{
+deploy PARTNER agama_private_credit_adapter --owner "$ME" --config "{
   \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"operator\":\"$OPERATOR\",\"oracle\":\"$ORACLE\",
-  \"feed\":{\"Other\":\"TKUSD\"},\"unit_decimals\":6,\"max_age\":$TKUSD_MAX_AGE,\"max_slippage_bps\":100}"
+  \"feed\":{\"Other\":\"FSHARE\"},\"unit_decimals\":6,\"max_age\":$FSHARE_MAX_AGE,\"max_slippage_bps\":100}"
 
 if [ "$BRIDGE" != null ]; then
   # set_bridge / set_transmitter overwrite: repeating them is harmless.
-  step "" invoke "$TENKA" set_bridge --bridge "$BRIDGE"
+  step "" invoke "$PARTNER" set_bridge --bridge "$BRIDGE"
   # Redemptions come back minted to the adapter itself (receive_redemption).
   if [ -n "${CCTP_TRANSMITTER:-}" ]; then
-    step "" invoke "$TENKA" set_transmitter --transmitter "\"$CCTP_TRANSMITTER\""
+    step "" invoke "$PARTNER" set_transmitter --transmitter "\"$CCTP_TRANSMITTER\""
   fi
 fi
 
@@ -161,11 +161,11 @@ step "[ \"\$(view $VAULT engine)\" = '\"$ENGINE\"' ]" invoke "$VAULT" set_engine
 if [ -n "${CANCEL_DELAY:-}" ]; then
   step "" invoke "$VAULT" set_cancel_delay --ledgers "$CANCEL_DELAY"
 fi
-step "view $ENGINE adapter_info --adapter $TENKA" \
-  invoke "$ENGINE" register_adapter --adapter "$TENKA" --originator TENKA --jurisdiction LU --cap_bps 10000
+step "view $ENGINE adapter_info --adapter $PARTNER" \
+  invoke "$ENGINE" register_adapter --adapter "$PARTNER" --originator PARTNER --jurisdiction LU --cap_bps 10000
 step "" invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
-step "" invoke "$TENKA" set_loss_budget --loss_budget_bps "$LOSS_BUDGET_BPS"
+step "" invoke "$PARTNER" set_loss_budget --loss_budget_bps "$LOSS_BUDGET_BPS"
 
 save complete
 cat "$OUT"
-echo "Next: the owner opens the TKUSD feed (force_price), then seeds the vault with a first deposit that is never redeemed."
+echo "Next: the owner opens the FSHARE feed (force_price), then seeds the vault with a first deposit that is never redeemed."

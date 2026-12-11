@@ -4,22 +4,22 @@
     python3 scripts/keeper.py --deployment deployments/testnet-app.json \
         [--once] [--dry-run] [--interval 300] [--state keeper-state.json] [--webhook URL]
 
-The deployment file must carry a `tenka` section (EVM chain id, Ethereum RPC
-list, Tenka Master Vault and Tenka Oracle addresses); the keeper refuses to
+The deployment file must carry a `partner` section (EVM chain id, Ethereum RPC
+list, partner's master vault and partner's oracle addresses); the keeper refuses to
 start without it, or when `network` is mainnet and the chain id is not 1.
 
 Each round:
 
-1. tkUSD: reads Tenka from every configured Ethereum RPC (at least
-   `tenka.minRpcs`, default 3), checks `eth_chainId` on each, pins one block
-   (the highest head all RPCs have, minus `tenka.confirmations`) and requires
+1. fund share: reads the partner from every configured Ethereum RPC (at least
+   `partner.minRpcs`, default 3), checks `eth_chainId` on each, pins one block
+   (the highest head all RPCs have, minus `partner.confirmations`) and requires
    the same block hash, the same NAV log (`logCount`, `weeklyFundNav`) and the
    same `convertToAssets` from all of them at that block. A block older than
-   the last one seen, or more than 10 minutes old, is refused. Tenka's last
+   the last one seen, or more than 10 minutes old, is refused. The partner's last
    fund NAV must be under 14 days old at the block's time (else it alerts and
    stops relaying; `--allow-stale-nav` on the testnet staging deployment).
-   The price is pushed to the `TKUSD` feed when it moved by at least 1 bp,
-   when Tenka logged a new NAV, or when the last push is older than
+   The price is pushed to the `FSHARE` feed when it moved by at least 1 bp,
+   when the partner logged a new NAV, or when the last push is older than
    `--refresh`. A fall, or a move above 80% of the feed's
    `max_deviation_bps`, is pushed only once two consecutive rounds read the
    same value (a stale or lying node cannot roll the price back or halt the
@@ -32,7 +32,7 @@ Each round:
    fill-loss budget use, unbooked USDC, in_transit unchanged for 20 h,
    reporter XLM balance. Each check is independent.
 4. Sweep (only with `--curator` and `--operator`): when the queue is empty,
-   allocates the vault's liquid USDC to the Tenka adapter, then dispatches the
+   allocates the vault's liquid USDC to the private-credit adapter, then dispatches the
    adapter's idle USDC through CCTP. Each leg runs only above `--sweep-min`
    USDC, because every CCTP burn costs one mint transaction on Ethereum; the
    engine still enforces the reserve floor and the caps, and the adapter keeps
@@ -74,11 +74,12 @@ SEL_WEEKLY_NAV = "aa3ed882"  # weeklyFundNav(address,uint256) -> (week, timestam
 SEL_CONVERT_TO_ASSETS = "07a2d13a"  # convertToAssets(uint256)
 SEL_DECIMALS = "313ce567"  # decimals()
 SEL_ASSET = "38d52e0f"  # asset()
-NAV_MAX_AGE = 14 * 86_400  # Tenka treats a NAV as stale after one missed week
+NAV_MAX_AGE = 14 * 86_400  # the partner treats a NAV as stale after one missed week
 BLOCK_MAX_AGE = 600  # a pinned block older than this is refused
 TRANSIT_STUCK = 20 * 3600
 TTL_LEDGERS = 1_036_800  # 60 days
-TKUSD = '{"Other":"TKUSD"}'
+# the SEP-40 feed of the fund share, set from the deployment's partner.feedSymbol
+FSHARE = '{"Other":"FSHARE"}'
 EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
@@ -113,23 +114,23 @@ class Alerts:
                       flush=True)
 
 
-def load_tenka(d):
-    """Validates the deployment's `tenka` section; exits on anything missing."""
-    t = d.get("tenka")
+def load_partner(d):
+    """Validates the deployment's `partner` section; exits on anything missing."""
+    t = d.get("partner")
     if not isinstance(t, dict):
-        sys.exit("deployment has no `tenka` section (evmChainId, rpcs, masterVault, oracle): refusing to start")
+        sys.exit("deployment has no `partner` section (evmChainId, rpcs, masterVault, oracle): refusing to start")
     missing = [k for k in ("evmChainId", "rpcs", "masterVault", "oracle") if not t.get(k)]
     if missing:
-        sys.exit(f"deployment `tenka` section is missing {', '.join(missing)}: refusing to start")
+        sys.exit(f"deployment `partner` section is missing {', '.join(missing)}: refusing to start")
     for k in ("masterVault", "oracle"):
         if not EVM_ADDR.match(t[k]):
-            sys.exit(f"tenka.{k} is not an EVM address: refusing to start")
+            sys.exit(f"partner.{k} is not an EVM address: refusing to start")
     chain = int(t["evmChainId"])
     if d.get("network") in ("mainnet", "pubnet", "public") and chain != 1:
-        sys.exit(f"network is {d['network']} but tenka.evmChainId is {chain}, not 1: refusing to start")
+        sys.exit(f"network is {d['network']} but partner.evmChainId is {chain}, not 1: refusing to start")
     min_rpcs = int(t.get("minRpcs", 3))
     if min_rpcs < 3 or len(t["rpcs"]) < min_rpcs:
-        sys.exit(f"tenka.rpcs lists {len(t['rpcs'])} RPCs, needs at least max(3, minRpcs={min_rpcs})")
+        sys.exit(f"partner.rpcs lists {len(t['rpcs'])} RPCs, needs at least max(3, minRpcs={min_rpcs})")
     return {"chain": chain, "rpcs": list(t["rpcs"]), "min_rpcs": min_rpcs,
             "confirmations": int(t.get("confirmations", 3)),
             "master_vault": t["masterVault"], "oracle": t["oracle"]}
@@ -143,7 +144,9 @@ class Keeper:
     def __init__(self, a):
         d = json.load(open(a.deployment))
         self.log = Alerts(a.webhook, os.path.basename(a.deployment))
-        self.t = load_tenka(d)
+        self.t = load_partner(d)
+        global FSHARE
+        FSHARE = json.dumps({"Other": d["partner"].get("feedSymbol", "FSHARE")}, separators=(",", ":"))
         self.net = d["network"]
         self.c = d["contracts"]
         self.dry = a.dry_run
@@ -243,13 +246,13 @@ class Keeper:
             try:
                 cid = int(self.rpc(u, "eth_chainId", []), 16)
                 if cid != self.t["chain"]:
-                    self.log("ALERT", f"tkUSD: RPC {host(u)} reports chain {cid}, expected "
+                    self.log("ALERT", f"fund share: RPC {host(u)} reports chain {cid}, expected "
                                       f"{self.t['chain']}; ignoring it")
                     continue
                 heads.append(int(self.rpc(u, "eth_blockNumber", []), 16))
                 live.append(u)
             except Exception as e:
-                self.log("WARN", f"tkUSD: RPC {host(u)} unreachable ({type(e).__name__})")
+                self.log("WARN", f"fund share: RPC {host(u)} unreachable ({type(e).__name__})")
         if len(live) < self.t["min_rpcs"]:
             raise Disagreement(f"only {len(live)} RPCs on chain {self.t['chain']}, need {self.t['min_rpcs']}")
         number = min(heads) - self.t["confirmations"]
@@ -269,19 +272,19 @@ class Keeper:
         asset = "0x" + self.eth_call(mv, "0x" + SEL_ASSET, b, urls)[-40:]
         self.asset_dec = int(self.eth_call(asset, "0x" + SEL_DECIMALS, b, urls), 16)
         if not (0 < self.share_dec <= 30 and 0 < self.asset_dec <= 30):
-            sys.exit(f"Tenka decimals look wrong (shares {self.share_dec}, asset {self.asset_dec}): refusing")
+            sys.exit(f"The partner decimals look wrong (shares {self.share_dec}, asset {self.asset_dec}): refusing")
         cfg = self.view(self.c["privateCreditAdapter"], "config")
         if int(cfg["unit_decimals"]) != self.share_dec:
             sys.exit(f"adapter unit_decimals {cfg['unit_decimals']} != Master Vault decimals "
                      f"{self.share_dec}: refusing")
         self.max_age = int(cfg["max_age"])
         note = "" if (self.share_dec, self.asset_dec) == (6, 6) else " (scaled)"
-        self.log("INFO", f"tenka: chain {self.t['chain']}, {len(urls)}/{len(self.t['rpcs'])} RPCs agree, "
+        self.log("INFO", f"partner: chain {self.t['chain']}, {len(urls)}/{len(self.t['rpcs'])} RPCs agree, "
                          f"Master Vault decimals {self.share_dec}, asset decimals {self.asset_dec}{note}")
         if not self.view(self.c["oracle"], "is_reporter", "--reporter", self.reporter):
             self.log("ALERT", f"{self.reporter_key} is not an allowed reporter on the oracle")
 
-    def read_tenka(self):
+    def read_partner(self):
         """One consistent read at a pinned block: (price 7 dp, log count, NAV
         timestamp, block number, block timestamp)."""
         number, bts, bhash, urls, spread = self.pin_block()
@@ -302,32 +305,32 @@ class Keeper:
         assets = int(self.eth_call(self.t["master_vault"], "0x" + SEL_CONVERT_TO_ASSETS +
                                    shares.to_bytes(32, "big").hex(), b, urls), 16)
         price = assets * ONE // 10 ** self.asset_dec  # per whole share, oracle 7 dp
-        self.log("INFO", f"tkUSD: block {number} ({bhash[:10]}, {age} s old, head spread {spread}) on "
+        self.log("INFO", f"fund share: block {number} ({bhash[:10]}, {age} s old, head spread {spread}) on "
                          f"{len(urls)} RPCs: price {price / ONE:.7f}, NAV log {n}"
                          + (f", last NAV week {week} at {nav_ts}" if n else ""))
         return price, n, nav_ts, number, bts
 
     # ------------------------------------------------------------ steps
 
-    def tenka(self):
+    def partner(self):
         try:
-            price, n, nav_ts, number, bts = self.read_tenka()
+            price, n, nav_ts, number, bts = self.read_partner()
         except Disagreement as e:
             self.s["pending"] = None  # consecutive confirmation broken
-            self.log("ALERT", f"tkUSD: not relaying: {e}")
+            self.log("ALERT", f"fund share: not relaying: {e}")
             return
         self.s["last_block"] = number
         # The on-chain timestamp is the relay's, so max_age alone cannot see a
-        # NAV Tenka stopped updating: refuse to relay past Tenka's own staleness.
+        # NAV the partner stopped updating: refuse to relay past the partner's own staleness.
         nav_age = None if nav_ts is None else bts - nav_ts
         if nav_age is None or nav_age > NAV_MAX_AGE:
-            msg = f"tkUSD: Tenka's last fund NAV is {'missing' if nav_age is None else f'{nav_age // 86400} days old'}"
+            msg = f"fund share: the partner's last fund NAV is {'missing' if nav_age is None else f'{nav_age // 86400} days old'}"
             if not self.allow_stale_nav:
                 self.log("ALERT", msg + "; not relaying (the vault freezes once the feed passes max_age)")
                 return
             self.log("WARN", msg + "; relaying anyway (--allow-stale-nav)")
         ts = min(bts, int(time.time()) - 5)
-        self.push(TKUSD, "tkUSD", price, ts, n, number)
+        self.push(FSHARE, "fund share", price, ts, n, number)
 
     def push(self, feed, name, price, ts, log_count, block):
         oracle = self.c["oracle"]
@@ -474,16 +477,16 @@ class Keeper:
         self.log("INFO", f"vault: total {ta / ONE:,.2f} USDC, liquid {liquid / ONE:,.2f}")
 
     def check_feed(self):
-        if self.view(self.c["oracle"], "is_halted", "--asset", TKUSD):
-            self.log("ALERT", "tkUSD feed is halted")
+        if self.view(self.c["oracle"], "is_halted", "--asset", FSHARE):
+            self.log("ALERT", "fund share feed is halted")
             return
-        last = self.view(self.c["oracle"], "lastprice", "--asset", TKUSD)
+        last = self.view(self.c["oracle"], "lastprice", "--asset", FSHARE)
         if not last:
-            self.log("ALERT", "tkUSD feed has no price")
+            self.log("ALERT", "fund share feed has no price")
             return
         age = int(time.time()) - int(last["timestamp"])
         level = "ALERT" if age > 0.8 * self.max_age else "INFO"
-        self.log(level, f"tkUSD price age {age} s ({100 * age / self.max_age:.1f}% of max_age {self.max_age} s)")
+        self.log(level, f"fund share price age {age} s ({100 * age / self.max_age:.1f}% of max_age {self.max_age} s)")
 
     def check_loss_budget(self, a):
         start, used = self.view(a, "loss_window")
@@ -559,7 +562,7 @@ class Keeper:
 
     def round(self):
         self.s["round"] += 1
-        for step in (self.tenka, self.queue, self.sweep, self.health, self.ttl):
+        for step in (self.partner, self.queue, self.sweep, self.health, self.ttl):
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
@@ -585,7 +588,7 @@ def check_nav_layout(out, block_ts):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--deployment", required=True, help="deployment JSON with a `tenka` section")
+    ap.add_argument("--deployment", required=True, help="deployment JSON with a `partner` section")
     ap.add_argument("--reporter", default="agv-reporter")
     ap.add_argument("--caller", default="agv-keeper",
                     help="fee payer and simulation source; needs no role, any funded account works")
@@ -600,7 +603,7 @@ def main():
                     help="alert when the queue waits on liquidity for more rounds than this")
     ap.add_argument("--min-xlm", type=float, default=50.0, help="alert below this reporter XLM balance")
     ap.add_argument("--allow-stale-nav", action="store_true",
-                    help="relay even when Tenka's fund NAV is older than 14 days (testnet staging)")
+                    help="relay even when the partner's fund NAV is older than 14 days (testnet staging)")
     ap.add_argument("--curator", help="identity allowed to allocate; enables the sweep with --operator")
     ap.add_argument("--operator", help="identity allowed to dispatch; enables the sweep with --curator")
     ap.add_argument("--sweep-min", type=float, default=1.0,
