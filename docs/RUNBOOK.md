@@ -306,13 +306,27 @@ A fill is refused when `used + loss > total_value × loss_budget_bps / 10000` (d
   Event `LossBudgetSet`.
 - A pending `receive_redemption` must be booked before its message expires (5c), or re-attested after.
 
-**Sizing.** Weekly budget ≥ (weekly fill volume / adapter value) × Tenka's spread in bps, with a margin of 2×.
+**Sizing.** Never 0: Tenka fills at the NAV still lose ERC-4626 rounding (shares rounded down) and the
+AUSD/USDC Uniswap V3 pool (~2.5 bps each way), so a zero budget refuses every fill at a NAV other than 1.
+Primary subscriptions and redemptions at the NAV during the weekly settlement carry no Tenka fee.
+Weekly budget ≥ (weekly fill volume / adapter value) × cost in bps, with a margin of 2×.
 Example: 10% of the book redeemed per week at a 20 bps spread needs 2 bps; the default 10 bps covers it. A full
 unwind (100% of the book in a week) at 20 bps needs 20 bps or more, so raise the budget for the unwind. The budget
 is measured on `total_value` at the time of the fill: book redemptions before deallocating, since deallocation
 shrinks the base. The fixed window allows up to twice the budget across a boundary.
 
 **Users see.** Nothing directly; queued exits wait for the USDC that cannot be booked.
+
+### Ethereum side: Tenka orders
+
+- Post every BID and ASK with its funds deposited (`deposit = true`): Tenka may revoke KYC for an order that is
+  matched and not honoured.
+- Weekly cycle: the NAV is updated on Thursday and orders are matched on Thursday or Friday. An order posted
+  while the NAV update is running waits for the next cycle. Orders matched with a BLP can settle outside the
+  window (~15 min target).
+- Exits are filled first in, first out as money comes back to the fund (no guaranteed delay). Selling below the
+  NAV to a BLP is faster but is a loss the budget must cover.
+- AUSD ↔ USDC goes through the Uniswap V3 pool: swap with a minimum output, never an open price limit.
 
 ## 7. Queue stalled (not enough liquidity)
 
@@ -360,6 +374,7 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 | Reporter | Push the TKUSD price up to 50 bps from both window anchors per day (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
 | Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$TENKA` (event `OperatorSet`). Check `view $TENKA bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
 | Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0% today): fewer instant exits, no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
+| Ethereum operator (Safe signer or keeper EOA) | Post Tenka orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask Tenka not to match them meanwhile. |
 | Owner | Everything: `set_engine` (after pausing) or `register_adapter` to a hostile contract, `set_bridge` to another recipient, `set_operator` + `set_bridge` None, `force_price`, `write_off_transit`, `set_limits` (`max_age` capped at 15 days, `MAX_PRICE_AGE`), `transfer_ownership` to itself. No on-chain recovery once the attacker controls the owner. | See below. |
 
 **Owner rotation.** The owner is a Stellar multisig account; a stolen signer below the threshold is removed at

@@ -101,10 +101,17 @@ Accepted or still open after the eighth pass (`docs/SECURITY.md` residual paragr
    with one out-of-bound push; no owner setter has a timelock (Spoof.2.R.2, Elevation.1.R.1).
 6. **Fills and the budget window.** A fill during an unlock moves the share price by at most the locked part of
    the step on that fill; the operator can lose up to the loss budget each week; the budget must be sized to
-   Tenka's real spreads.
+   Tenka's real costs (ERC-4626 rounding and the AUSD/USDC pool, ~2.5 bps each way; never 0).
 7. **Off-chain residue.** The Ethereum leg and the return burn parameters are operator custody; a burn with
    `destinationCaller = 0` still needs the owner (`hold_received`); the oracle timestamp is the relay's, so a
    stale Tenka NAV is caught by the keeper (14 days) and then by `max_age` (at most 15 days), not on-chain.
+8. **Tenka itself** (thirteenth pass, their audits). Matching, NAV publication and vault creation are run by a
+   few Tenka operator and strategic roles. A compromised Tenka operator can move FundingVault value out within
+   its 10% order spread (yAudit 2.7.7); the loss reaches tkUSD's NAV and then holders at once through the
+   oracle (falls are never smoothed). Blacklist and KYC on shares held by the matching engine are enforced
+   off-chain (OpenZeppelin M-05, yAudit 2.7.5): a blacklisted Agama Safe would have its orders ignored and its
+   position frozen. Emergency mode pauses everything; the TKUSD price then ages and the vault freezes entries and
+   exits past `max_age`, by design. Exits are FIFO as money comes back, with no guaranteed delay.
 
 ### Findings from the previous revision
 

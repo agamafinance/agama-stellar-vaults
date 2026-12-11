@@ -1129,3 +1129,29 @@ fn a_carried_loss_is_judged_on_its_own_base() {
         s.a.loss_prev_base()
     );
 }
+
+// Tenka entries and exits go through ERC-4626 rounding and an AUSD/USDC pool
+// (about 2.5 bps each way): a fill exactly at a NAV other than 1 already loses
+// a few stroops, so a zero budget would refuse every real fill.
+#[test]
+fn a_zero_loss_budget_refuses_even_a_fill_at_nav() {
+    let s = setup();
+    s.price(PRICE_ONE * 1_0234 / 1_0000, 100 * DAY + 1);
+    s.fund(100_000 * USDC);
+    s.a.dispatch(&(100_000 * USDC));
+    let at_nav = 50_000 * TK * 1_0000 / 1_0234; // rounded down, as convertToShares does
+    let after_swap = at_nav * 99_975 / 100_000;
+
+    s.a.set_loss_budget(&0);
+    for units in [at_nav, after_swap] {
+        assert_eq!(
+            s.a.try_confirm_subscription(&(50_000 * USDC), &units),
+            Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
+        );
+    }
+
+    s.a.set_loss_budget(&crate::DEFAULT_LOSS_BUDGET_BPS);
+    s.a.confirm_subscription(&(50_000 * USDC), &at_nav);
+    s.a.confirm_subscription(&(50_000 * USDC), &after_swap);
+    assert_eq!(s.a.in_transit(), 0);
+}
