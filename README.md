@@ -12,8 +12,8 @@ flowchart LR
     U[User] -- "USDC deposit / agUSD redeem (SEP-56)" --> V["agUSD Vault<br/>SEP-56 + SEP-41<br/>FIFO redemption queue"]
     V -- "total_value()" --> E["Allocation Engine<br/>reserve floor · caps"]
     E -- "release / allocate" --> V
-    E --> PC["Private credit adapter<br/>Tenka tkUSD (Ethereum, via CCTP)"]
-    PC -- "lastprice (SEP-40)" --> O["Agama Oracle<br/>SEP-40 · TKUSD feed"]
+    E --> PC["Private credit adapter<br/>fund share (Ethereum, via CCTP)"]
+    PC -- "lastprice (SEP-40)" --> O["Agama Oracle<br/>SEP-40 · FSHARE feed"]
     R[Reporters] -- "set_price" --> O
 ```
 
@@ -42,7 +42,7 @@ Testnet: [`scripts/deploy-testnet.sh`](scripts/deploy-testnet.sh) deploys and wi
 runs the end-to-end battery against it ([last run](deployments/testnet-battery.log)).
 
 - Keeper (price relays + redemption queue): `python3 scripts/keeper.py` (`--once` for a single round)
-- Tenka source review vs deployed contracts: [`docs/TENKA_VERIFICATION.md`](docs/TENKA_VERIFICATION.md)
+- The partner source review vs deployed contracts: [`docs/PARTNER_VERIFICATION.md`](docs/PARTNER_VERIFICATION.md)
 
 ## License
 

@@ -1,6 +1,6 @@
-# Tenka verification (2026-11-23)
+# The partner verification (2026-11-23)
 
-What we checked: does the Tenka source gist shared on 2026-11-13 (snapshot `0788b794`) match (a) the
+What we checked: does the partner source gist shared on 2026-11-13 (snapshot `0788b794`) match (a) the
 interfaces Agama already integrated against in `agama-vault/ethereum`, and (b) what is deployed on-chain?
 All checks were read-only: JSON-RPC calls with `cast`, bytecode dispatcher scans, and the existing Foundry fork suite.
 
@@ -9,9 +9,9 @@ All checks were read-only: JSON-RPC calls with `cast`, bytecode dispatcher scans
 | Contract | Vendored signatures | Missing from gist | Changed | Only in gist (not vendored) |
 | --- | --- | --- | --- | --- |
 | MatchingEngine | 28 | 0 | 0 | `MAX_STATIC_FEE`, `MAX_SPREAD_FEE`, `feesCollected`, `TIMELOCKED_ROLE`, `EMERGENCY_ROLE` |
-| MasterVault (tkUSD) | 50 | 0 | 0 | MMF request queue (`requestDeposit/Redeem`, `process*`, `depositRequests`…), role constants |
+| MasterVault (fund share) | 50 | 0 | 0 | MMF request queue (`requestDeposit/Redeem`, `process*`, `depositRequests`…), role constants |
 | Oracle | 18 | 0 | 0 | role constants |
-| TenkaKYC | 14 | 0 | 0 | role constants |
+| The partnerKYC | 14 | 0 | 0 | role constants |
 
 - The `Order`, `SignedOrder`, `MatchingOrder` and `ERC3009Data` structs and the `EngineState`, `OrderType` and
   `OrderStatus` enums are identical. `ORDER_TYPEHASH` is the same string.
@@ -25,13 +25,13 @@ All checks were read-only: JSON-RPC calls with `cast`, bytecode dispatcher scans
 | --- | --- | --- |
 | Polygon staging | `PolygonStaging.sol` (MV `0x499d…FdBa`, ME `0x7C7A…533f`, Oracle `0x2Ec2…0824`) | live; same proxies and implementations on Ethereum mainnet (staging) |
 | **Ethereum Sepolia staging** (new, deployed 2026-11-17, after the gist) | Registry `0x13a79b893910CA43C3C1Dc9F3A7C788faeD0CBAA` | live, details below |
-| Same `PolygonStaging` addresses on Sepolia | — | **not** Tenka's staging: uninitialized contracts (owner 0) or no code. Do not use them. |
+| Same `PolygonStaging` addresses on Sepolia | — | **not** the partner's staging: uninitialized contracts (owner 0) or no code. Do not use them. |
 
 Sepolia, resolved through `Registry.getContractAddress(n)`:
 
 | Role | Address |
 | --- | --- |
-| Master Vault `tkUSD-STAGING` (6 dp) | `0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab` |
+| Master Vault `fund-share staging token` (6 dp) | `0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab` |
 | Asset: "Staging Agora USD" `AUSD` (6 dp) | `0xa0C87008bf34DcB0b0d03e12C6Fe29DDEaa5A728` |
 | Matching Engine | `0xB767440b282667aFc54F2dB00D18003Da8ab2012` |
 | Oracle | `0xba503703F84d9f55402e3F83Cd814288032d17B0` |
@@ -51,7 +51,7 @@ excluded: these are transparent proxies.
 | Implementation | Gist selectors present | Extra selectors | Polygon vs Sepolia bytecode |
 | --- | --- | --- | --- |
 | MatchingEngine | 44/44 | none | identical (metadata excluded) |
-| TenkaKYC | 30/30 | none | identical |
+| The partnerKYC | 30/30 | none | identical |
 | MasterVault | 88/88 | none | **different** |
 | Oracle | 25/25 | Polygon: `0x15a0f1a3` (unnamed); Sepolia: none | **different** |
 
@@ -67,39 +67,39 @@ excluded: these are transparent proxies.
 
 ### Fork tests
 
-`forge test --match-path test/Tenka.t.sol` in `agama-vault/ethereum` passed **35/35** against the pinned Polygon
+`forge test --match-path test/the partner.t.sol` in `agama-vault/ethereum` passed **35/35** against the pinned Polygon
 staging fork (cached state). It covers BID and ASK entry and exit, cancellation, the staleness rule, valuation and
 the denied cases. The suite has not been ported to the Sepolia addresses yet.
 
 ## 3. Impact on the Stellar private-credit adapter
 
-| Topic | What Tenka does | What our adapter assumes | Action |
+| Topic | What the partner does | What our adapter assumes | Action |
 | --- | --- | --- | --- |
 | Asset | Master Vault asset is **AUSD** (6 dp), not USDC | USDC on Stellar (7 dp) | the operator must swap USDC↔AUSD on Ethereum; the swap cost falls inside `max_slippage_bps` and the peg is a risk to document |
-| Share decimals | tkUSD has 6 dp | `unit_decimals: 6` | matches |
-| What the `TKUSD` feed must carry | the Tenka Oracle publishes the **fund admin NAV** (assets held by the fund admin), not a per-share price | the price of one tkUSD in base units | the reporter must relay `MasterVault.convertToAssets(1e6)` (= (idle + fund NAV) / supply), not `getLatestFundNav` |
+| Share decimals | fund share has 6 dp | `unit_decimals: 6` | matches |
+| What the `FSHARE` feed must carry | The partner's oracle publishes the **fund admin NAV** (assets held by the fund admin), not a per-share price | the price of one fund share in base units | the reporter must relay `MasterVault.convertToAssets(1e6)` (= (idle + fund NAV) / supply), not `getLatestFundNav` |
 | Staleness | `getNonStaleLatestFundNav` reverts once current week − NAV week > 1, so data is good for up to about 2 periods | `max_age` = 14 days | matches production (7-day periods); on staging a period is 300 s |
-| Entry and exit | no direct ERC-4626 entry or exit: a BID order (pay AUSD) or ASK order (sell tkUSD) is posted in `PRE_WINDOW`, then the Tenka operator settles with `matchOrders` in `SETTLING`; prices are bps of NAV (10000 = NAV) | `dispatch` → `confirm_subscription` / `settle_redemption` | the adapter's three steps fit; settlement is asynchronous and periodic |
+| Entry and exit | no direct ERC-4626 entry or exit: a BID order (pay AUSD) or ASK order (sell fund share) is posted in `PRE_WINDOW`, then the partner operator settles with `matchOrders` in `SETTLING`; prices are bps of NAV (10000 = NAV) | `dispatch` → `confirm_subscription` / `settle_redemption` | the adapter's three steps fit; settlement is asynchronous and periodic |
 | Fees | 10 bps static fee on the seller side; 10% spread fee (cap at `MAX_SPREAD_FEE`) | `max_slippage_bps` = 100 | answered (§4): both apply to secondary (BLP) trades only; primary entry and exit at the NAV in the weekly settlement pay no fee |
-| KYC | orders need a KYC'd payer and receiver (`TenkaKYC`) | the operator account | Tenka must KYC the Agama operator / Safe on Sepolia |
+| KYC | orders need a KYC'd payer and receiver (`The partnerKYC`) | the operator account | The partner must KYC the Agama operator / Safe on Sepolia |
 
-## 4. Tenka's answers (2026-12-11)
+## 4. The partner's answers (2026-12-11)
 
-| # | Topic | Tenka's answer | Consequence for Agama |
+| # | Topic | The partner's answer | Consequence for Agama |
 | --- | --- | --- | --- |
 | 1, 2 | USDC ↔ AUSD | Through the AUSD/USDC Uniswap V3 pool, about 2.5 bps per swap each way. Agora is building 1:1 conversion with intents, aimed at users. Bids are in the instrument's asset (AUSD), not USDC. | Every fill loses the swap and ERC-4626 rounding: the loss budget must not be 0 (F-H in `SECURITY.md`); back to 10 bps. |
-| 3, 8 | Operator access | Tenka would redeploy a dedicated set (their maintained one has timelocks) and give Agama operator access on the matching engine, funding vault and oracle. | Accept on testnet to run the full cycle ourselves. On mainnet Agama must not publish the NAV its own vault is priced on. |
+| 3, 8 | Operator access | The partner would redeploy a dedicated set (their maintained one has timelocks) and give Agama operator access on the matching engine, funding vault and oracle. | Accept on testnet to run the full cycle ourselves. On mainnet Agama must not publish the NAV its own vault is priced on. |
 | 4 | KYC | Asks which Safe to whitelist. | Give the KYC'd Ethereum address; no Agama Safe is deployed on Sepolia yet. |
 | 5 | Settlement | NAV updated on Thursday; bids (on- and off-chain) gathered, a match list computed (oldest first) and executed Thursday or Friday, monitored by hand. Orders posted during the NAV update wait for the next cycle. A match against a BLP can settle outside the window (~15 min target). | Fits the asynchronous adapter; the keeper's hourly cadence is ample. Entry and exit take up to a week, more if posted during the update. |
-| 6, 7 | Exit liquidity | Depends on bids, monthly inflows, MMF liquidity and redeemable deal tranches. FIFO; a bid keeps its place while valid; with more exits than inflows, requests wait and fill as money comes back. Asks below the NAV let BLPs buy sooner. | No guaranteed exit delay; with a 0% reserve the vault's queue waits on Tenka. Say so in the app. |
+| 6, 7 | Exit liquidity | Depends on bids, monthly inflows, MMF liquidity and redeemable deal tranches. FIFO; a bid keeps its place while valid; with more exits than inflows, requests wait and fill as money comes back. Asks below the NAV let BLPs buy sooner. | No guaranteed exit delay; with a 0% reserve the vault's queue waits on the partner. Say so in the app. |
 | 9 | NAV period | 7 days in production (5 min on staging); stale after twice the period, 14 days. | Matches the keeper's `NAV_MAX_AGE` (14 days). |
 | 10 | Price | `convertToAssets` == `previewRedeem`, which the matching engine uses. | Confirms the reporter relays the right value. |
 | 11 | Fees | BLP secondary trades pay fees; matches in the weekly settlement and subscriptions or redemptions at the NAV pay none. | Fill cost = pool + rounding only. |
 | 12 | Mainnet date | None yet. | — |
 | 13 | — | "given here": content not received. | Ask again. |
-| 14 | Freezes | Blacklisting on a government request or a hack; emergency mode pauses almost everything, positions unchanged, resumes after. An order posted and not honoured may cost the KYC. | Post orders funded; frozen Tenka means an ageing price and a frozen vault past `max_age`. |
+| 14 | Freezes | Blacklisting on a government request or a hack; emergency mode pauses almost everything, positions unchanged, resumes after. An order posted and not honoured may cost the KYC. | Post orders funded; frozen the partner means an ageing price and a frozen vault past `max_age`. |
 
-## 5. Tenka's audits
+## 5. The partner's audits
 
 OpenZeppelin (2026-08-03 to 08-27, commit `d404cf1`, fixes merged at `d5b2750`): 17 issues, 0 critical,
 0 high, 10 medium (9 resolved), 5 low (1 resolved). yAudit (2026-09-01 to 09-11, commit `d5b2750`): 0 critical,
@@ -108,7 +108,7 @@ OpenZeppelin (2026-08-03 to 08-27, commit `d404cf1`, fixes merged at `d5b2750`):
 | Finding | Status | For Agama |
 | --- | --- | --- |
 | yAudit 2.6.2: a partial fill rounding to 0 shares consumed the bid (donation attack) | fixed (rejects zero amounts); payment not recomputed after non-zero rounding | a few raw units lost per fill: part of why the loss budget is not 0 |
-| yAudit 2.7.7: a compromised operator drains a FundingVault through ±10% spread round trips | open, mitigated by multisig on `SETTLING` and monitoring | tkUSD NAV risk; STRIDE residual risk 8 |
+| yAudit 2.7.7: a compromised operator drains a FundingVault through ±10% spread round trips | open, mitigated by multisig on `SETTLING` and monitoring | fund share NAV risk; STRIDE residual risk 8 |
 | OpenZeppelin M-05, yAudit 2.7.5: blacklist and KYC not enforced on shares the engine custodies; shares transferable to non-KYC | acknowledged, off-chain | a blacklisted Safe is frozen; STRIDE residual risk 8 |
 | OpenZeppelin L-03: posted orders survive signer revocation and cannot be cancelled in `SETTLING` | acknowledged | RUNBOOK key-compromise row for the Ethereum operator |
 | yAudit 2.7.8, OpenZeppelin M-01: MMF swaps may lose up to 2 bps; rounding underflows | M-01 fixed; 2.7.8 won't fix (bookbuild only) | small NAV dips possible; falls apply at once in our oracle |
@@ -118,9 +118,9 @@ OpenZeppelin (2026-08-03 to 08-27, commit `d404cf1`, fixes merged at `d5b2750`):
 
 ## Open points
 
-- Get the dedicated deployment's address book once Tenka redeploys (§4, answers 3 and 8), and the AUSD/USDC pool
+- Get the dedicated deployment's address book once the partner redeploys (§4, answers 3 and 8), and the AUSD/USDC pool
   address and fee tier.
-- Ask Tenka for their official Sepolia address book (the one above was reconstructed from the Registry) and which
+- Ask the partner for their official Sepolia address book (the one above was reconstructed from the Registry) and which
   source commit Sepolia runs.
-- Port `Tenka.t.sol` to the Sepolia deployment once the Agama Safe is KYC'd.
+- Port `The partner.t.sol` to the Sepolia deployment once the Agama Safe is KYC'd.
 - Confirm that the production `WEEK_DURATION` is 7 days and that the strategic-role restriction is live.

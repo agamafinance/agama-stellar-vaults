@@ -21,7 +21,7 @@
    at an unpriced NAV, and the `max_*` views return 0 instead of reverting.
 9. A queued request is worth at least 1 USDC when it is made, with no exception: queue spam costs 1 USDC of
    locked value per entry. Positions under 1 USDC leave through `redeem` / `withdraw` or the agUSD/USDC pool.
-10. Tenka `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
+10. The partner `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
 
 ## Trust assumptions
 
@@ -30,9 +30,9 @@
 - **Curator** decides allocations, bounded by caps and the reserve floor.
 - **Bridge route** (`set_bridge`, owner): decides the Ethereum account bridged USDC is minted to. With the owner
   compromised it can be pointed elsewhere; production puts it behind the owner multisig, and the recipient must
-  be the Agama Safe that holds the tkUSD, not an EOA (testnet uses the Agama Sepolia account).
+  be the Agama Safe that holds the fund share, not an EOA (testnet uses the Agama Sepolia account).
 - **Private credit operator** triggers dispatches (it cannot redirect them when a bridge is set), holds the
-  off-chain tkUSD position and reports unit counts. Fills are bounded by
+  off-chain fund share position and reports unit counts. Fills are bounded by
   the oracle price (`max_slippage_bps`); the position itself must be reconciled against Ethereum from events.
 - **Reporters** set prices within the deviation bound per `resolution` window; larger moves need the owner.
 - **Owner write-offs**: `write_off_transit` recognises a loss on amounts handed to the operator that will not
@@ -61,18 +61,18 @@ no exit fee, and one stale adapter price freezes valuation for the whole vault.
 
 ## Pre-audit hardening (Dec 2026, second pass)
 
-Four independent reviews (vault and queue, engine, Tenka adapter and CCTP, oracle and a since-removed Etherfuse adapter) and a stateful
+Four independent reviews (vault and queue, engine, private-credit adapter and CCTP, oracle and a since-removed Etherfuse adapter) and a stateful
 fuzzing harness. Fixed, each with a regression test:
 
 - **Queue at zero NAV** (medium): `process_redeems` burned queued shares for 0 USDC after a total write-down, handing
   the recovery to the remaining holders. It now stops; `max_deposit` / `max_mint` return 0 in that state too.
-- **Dust request blocking Tenka** (medium): any pending request, however small, blocked every `dispatch`. The adapter
+- **Dust request blocking the partner** (medium): any pending request, however small, blocked every `dispatch`. The adapter
   now holds back only the queue's shortfall (`queue_shortfall_given`, summed without re-entry).
-- **Dust bonds** (medium, Etherfuse adapter): fixed, then moot: the adapter was removed (Agama is 100% tkUSD).
+- **Dust bonds** (medium, Etherfuse adapter): fixed, then moot: the adapter was removed (Agama is 100% fund share).
 - **Oracle window boundary** (low): a reporter could move a price 2x the bound upward across a window boundary
   (3x peak to trough). A push is now bounded against both the current and the previous window's anchor: any
   price is within `max_deviation_bps` of both, so the swing between two prices is at most 2x the bound, never a
-  compounding walk. Legitimate drift must stay under the bound over about 3 windows (tkUSD: ~0.1% vs 5%).
+  compounding walk. Legitimate drift must stay under the bound over about 3 windows (fund share: ~0.1% vs 5%).
 - **Oracle first price** (low): a reporter could open a feed at any price. The first price is the owner's
   (`force_price`).
 - **CCTP fee** (low): the bridge fee is now 0 (`MAX_BRIDGE_FEE_BPS = 0`, Stellar burns are attested at standard
@@ -96,9 +96,9 @@ Third pass (economics):
 - **SEP-41 trail**: deposit / mint emit `mint`, withdraw / redeem emit `burn`, next to the SEP-56 events.
 
 Open decision: **no exit fee.** A depositor can park cash across a price step and leave right after, taking
-`D / (T + D)` of the step from existing holders (measured: 1M parked across a +0.2% tkUSD step on a 1M vault takes
+`D / (T + D)` of the step from existing holders (measured: 1M parked across a +0.2% fund share step on a 1M vault takes
 ~1,000 USDC). Mitigations, from strongest: an exit fee paid to the vault at least the size of a step; frequent
-small price pushes (hourly tkUSD accrual is ~0.001%, which makes the trade not worth its fees); asynchronous
+small price pushes (hourly fund share accrual is ~0.001%, which makes the trade not worth its fees); asynchronous
 deposits priced at the next update.
 
 Acknowledged, not changed: request-then-cancel is free (no fees by design) and lets a large holder reserve liquidity
@@ -106,16 +106,16 @@ temporarily; caps are allocation-time (see invariant 7).
 
 ## Open points before mainnet
 
-- Tenka integration (see `docs/TENKA_VERIFICATION.md`): official Sepolia address book and source commit, KYC of the
-  Agama account on Sepolia (Tenka's KYC desk role is unassigned there, only Tenka can grant it), USDC↔AUSD swap
+- The partner integration (see `docs/PARTNER_VERIFICATION.md`): official Sepolia address book and source commit, KYC of the
+  Agama account on Sepolia (the partner's KYC desk role is unassigned there, only the partner can grant it), USDC↔AUSD swap
   or USDC acceptance (the CCTP route Stellar → Sepolia is live and tested), spread fee vs `max_slippage_bps`, and a production reporter relaying
-  `MasterVault.convertToAssets(1e6)` (not `getLatestFundNav`) into the `TKUSD` feed.
+  `MasterVault.convertToAssets(1e6)` (not `getLatestFundNav`) into the `FSHARE` feed.
 - Monitoring: reconciliation job between adapter events and the Ethereum position.
 
 ## Testnet verification
 
 `scripts/testnet_battery.py` runs the whole system on Stellar testnet with separate owner / curator / operator /
-reporter accounts and generated users, relaying the live tkUSD share price from Tenka's Sepolia Master Vault. It
+reporter accounts and generated users, relaying the live fund share price from the partner's Sepolia Master Vault. It
 checks every invariant above after each phase and asserts the expected refusals (access control, caps, reserve
 floor, oracle deviation, fill bounds, queue ordering, pause, stale price). Last run: `deployments/testnet-battery.log`.
 
@@ -130,19 +130,19 @@ Every entry point was measured against mainnet's per-transaction limits (protoco
   callers loop on the return value. Nothing could lock: a smaller `max` always worked.
 - **Repeated valuation** (medium, headroom): `redeem` valued the vault four times (engine and every adapter and
   oracle each time), using about 62% of the memory limit at 10 adapters. Each entry point now takes one
-  `Snapshot` (liquid, deployed, supply) and derives every conversion and limit from it. The Tenka adapter caches
+  `Snapshot` (liquid, deployed, supply) and derives every conversion and limit from it. The private-credit adapter caches
   the USDC and oracle decimals.
 - **Storage TTL** (low): reads never extend an instance's TTL. Deposits and exits now extend the vault's
   instance, and the keeper extends every contract instance daily.
 
-Scope: Agama allocates 100% to Tenka tkUSD. The Etherfuse Stablebond adapter and the CETES feed were removed;
+Scope: Agama allocates 100% to fund share. The Etherfuse Stablebond adapter and the CETES feed were removed;
 the engine keeps its multi-adapter interface (caps, up to 10 adapters) for future strategies.
 
 ## Sixth pass (known-vulnerability sweep, STRIDE rewrite)
 
 The code was checked against the Stellar Security Portal's database of published Soroban findings, Scout's
 detector list and OpenZeppelin Stellar Contracts' issues and audits (about 45 classes, each marked not
-applicable, handled with a code pointer, or a finding), and the STRIDE model was re-derived for the tkUSD-only
+applicable, handled with a code pointer, or a finding), and the STRIDE model was re-derived for the fund share-only
 scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed:
 
 - **Queue minimum bypass** (low): the whole-balance exception let one contract refill a 1-stroop balance and
@@ -151,8 +151,8 @@ scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed
 - **Zero oracle resolution** (low): refused at construction (both anchors would reset on every push).
 - **Engine swap** (low): replacing a wired engine requires the vault paused, like write-offs.
 - **Relay hides a stale NAV** (medium, keeper): the oracle timestamp is the relay's, so `max_age` could not see a
-  Tenka NAV that stopped updating. The keeper now reads Tenka's NAV log and stops relaying past 14 days.
-- **Loose price bound** (medium, configuration): the TKUSD bound is now 50 bps per one-day window (tkUSD moves
+  The partner NAV that stopped updating. The keeper now reads the partner's NAV log and stops relaying past 14 days.
+- **Loose price bound** (medium, configuration): the FSHARE bound is now 50 bps per one-day window (fund share moves
   about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts.
 
 - **CCTP return custody gap** (medium, closed after this pass): USDC coming back from Ethereum was minted to the
@@ -203,10 +203,10 @@ supply-chain run (`docs/threat-model/scout-triage.md`), and Certora Sunbeam spec
 - **Tooling**: Scout's clean result was an aborted run; it now analyses every crate. Toolchain and dependency
   versions are pinned, CI builds `--locked`.
 
-- **NAV-step front-running** (high): the weekly tkUSD step is visible on Ethereum before it is pushed; a
+- **NAV-step front-running** (high): the weekly fund share step is visible on Ethereum before it is pushed; a
   deposit just before and a redemption just after took up to ~95% of holders' yield, risk-free at a 0% reserve
   (PoC: 500 USDC per 0.1% step on a 1M vault with a 1M deposit). The oracle now releases price rises linearly
-  over `unlock_secs` (7 days for TKUSD; falls apply at once) and the adapter values units at
+  over `unlock_secs` (7 days for FSHARE; falls apply at once) and the adapter values units at
   `unlocked_price`. Same PoC: 0 USDC when exiting right after the push. Fills keep the raw price.
 - **Operator fill-band cycling** (high with a stolen operator key): each fill was bounded, cycles were not
   (10 cycles took 18% of a 1M vault). Fill losses now count against a rolling 7-day budget, 10 bps of the
@@ -215,7 +215,7 @@ supply-chain run (`docs/threat-model/scout-triage.md`), and Certora Sunbeam spec
 
 Residual, documented: a fill during an unlock moves the share price by at most the locked part of the step on
 that fill; the budget window is fixed, so up to twice the budget can be lost across a boundary; the budget must
-be sized to Tenka's real spreads before mainnet.
+be sized to the partner's real spreads before mainnet.
 
 ## Eighth pass (fresh interaction review, off-chain review, runbook, formal checks)
 
@@ -243,10 +243,10 @@ updated. Fixed:
 - **Closing deposits without locking exits**: `set_deposits_closed` (owner, error 3012); migrations retire the
   old vault with it instead of pausing.
 - **Nothing dispatched while paused**: `dispatch` refuses with 6017 while the vault is paused.
-- **`max_age` capped** at 15 days (`MAX_PRICE_AGE`): a stale Tenka NAV cannot keep the vault open longer.
+- **`max_age` capped** at 15 days (`MAX_PRICE_AGE`): a stale the partner NAV cannot keep the vault open longer.
 - **Events**: `book_received` emits `ReceivedBooked`, distinct from `RedemptionSettled`; `UnbookedReleased`.
 - **Oracle**: unlock interpolation is checked (an overflow returns the target instead of trapping).
-- **Off-chain**: the keeper reads Tenka from at least 3 agreeing RPCs at one pinned block, checks the chain id,
+- **Off-chain**: the keeper reads the partner from at least 3 agreeing RPCs at one pinned block, checks the chain id,
   confirms falls and large moves over two rounds, pushes only on ≥1 bp or a new NAV, takes its settings from
   the deployment file, alerts to a webhook, and runs with an unprivileged key. Deploy scripts are resumable
   and idempotent. The app's bridge sets `destinationCaller` to Circle's forwarder (a zero caller let anyone
@@ -356,21 +356,21 @@ Findings:
   run off together and the raw cap never binds on a deferral.
 
 
-## Thirteenth pass (Tenka's answers and audit reports)
+## Thirteenth pass (the partner's answers and audit reports)
 
-Inputs: Tenka's written answers to our integration questions (2026-12-11) and their two audit reports
+Inputs: the partner's written answers to our integration questions (2026-12-11) and their two audit reports
 (OpenZeppelin, August 2026, commit `d404cf1`, fixes at `d5b2750`; yAudit, September 2026, commit `d5b2750`).
-Neither report has a Critical or High finding. What changes for Agama is in `docs/TENKA_VERIFICATION.md` §4–5.
+Neither report has a Critical or High finding. What changes for Agama is in `docs/PARTNER_VERIFICATION.md` §4–5.
 
 - **F-H** (medium, configuration): the app deployment ran with `loss_budget_bps = 0` on the premise that fills
-  settle exactly at the NAV. They do not: Tenka's MasterVault rounds shares down (ERC-4626, and yAudit 2.6.2
+  settle exactly at the NAV. They do not: the partner's MasterVault rounds shares down (ERC-4626, and yAudit 2.6.2
   notes the payment is not recomputed after a non-zero rounding) and AUSD/USDC goes through a Uniswap V3 pool
   (about 2.5 bps each way). Any fill at a NAV other than 1 therefore loses a few stroops, and a zero budget
   refuses it (`LossBudgetExceeded` 6016): subscriptions stay in transit, redemptions are held unbooked. The e2e
   run missed it because the Sepolia NAV is exactly 1. Fixed: the deploy default and the app adapter are back to
   10 bps a week (`a_zero_loss_budget_refuses_even_a_fill_at_nav`).
-- Tenka-side trust is added to the STRIDE residual risks: a compromised Tenka operator can move value out of a
+- The partner-side trust is added to the STRIDE residual risks: a compromised the partner operator can move value out of a
   FundingVault within its 10% spread (yAudit 2.7.7), blacklist and KYC are enforced off-chain on shares held by
   the matching engine (OpenZeppelin M-05, yAudit 2.7.5), and emergency mode freezes everything.
-- RUNBOOK: Ethereum orders must always be posted funded (Tenka may revoke KYC for an order not honoured), and a
+- RUNBOOK: Ethereum orders must always be posted funded (the partner may revoke KYC for an order not honoured), and a
   posted order cannot be cancelled during `SETTLING` (OpenZeppelin L-03).
