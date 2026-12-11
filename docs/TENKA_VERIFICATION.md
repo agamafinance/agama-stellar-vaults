@@ -80,11 +80,46 @@ the denied cases. The suite has not been ported to the Sepolia addresses yet.
 | What the `TKUSD` feed must carry | the Tenka Oracle publishes the **fund admin NAV** (assets held by the fund admin), not a per-share price | the price of one tkUSD in base units | the reporter must relay `MasterVault.convertToAssets(1e6)` (= (idle + fund NAV) / supply), not `getLatestFundNav` |
 | Staleness | `getNonStaleLatestFundNav` reverts once current week − NAV week > 1, so data is good for up to about 2 periods | `max_age` = 14 days | matches production (7-day periods); on staging a period is 300 s |
 | Entry and exit | no direct ERC-4626 entry or exit: a BID order (pay AUSD) or ASK order (sell tkUSD) is posted in `PRE_WINDOW`, then the Tenka operator settles with `matchOrders` in `SETTLING`; prices are bps of NAV (10000 = NAV) | `dispatch` → `confirm_subscription` / `settle_redemption` | the adapter's three steps fit; settlement is asynchronous and periodic |
-| Fees | 10 bps static fee on the seller side; 10% spread fee (cap at `MAX_SPREAD_FEE`) | `max_slippage_bps` = 100 | to check: what the spread fee applies to and whether it can push a fill outside 1% |
+| Fees | 10 bps static fee on the seller side; 10% spread fee (cap at `MAX_SPREAD_FEE`) | `max_slippage_bps` = 100 | answered (§4): both apply to secondary (BLP) trades only; primary entry and exit at the NAV in the weekly settlement pay no fee |
 | KYC | orders need a KYC'd payer and receiver (`TenkaKYC`) | the operator account | Tenka must KYC the Agama operator / Safe on Sepolia |
+
+## 4. Tenka's answers (2026-12-11)
+
+| # | Topic | Tenka's answer | Consequence for Agama |
+| --- | --- | --- | --- |
+| 1, 2 | USDC ↔ AUSD | Through the AUSD/USDC Uniswap V3 pool, about 2.5 bps per swap each way. Agora is building 1:1 conversion with intents, aimed at users. Bids are in the instrument's asset (AUSD), not USDC. | Every fill loses the swap and ERC-4626 rounding: the loss budget must not be 0 (F-H in `SECURITY.md`); back to 10 bps. |
+| 3, 8 | Operator access | Tenka would redeploy a dedicated set (their maintained one has timelocks) and give Agama operator access on the matching engine, funding vault and oracle. | Accept on testnet to run the full cycle ourselves. On mainnet Agama must not publish the NAV its own vault is priced on. |
+| 4 | KYC | Asks which Safe to whitelist. | Give the KYC'd Ethereum address; no Agama Safe is deployed on Sepolia yet. |
+| 5 | Settlement | NAV updated on Thursday; bids (on- and off-chain) gathered, a match list computed (oldest first) and executed Thursday or Friday, monitored by hand. Orders posted during the NAV update wait for the next cycle. A match against a BLP can settle outside the window (~15 min target). | Fits the asynchronous adapter; the keeper's 30 min cadence is ample. Entry and exit take up to a week, more if posted during the update. |
+| 6, 7 | Exit liquidity | Depends on bids, monthly inflows, MMF liquidity and redeemable deal tranches. FIFO; a bid keeps its place while valid; with more exits than inflows, requests wait and fill as money comes back. Asks below the NAV let BLPs buy sooner. | No guaranteed exit delay; with a 0% reserve the vault's queue waits on Tenka. Say so in the app. |
+| 9 | NAV period | 7 days in production (5 min on staging); stale after twice the period, 14 days. | Matches the keeper's `NAV_MAX_AGE` (14 days). |
+| 10 | Price | `convertToAssets` == `previewRedeem`, which the matching engine uses. | Confirms the reporter relays the right value. |
+| 11 | Fees | BLP secondary trades pay fees; matches in the weekly settlement and subscriptions or redemptions at the NAV pay none. | Fill cost = pool + rounding only. |
+| 12 | Mainnet date | None yet. | — |
+| 13 | — | "given here": content not received. | Ask again. |
+| 14 | Freezes | Blacklisting on a government request or a hack; emergency mode pauses almost everything, positions unchanged, resumes after. An order posted and not honoured may cost the KYC. | Post orders funded; frozen Tenka means an ageing price and a frozen vault past `max_age`. |
+
+## 5. Tenka's audits
+
+OpenZeppelin (2026-08-03 to 08-27, commit `d404cf1`, fixes merged at `d5b2750`): 17 issues, 0 critical,
+0 high, 10 medium (9 resolved), 5 low (1 resolved). yAudit (2026-09-01 to 09-11, commit `d5b2750`): 0 critical,
+0 high, 6 medium, 8 low, 5 informational. Findings that matter for Agama:
+
+| Finding | Status | For Agama |
+| --- | --- | --- |
+| yAudit 2.6.2: a partial fill rounding to 0 shares consumed the bid (donation attack) | fixed (rejects zero amounts); payment not recomputed after non-zero rounding | a few raw units lost per fill: part of why the loss budget is not 0 |
+| yAudit 2.7.7: a compromised operator drains a FundingVault through ±10% spread round trips | open, mitigated by multisig on `SETTLING` and monitoring | tkUSD NAV risk; STRIDE residual risk 8 |
+| OpenZeppelin M-05, yAudit 2.7.5: blacklist and KYC not enforced on shares the engine custodies; shares transferable to non-KYC | acknowledged, off-chain | a blacklisted Safe is frozen; STRIDE residual risk 8 |
+| OpenZeppelin L-03: posted orders survive signer revocation and cannot be cancelled in `SETTLING` | acknowledged | RUNBOOK key-compromise row for the Ethereum operator |
+| yAudit 2.7.8, OpenZeppelin M-01: MMF swaps may lose up to 2 bps; rounding underflows | M-01 fixed; 2.7.8 won't fix (bookbuild only) | small NAV dips possible; falls apply at once in our oracle |
+| OpenZeppelin M-04, L-02: funding movements re-priced on read | fixed | none left |
+| yAudit 2.6.3: deal-vault principal sold before the NAV reset | operational (matching suspended) | none directly (MasterVault NAV comes from the fund admin) |
+| OpenZeppelin L-04, yAudit 2.7.3: public `swap` on the Agora helper | residual swept after each swap; access unchanged | never send tokens to the helper |
 
 ## Open points
 
+- Get the dedicated deployment's address book once Tenka redeploys (§4, answers 3 and 8), and the AUSD/USDC pool
+  address and fee tier.
 - Ask Tenka for their official Sepolia address book (the one above was reconstructed from the Registry) and which
   source commit Sepolia runs.
 - Port `Tenka.t.sol` to the Sepolia deployment once the Agama Safe is KYC'd.

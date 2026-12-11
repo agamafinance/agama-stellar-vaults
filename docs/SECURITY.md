@@ -355,3 +355,22 @@ Findings:
   held units have left to unlock (`units x (raw - unlocked)`) and ends with the feed's current release, so both
   run off together and the raw cap never binds on a deferral.
 
+
+## Thirteenth pass (Tenka's answers and audit reports)
+
+Inputs: Tenka's written answers to our integration questions (2026-12-11) and their two audit reports
+(OpenZeppelin, August 2026, commit `d404cf1`, fixes at `d5b2750`; yAudit, September 2026, commit `d5b2750`).
+Neither report has a Critical or High finding. What changes for Agama is in `docs/TENKA_VERIFICATION.md` §4–5.
+
+- **F-H** (medium, configuration): the app deployment ran with `loss_budget_bps = 0` on the premise that fills
+  settle exactly at the NAV. They do not: Tenka's MasterVault rounds shares down (ERC-4626, and yAudit 2.6.2
+  notes the payment is not recomputed after a non-zero rounding) and AUSD/USDC goes through a Uniswap V3 pool
+  (about 2.5 bps each way). Any fill at a NAV other than 1 therefore loses a few stroops, and a zero budget
+  refuses it (`LossBudgetExceeded` 6016): subscriptions stay in transit, redemptions are held unbooked. The e2e
+  run missed it because the Sepolia NAV is exactly 1. Fixed: the deploy default and the app adapter are back to
+  10 bps a week (`a_zero_loss_budget_refuses_even_a_fill_at_nav`).
+- Tenka-side trust is added to the STRIDE residual risks: a compromised Tenka operator can move value out of a
+  FundingVault within its 10% spread (yAudit 2.7.7), blacklist and KYC are enforced off-chain on shares held by
+  the matching engine (OpenZeppelin M-05, yAudit 2.7.5), and emergency mode freezes everything.
+- RUNBOOK: Ethereum orders must always be posted funded (Tenka may revoke KYC for an order not honoured), and a
+  posted order cannot be cancelled during `SETTLING` (OpenZeppelin L-03).
