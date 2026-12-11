@@ -6,7 +6,7 @@
 //! `total_assets`.
 //!
 //! Every adapter speaks the same [`StrategyAdapter`] interface, so the engine
-//! is agnostic to what sits behind it (today one adapter: Tenka tkUSD).
+//! is agnostic to what sits behind it (today one adapter: fund share).
 //!
 //! Every `allocate` is checked, against the values *after* the move, for:
 //!

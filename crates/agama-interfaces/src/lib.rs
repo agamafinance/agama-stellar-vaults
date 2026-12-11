@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn value_of_scales_between_decimals() {
-        // 2.5 tkUSD (6 dp) at 1.04 (7 dp) = 2.6 USDC (7 dp)
+        // 2.5 fund share (6 dp) at 1.04 (7 dp) = 2.6 USDC (7 dp)
         assert_eq!(value_of(2_500_000, 10_400_000, 6, 7, 7), Some(26_000_000));
         assert_eq!(value_of(0, 10_400_000, 6, 7, 7), Some(0));
         assert_eq!(value_of(i128::MAX, 2, 0, 0, 0), None);
