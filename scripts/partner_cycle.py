@@ -1,32 +1,35 @@
 #!/usr/bin/env python3
-"""Subscription leg on the partner's dedicated testnet set: turns the USDC the
-private-credit adapter has in transit into fund shares, then books them.
+"""Ethereum legs on the partner's dedicated testnet set, both ways: turns the USDC
+the private-credit adapter has in transit into fund shares and books them, and
+sells shares back when the vault's redemption queue needs USDC.
 
     PARTNER_OPERATOR_KEY=0x... python3 scripts/partner_cycle.py \
         --deployment deployments/testnet-app.json [--state cycle-state.json] [--dry-run]
 
 TESTNET ONLY. On the dedicated set Agama's Ethereum account is KYC'd, holds the
-matching engine's OPERATOR and STRATEGIC roles and the oracle's OPERATOR role,
-and the payment asset is the partner's mock AUSD (free mint). So one run plays
-the whole weekly cycle the partner runs in production:
+matching engine's OPERATOR and STRATEGIC roles and the oracle's OPERATOR role, so
+one run plays the weekly cycle the partner runs in production. USDC <-> AUSD goes
+through a Uniswap V3 pool (`partner.swap`: on Sepolia a USDC / mock AUSD pool
+Agama seeded, fee 100, like the mainnet pool), with a minimum output.
 
-1. Reads the adapter's `in_transit` USDC (7 dp) and pays the same amount of
-   AUSD (6 dp). The CCTP USDC stays on the account: there is no USDC/AUSD pool
-   on Sepolia, the swap is simulated with mock AUSD (the partner's instruction).
-2. `approve` AUSD to the engine, window to PRE_WINDOW, `postOrder` a funded BID
-   at NAV (price 10000) paid by and delivered to Agama's account.
-3. Republishes the fund-admin NAV (unchanged) so it is fresh, window to
-   SETTLING, `matchOrders(bid, none)`: a primary subscription, the master vault
-   mints the shares. Window back to PRE_WINDOW.
-4. `confirm_subscription --usdc <paid> --units <shares minted>` on the adapter,
-   which checks the fill against its oracle price and loss budget.
+Subscription (adapter `in_transit` > 0, the CCTP USDC has landed):
+  swap USDC -> AUSD, funded BID at NAV (price 10000), fresh NAV, SETTLING,
+  `matchOrders(bid, none)`, PRE_WINDOW, `confirm_subscription --usdc --units`
+  with the shares read from `OrderFilled`.
 
-Every step is idempotent through the state file: a run that stops half way
-resumes at the posted order instead of paying twice. On mainnet the window,
-matching and NAV belong to the partner and the AUSD comes from the Uniswap V3
-AUSD/USDC pool: this script refuses to run there.
+Redemption (the vault queue needs more USDC than the adapter holds idle):
+  units to cover the shortfall (plus a margin for fees), funded ASK at NAV,
+  `matchOrders(none, ask)`, swap AUSD -> USDC, `depositForBurn` to Stellar with
+  the adapter as `mintRecipient` and `destinationCaller` (fast finality), wait
+  for Circle's attestation, `receive_redemption --units`. The keeper then
+  deallocates the USDC to the vault and pays the queue.
+
+Each leg is a resumable state machine in the state file: a run that stops half
+way picks up at the step it reached instead of paying twice. On mainnet the
+window, the matching and the NAV belong to the partner: this script refuses to
+run there.
 """
-import argparse, json, os, secrets, subprocess, sys, time
+import argparse, base64, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request
 
 NAV_PRICE = 10_000
 ZERO = "0x" + "00" * 20
@@ -35,6 +38,7 @@ ORDER_T = "(uint8,address,uint256,uint256,uint256,address,address,uint256,bytes3
 SIGNED_T = f"({ORDER_T},(address,address,uint256,uint256,uint256,bytes32,bytes),address,bytes)"
 PRE_WINDOW, SETTLING = 1, 2
 POSTED, FILLED = 1, 2
+BID, ASK = 0, 1
 
 
 def log(level, msg):
@@ -48,30 +52,72 @@ def run(*args):
     return p.stdout.strip()
 
 
+TRANSFER = run("cast", "keccak", "Transfer(address,address,uint256)")
+STELLAR_DOMAIN = 27
+SLIPPAGE_BPS = 10  # minimum swap output: 0.1% under 1:1
+REDEEM_MARGIN_BPS = 30  # extra units sold so swap and CCTP fees still cover the shortfall
+IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
+TOKEN_MESSENGER = {"testnet": "0x8FE6B999Dc680CCFDD5Bf7EB0974218be2542DAA"}
+USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"}
+
+
+def get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "agama-keeper"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {}
+        raise
+
+
+def contract_bytes32(strkey):
+    """A Soroban contract id (C...) as the 32 bytes CCTP names it by."""
+    raw = base64.b32decode(strkey)
+    if raw[0] != 2 << 3 or len(raw) != 35:  # strkey version byte of a contract id ('C')
+        raise RuntimeError(f"not a contract id: {strkey}")
+    return "0x" + raw[1:33].hex()
+
+
+def transferred(tx, token, to):
+    """Amount of `token` sent to `to` in a receipt, from its Transfer events."""
+    total = 0
+    for lg in tx.get("logs", []):
+        if (lg["address"].lower() == token.lower() and lg["topics"][0] == TRANSFER
+                and lg["topics"][2][-40:].lower() == to[2:].lower()):
+            total += int(lg["data"], 16)
+    return total
+
+
 ORDER_FILLED = run("cast", "keccak",
                    "OrderFilled(address,address,address,bytes32,bytes32,uint256,uint256,uint256)")
 
 
-def filled_shares(tx, engine, bid_hash):
-    """Shares minted for `bid_hash`, read from the match receipt's OrderFilled
-    event (bidHash, askHash, assets, shares, price), not from a balance read
-    that a lagging RPC node could serve stale."""
+def filled(tx, engine, order_hash, side):
+    """(assets, shares) filled for `order_hash` as the bid (side 0) or the ask
+    (side 1), read from the match receipt's OrderFilled event (bidHash, askHash,
+    assets, shares, price), not from a balance a lagging RPC node could serve stale."""
     for lg in tx.get("logs", []):
         if lg["address"].lower() == engine.lower() and lg["topics"][0] == ORDER_FILLED:
             w = [lg["data"][2 + 64 * i: 2 + 64 * (i + 1)] for i in range(5)]
-            if "0x" + w[0] == bid_hash.lower():
-                return int(w[3], 16)
-    raise RuntimeError(f"no OrderFilled for {bid_hash[:10]} in {tx['transactionHash']}")
+            if "0x" + w[side] == order_hash.lower():
+                return int(w[2], 16), int(w[3], 16)
+    raise RuntimeError(f"no OrderFilled for {order_hash[:10]} in {tx['transactionHash']}")
 
 
 class Cycle:
     def __init__(self, d, key, dry):
-        self.p, self.dry, self.key = d["partner"], dry, key
+        self.d, self.p, self.dry, self.key = d, d["partner"], dry, key
         self.rpc = self.p["rpcs"][0]
         self.me = d["partnerBridge"]["recipient"]
-        self.adapter = d["contracts"]["privateCreditAdapter"]
+        self.c = d["contracts"]
+        self.adapter = self.c["privateCreditAdapter"]
         self.net = d["network"]
+        self.usdc = USDC_ETH[self.net]
         self.nonce = None
+
+    # ------------------------------------------------------------ plumbing
 
     def call(self, to, sig, *args):
         return run("cast", "call", to, sig, *map(str, args), "--rpc-url", self.rpc).split()[0]
@@ -100,9 +146,12 @@ class Cycle:
         log("INFO", f"eth: {sig.split('(')[0]} {tx['transactionHash']}")
         return tx
 
-    def stellar(self, fn, *args, send=True):
+    def soroban(self, contract, fn, *args, send=True):
         return run("stellar", "contract", "invoke", "--network", self.net, "--source", "agv-operator",
-                   "--id", self.adapter, *([] if send else ["--send=no"]), "--", fn, *map(str, args)).strip('"')
+                   "--id", contract, *([] if send else ["--send=no"]), "--", fn, *map(str, args)).strip('"')
+
+    def stellar(self, fn, *args, send=True):
+        return self.soroban(self.adapter, fn, *args, send=send)
 
     def window(self, target):
         if int(self.call(self.p["matchingEngine"], "engineState()(uint8)")) != target:
@@ -125,9 +174,56 @@ class Cycle:
         nav = int(self.call(p["masterVault"], "getFundAdminNav()(uint256)"))
         self.send(p["oracle"], "updateFundNav(address,uint256)", p["masterVault"], nav)
 
-    def order(self, o):
-        return (f"(0,{self.p['masterVault']},0,{o['ausd']},{NAV_PRICE},{self.me},{self.me},"
+    def order(self, side, o):
+        amount = o["ausd"] if side == BID else o["units"]
+        return (f"({side},{self.p['masterVault']},0,{amount},{NAV_PRICE},{self.me},{self.me},"
                 f"{o['expiry']},{o['salt']})")
+
+    def status(self, h):
+        out = run("cast", "call", self.p["matchingEngine"], "postedOrders(bytes32)(address,uint256,uint8,uint256)",
+                  h, "--rpc-url", self.rpc).split("\n")
+        return int(out[2].split()[0])
+
+    def swap(self, token_in, token_out, amount):
+        """Exact-input swap through the configured pool, at most SLIPPAGE_BPS under 1:1 (both 6 dp).
+        Returns what was received, from the receipt."""
+        sw = self.p["swap"]
+        self.send(token_in, "approve(address,uint256)", sw["router"], amount)
+        min_out = amount * (10_000 - SLIPPAGE_BPS) // 10_000
+        tx = self.send(sw["router"], "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
+                       f"({token_in},{token_out},{sw['fee']},{self.me},{amount},{min_out},0)")
+        got = transferred(tx, token_out, self.me)
+        if got < min_out:
+            raise RuntimeError(f"swap gave {got}, under the minimum {min_out}")
+        return got
+
+    def match(self, side, o, signed):
+        """Fresh NAV, SETTLING, primary match of our order, PRE_WINDOW. Returns (assets, shares)."""
+        self.publish_nav()
+        self.window(SETTLING)
+        empty = f"(((0,{ZERO},0,0,0,{ZERO},{ZERO},0,0x{'00' * 32}),{EMPTY_3009},{ZERO},0x),0)"
+        mine = f"({signed},{o['ausd'] if side == BID else o['units']})"
+        bid, ask = (mine, empty) if side == BID else (empty, mine)
+        tx = self.send(self.p["matchingEngine"], f"matchOrders(({SIGNED_T},uint256),({SIGNED_T},uint256))", bid, ask)
+        o["fillTx"] = tx["transactionHash"]
+        res = filled(tx, self.p["matchingEngine"], o["hash"], side)
+        self.window(PRE_WINDOW)
+        return res
+
+    def post(self, side, o, token, amount):
+        """Funded order at NAV, posted once: the status on-chain decides."""
+        p = self.p
+        o["hash"] = self.call(p["matchingEngine"], f"hashOrder({ORDER_T})(bytes32)", self.order(side, o))
+        st = self.status(o["hash"])
+        signed = f"({self.order(side, o)},{EMPTY_3009},{ZERO},0x)"
+        if st == 0:
+            if o["expiry"] < time.time() + 300:
+                raise RuntimeError(f"order {o['hash'][:10]} never posted and about to expire: clear it from the state")
+            self.window(PRE_WINDOW)
+            self.send(token, "approve(address,uint256)", p["matchingEngine"], amount)
+            self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true")
+            st = POSTED
+        return st, signed
 
     def preflight(self):
         p, me = self.p, self.me
@@ -142,6 +238,7 @@ class Cycle:
             "AUSD accepted": self.call(p["matchingEngine"], "paymentTokensAccepted(address)(bool)",
                                        p["asset"]) == "true",
             "asset matches": self.call(p["masterVault"], "asset()(address)").lower() == p["asset"].lower(),
+            "swap pool": int(run("cast", "codesize", p["swap"]["pool"], "--rpc-url", self.rpc)) > 0,
         }
         bad = [k for k, v in checks.items() if not v]
         if bad:
@@ -150,56 +247,41 @@ class Cycle:
         if "true" in paused:
             raise RuntimeError(f"partner protocol paused or in emergency: {paused}")
 
+    # ------------------------------------------------------------ subscription
+
     def subscribe(self, st):
         p = self.p
         o = st.get("order")
         if o is None:
             usdc7 = int(self.stellar("in_transit", send=False))
-            ausd = usdc7 // 10
-            if ausd <= 0:
+            usdc = usdc7 // 10
+            if usdc <= 0:
                 log("INFO", "partner: nothing in transit")
-                return 0
-            have = int(self.call(p["asset"], "balanceOf(address)(uint256)", self.me))
-            if have < ausd:
-                raise RuntimeError(f"account holds {have / 1e6:,.2f} AUSD, needs {ausd / 1e6:,.2f}: mint more")
-            shares = int(self.call(p["masterVault"], "previewDeposit(uint256)(uint256)", ausd))
-            log("INFO", f"partner: subscribe {ausd / 1e6:,.6f} AUSD for {usdc7 / 1e7:,.7f} USDC in transit, "
-                        f"preview {shares / 1e6:,.6f} shares")
+                return
+            have = int(self.call(self.usdc, "balanceOf(address)(uint256)", self.me))
+            if have < usdc:
+                log("INFO", f"partner: {usdc / 1e6:,.2f} USDC in transit, {have / 1e6:,.2f} landed: waiting for CCTP")
+                return
+            log("INFO", f"partner: subscribe {usdc / 1e6:,.6f} USDC in transit")
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
-                return 0
-            o = {"usdc7": ausd * 10, "ausd": ausd, "expiry": int(time.time()) + 3600,
+                return
+            o = {"usdc7": usdc * 10, "usdc": usdc, "ausd": None, "expiry": int(time.time()) + 3600,
                  "salt": "0x" + secrets.token_hex(32), "shares": None, "confirmed": False}
             st["order"] = o
-        h = self.call(p["matchingEngine"], f"hashOrder({ORDER_T})(bytes32)", self.order(o))
-        o["hash"] = h
-        status = int(run("cast", "call", p["matchingEngine"], "postedOrders(bytes32)(address,uint256,uint8,uint256)",
-                         h, "--rpc-url", self.rpc).split("\n")[2].split()[0])
         if self.dry:
-            log("INFO", f"partner: DRY-RUN, order {h[:10]} status {status}")
-            return 0
-        signed = f"({self.order(o)},{EMPTY_3009},{ZERO},0x)"
-        if status == 0:
-            if o["expiry"] < time.time() + 300:
-                log("WARN", f"partner: order {h[:10]} never posted and about to expire, starting over")
-                st.pop("order")
-                return self.subscribe(st)
-            self.window(PRE_WINDOW)
-            self.send(p["asset"], "approve(address,uint256)", p["matchingEngine"], o["ausd"])
-            self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true")
-            status = POSTED
+            log("INFO", f"partner: DRY-RUN, subscription in progress {o}")
+            return
+        if o["ausd"] is None:
+            o["ausd"] = self.swap(self.usdc, p["asset"], o["usdc"])
+            o["expiry"] = int(time.time()) + 3600
+            log("INFO", f"partner: swapped {o['usdc'] / 1e6:,.6f} USDC for {o['ausd'] / 1e6:,.6f} AUSD")
+        status, signed = self.post(BID, o, p["asset"], o["ausd"])
         if status == POSTED:
-            self.publish_nav()
-            self.window(SETTLING)
-            empty = f"(({'(0,' + ZERO + ',0,0,0,' + ZERO + ',' + ZERO + ',0,0x' + '00' * 32 + ')'},{EMPTY_3009},{ZERO},0x),0)"
-            tx = self.send(p["matchingEngine"], f"matchOrders(({SIGNED_T},uint256),({SIGNED_T},uint256))",
-                           f"({signed},{o['ausd']})", empty)
-            o["shares"] = filled_shares(tx, p["matchingEngine"], h)
-            o["fillTx"] = tx["transactionHash"]
+            _, o["shares"] = self.match(BID, o, signed)
             status = FILLED
-            self.window(PRE_WINDOW)
         if status != FILLED or not o.get("shares"):
-            raise RuntimeError(f"order {h[:10]} status {status}, shares unknown: book it by hand")
+            raise RuntimeError(f"order {o['hash'][:10]} status {status}, shares unknown: book it by hand")
         if not o["confirmed"]:
             self.stellar("confirm_subscription", "--usdc", o["usdc7"], "--units", o["shares"], send=False)
             self.stellar("confirm_subscription", "--usdc", o["usdc7"], "--units", o["shares"])
@@ -207,7 +289,80 @@ class Cycle:
             log("INFO", f"partner: booked {o['shares'] / 1e6:,.6f} units for {o['usdc7'] / 1e7:,.7f} USDC")
         st.setdefault("done", []).append(st.pop("order"))
         st["done"] = st["done"][-100:]
-        return 0
+
+    # ------------------------------------------------------------ redemption
+
+    def shortfall(self):
+        """USDC (7 dp) the vault queue needs beyond the vault's liquidity and the adapter's idle USDC
+        (which the keeper deallocates)."""
+        deployed = int(self.soroban(self.c["allocationEngine"], "total_value", send=False))
+        need = int(self.soroban(self.c["vault"], "queue_shortfall_given", "--deployed", deployed, send=False))
+        return need - int(self.stellar("available", send=False))
+
+    def redeem(self, st):
+        p = self.p
+        r = st.get("redeem")
+        if r is None:
+            need7 = self.shortfall()
+            if need7 <= 0:
+                log("INFO", "partner: the queue needs nothing from the fund")
+                return
+            held = int(self.stellar("units", send=False))
+            per_unit = int(self.call(p["masterVault"], "convertToAssets(uint256)(uint256)", 10 ** 6))
+            units = -(-need7 * 10 ** 6 * (10_000 + REDEEM_MARGIN_BPS) // (10 * per_unit * 10_000))
+            units = min(units, held)
+            if units <= 0:
+                log("ALERT", f"partner: queue short {need7 / 1e7:,.2f} USDC and no units held")
+                return
+            log("INFO", f"partner: queue short {need7 / 1e7:,.7f} USDC, redeem {units / 1e6:,.6f} units")
+            if self.dry:
+                log("INFO", "partner: DRY-RUN, nothing sent")
+                return
+            r = {"units": units, "expiry": int(time.time()) + 3600, "salt": "0x" + secrets.token_hex(32),
+                 "ausd": None, "usdc": None, "burnTx": None, "received": False}
+            st["redeem"] = r
+        if self.dry:
+            log("INFO", f"partner: DRY-RUN, redemption in progress {r}")
+            return
+        if r["ausd"] is None:
+            status, signed = self.post(ASK, r, p["masterVault"], r["units"])
+            if status == POSTED:
+                r["ausd"], _ = self.match(ASK, r, signed)
+            elif status == FILLED:
+                raise RuntimeError(f"ask {r['hash'][:10]} filled but proceeds unknown: set them in the state")
+            log("INFO", f"partner: sold {r['units'] / 1e6:,.6f} units for {r['ausd'] / 1e6:,.6f} AUSD")
+        if r["usdc"] is None:
+            r["usdc"] = self.swap(p["asset"], self.usdc, r["ausd"])
+            log("INFO", f"partner: swapped to {r['usdc'] / 1e6:,.6f} USDC")
+        if r["burnTx"] is None:
+            fees = get(f"{IRIS[self.net]}/v2/burn/USDC/fees/0/{STELLAR_DOMAIN}")
+            bps = next(f["minimumFee"] for f in fees if f["finalityThreshold"] == 1000)
+            max_fee = r["usdc"] * bps // 10_000 + 1
+            dest = contract_bytes32(self.adapter)
+            self.send(self.usdc, "approve(address,uint256)", TOKEN_MESSENGER[self.net], r["usdc"])
+            tx = self.send(TOKEN_MESSENGER[self.net],
+                           "depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)",
+                           r["usdc"], STELLAR_DOMAIN, dest, self.usdc, dest, max_fee, 1000)
+            r["burnTx"] = tx["transactionHash"]
+        if not r["received"]:
+            m = None
+            for _ in range(40):  # fast finality: seconds to a few minutes
+                msgs = get(f"{IRIS[self.net]}/v2/messages/0?transactionHash={r['burnTx']}").get("messages", [])
+                if msgs and msgs[0].get("status") == "complete" and msgs[0].get("attestation", "").startswith("0x"):
+                    m = msgs[0]
+                    break
+                time.sleep(15)
+            if m is None:
+                log("INFO", f"partner: burn {r['burnTx'][:10]} waiting for Circle's attestation; next run")
+                return
+            args = ("--units", r["units"], "--message", m["message"][2:], "--attestation", m["attestation"][2:])
+            self.stellar("receive_redemption", *args, send=False)
+            self.stellar("receive_redemption", *args)
+            r["received"] = True
+            log("INFO", f"partner: redemption received, {r['units'] / 1e6:,.6f} units for "
+                        f"{r['usdc'] / 1e6:,.6f} USDC burned")
+        st.setdefault("done", []).append(st.pop("redeem"))
+        st["done"] = st["done"][-100:]
 
 
 def main():
@@ -222,21 +377,28 @@ def main():
         return 1
     key = os.environ.get("PARTNER_OPERATOR_KEY")
     if not key and not a.dry_run:
-        log("ALERT", "PARTNER_OPERATOR_KEY not set; nothing subscribed")
+        log("ALERT", "PARTNER_OPERATOR_KEY not set; nothing sent")
         return 1
     st = {}
     if a.state and os.path.exists(a.state):
         st = json.load(open(a.state))
     c = Cycle(d, key, a.dry_run)
+    failed = 0
     try:
         c.preflight()
-        return c.subscribe(st)
     except RuntimeError as e:
         log("ALERT", f"partner: {e}")
         return 1
-    finally:
-        if a.state and not a.dry_run:
-            json.dump(st, open(a.state, "w"), indent=1)
+    for leg in (c.redeem, c.subscribe):  # exits first: the queue is waiting on them
+        try:
+            leg(st)
+        except RuntimeError as e:
+            failed = 1
+            log("ALERT", f"partner/{leg.__name__}: {e}")
+        finally:
+            if a.state and not a.dry_run:
+                json.dump(st, open(a.state, "w"), indent=1)
+    return failed
 
 
 if __name__ == "__main__":
