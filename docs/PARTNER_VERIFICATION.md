@@ -116,10 +116,34 @@ OpenZeppelin (2026-08-03 to 08-27, commit `d404cf1`, fixes merged at `d5b2750`):
 | yAudit 2.6.3: deal-vault principal sold before the NAV reset | operational (matching suspended) | none directly (MasterVault NAV comes from the fund admin) |
 | OpenZeppelin L-04, yAudit 2.7.3: public `swap` on the Agora helper | residual swept after each swap; access unchanged | never send tokens to the helper |
 
+## 6. Dedicated testnet set and mainnet pool (2026-12-17)
+
+The partner redeployed a dedicated set on Sepolia for Agama (§4, answers 3 and 8). Read on-chain before use:
+
+| Role | Address | State read |
+| --- | --- | --- |
+| Master Vault (fund share staging, 6 dp) | `0x4a46Fb6B731cACc4bBBc383fD5c052254B1b8E60` | asset = mock AUSD; seeded 250,001 AUSD, `convertToAssets(1e6)` = 1e6 |
+| Matching Engine | `0xe669F9FC5BAa8ba9B29fabf904109C6B9EF18fbd` | Agama account holds OPERATOR and STRATEGIC, is whitelisted; AUSD accepted; fees 10 bps static, 10% spread |
+| Oracle | `0x7FE3116e0e76C16133FF0851B921F29859618BF8` | Agama account holds OPERATOR; `WEEK_DURATION` = 300 s |
+| KYC | `0x5749E04275DD9328B8D8B176185eC59Cbd2D8084` | Agama account holds 1 credential; `Registry.isKYC` = 1 |
+| Registry | `0x258535Ab8126CAf05044b60C76745b2229fC0667` | not paused, no emergency |
+| Funding Vault | `0xA2C52DB31d08736dD5a8eD25964a20082d5BB003` | |
+| Mock AUSD (6 dp, mint open) | `0xB3679dfE5e7F096A9822d2a460E8Fc3D14e4080E` | the partner's own mock, Agama may mint any amount |
+| Deal vaults (active, open, bookbuild) | `0x1a6131b7…8060`, `0x176aC6ac…A731`, `0x8899c42F…4052` | not used by the adapter |
+| Owner | `0xf6d3C9Ed2115A5197F96f6189F6D63B51022Fe16` | the partner |
+
+The deployments now point `partner` at this set (`dedicatedSet: true`), and `scripts/partner_cycle.py` runs the
+subscription leg on it (RUNBOOK, sweep). First live cycle, 2026-12-17: 830.289557 AUSD BID, `matchOrders`
+`0x635771df…05c6`, 830.289557 shares, `confirm_subscription` booked them; `in_transit` back to 0, share price
+1.0000000.
+
+**Mainnet AUSD/USDC pool** given by the partner: `0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d`. On-chain it is a
+Uniswap V3 pool (factory `0x1F98431c…F984`) of AUSD `0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a` / USDC, `fee()` =
+**100, i.e. 0.01%** (the partner wrote 0.1%), tick −3 (AUSD ≈ 0.9997 USDC). The loss budget assumed ~2.5 bps per
+swap each way; at 1 bp of fee plus price impact it holds.
+
 ## Open points
 
-- Get the dedicated deployment's address book once the partner redeploys (§4, answers 3 and 8), and the AUSD/USDC pool
-  address and fee tier.
 - Ask the partner for their official Sepolia address book (the one above was reconstructed from the Registry) and which
   source commit Sepolia runs.
 - Port `The partner.t.sol` to the Sepolia deployment once the Agama Safe is KYC'd.

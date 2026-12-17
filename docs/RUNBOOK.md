@@ -335,9 +335,22 @@ operator's burns through Horizon and Circle Iris and sends
 `receiveMessage(message, attestation)` from a dedicated relayer
 (`SEPOLIA_RELAYER_KEY`, no role, a little ETH; the burns name no destination
 caller and always mint to `partnerBridge.recipient`, and a message to another
-recipient is refused). It also reports whether Agama's account holds partner KYC:
-until it does, the BID order and `confirm_subscription` stay manual and the
-USDC waits on the Agama account. With a 0% reserve floor nearly all USDC leaves the vault:
+recipient is refused). It also reports whether Agama's account holds partner KYC.
+
+On testnet the subscription leg is automated too: `scripts/partner_cycle.py` runs
+on the partner's dedicated Sepolia set (`partner.dedicatedSet`), where Agama's
+account is KYC'd and holds the matching engine's OPERATOR and STRATEGIC roles and
+the oracle's OPERATOR role. For the adapter's `in_transit` it pays the same amount
+of the partner's mock AUSD (no USDC/AUSD pool on Sepolia; the CCTP USDC stays on
+the account), posts a funded BID at NAV, republishes the unchanged fund-admin NAV
+if the oracle week has none, settles it with `matchOrders(bid, none)`, puts the
+window back to PRE_WINDOW and books the shares from the `OrderFilled` event with
+`confirm_subscription`. A state file makes it resumable: a run that stops after
+`postOrder` settles that order instead of posting a second one. It needs
+`PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the secret the CI
+step is skipped and the leg stays manual. It refuses to run on mainnet, where the
+window, the matching and the NAV belong to the partner and the AUSD comes from the
+Uniswap V3 AUSD/USDC pool. With a 0% reserve floor nearly all USDC leaves the vault:
 exits go through the queue or the Soroswap pool.
 
 ### Ethereum side: the partner orders

@@ -30,7 +30,6 @@ HORIZON = {"testnet": "https://horizon-testnet.stellar.org", "mainnet": "https:/
 USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
             "mainnet": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"}
 STELLAR_DOMAIN = 27
-PARTNER_KYC = {"testnet": "0x8Dc74A57d63Ab702F532518Cd4033Dbcee52D639"}
 
 
 def log(level, msg):
@@ -136,8 +135,8 @@ def main():
 
     bal = int(cast("call", USDC_ETH[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
     log("ALERT" if failed else "INFO", f"cctp: {relayed} relayed, {failed} failed, {pending} awaiting attestation; Agama account holds {bal / 1e6:,.2f} USDC")
-    if net in PARTNER_KYC:
-        kyc = int(cast("call", PARTNER_KYC[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
+    if d["partner"].get("kyc"):
+        kyc = int(cast("call", d["partner"]["kyc"], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
         if kyc:
             log("INFO", "partner: Agama's account holds partner KYC; orders can be posted")
         else:
