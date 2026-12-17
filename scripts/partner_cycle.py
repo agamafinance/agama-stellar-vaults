@@ -77,10 +77,23 @@ class Cycle:
         return run("cast", "call", to, sig, *map(str, args), "--rpc-url", self.rpc).split()[0]
 
     def send(self, to, sig, *args):
-        if self.nonce is None:
-            self.nonce = int(run("cast", "nonce", self.me, "--block", "pending", "--rpc-url", self.rpc))
-        tx = json.loads(run("cast", "send", to, sig, *map(str, args), "--rpc-url", self.rpc,
-                            "--private-key", self.key, "--nonce", str(self.nonce), "--json"))
+        # A load-balanced RPC can estimate gas or hand out a nonce from a node a block behind (the window
+        # change just sent is not seen yet): retry a few times, re-reading the nonce on nonce errors.
+        for attempt in range(6):
+            if self.nonce is None:
+                self.nonce = int(run("cast", "nonce", self.me, "--block", "pending", "--rpc-url", self.rpc))
+            try:
+                tx = json.loads(run("cast", "send", to, sig, *map(str, args), "--rpc-url", self.rpc,
+                                    "--private-key", self.key, "--nonce", str(self.nonce), "--json"))
+                break
+            except RuntimeError as e:
+                msg = str(e)
+                if attempt == 5 or not any(k in msg for k in ("estimate gas", "nonce", "underpriced")):
+                    raise
+                if "estimate gas" not in msg:
+                    self.nonce = None
+                log("WARN", f"eth: {sig.split('(')[0]} retry {attempt + 1}: {msg[-120:]}")
+                time.sleep(4)
         self.nonce += 1
         if tx.get("status") not in ("0x1", 1, "1"):
             raise RuntimeError(f"{sig.split('(')[0]} reverted: {tx.get('transactionHash')}")
