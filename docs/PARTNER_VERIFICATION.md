@@ -135,7 +135,14 @@ The partner redeployed a dedicated set on Sepolia for Agama (§4, answers 3 and 
 The deployments now point `partner` at this set (`dedicatedSet: true`), and `scripts/partner_cycle.py` runs the
 subscription leg on it (RUNBOOK, sweep). First live cycle, 2026-12-17: 830.289557 AUSD BID, `matchOrders`
 `0x635771df…05c6`, 830.289557 shares, `confirm_subscription` booked them; `in_transit` back to 0, share price
-1.0000000.
+1.0000000. A second cycle after the app e2e (93/93) booked 50.0051 more: 880.294657 units = vault `total_assets`.
+
+Return leg, same day: ASK of 100 shares at NAV, `matchOrders(none, ask)` `0x2e4b33e7…1d36`, 100 AUSD back; then
+100 USDC burned on Sepolia with `depositForBurn` to domain 27, the adapter as `mintRecipient` and `destinationCaller`
+(`0x9b79f0fa…95c8`, standard finality, ~25 min to attestation), and `receive_redemption --units 100000000` on
+Stellar (`671ffaf4…4c1d`): 1,000,000,000 stroops minted to the adapter, `booked: true`, units 880.294657 →
+780.294657, `total_assets` unchanged at 880.294657. The ASK and the burn were run by hand; only the subscription
+leg is scheduled.
 
 **Mainnet AUSD/USDC pool** given by the partner: `0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d`. On-chain it is a
 Uniswap V3 pool (factory `0x1F98431c…F984`) of AUSD `0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a` / USDC, `fee()` =
