@@ -153,6 +153,18 @@ adapter (`0xdfc44868…9b84`, attested in ~40 s), `receive_redemption`; the keep
 queue, and the holder claimed 667.2877972 USDC. Cost of the round trip: ~0.18 USDC (two swaps and the CCTP fast fee),
 1.5 bps of the vault, inside the loss budget.
 
+Second round trip, same day, run entirely by the `keeper` GitHub workflow (`workflow_dispatch`, `dry_run=false`), nothing
+by hand on Ethereum. After the app e2e (93/93), a 200 USDC deposit: one run (50101091111) swept and dispatched it, relayed
+the burn on Sepolia (`0xf91ebdab…3daf`), swapped 251.005083 USDC (with the e2e's 50.005 in transit) for 250.966702 AUSD
+(`0x545e3f7f…5ae2`), matched the BID (`0xfeb9d375…0907`) and booked 250.716497 units. Then a full exit of 606.8156692
+agUSD: one run (50102056532) sold 607.899171 units for 608.505828 AUSD (`0x0aa85d44…cf9e`), swapped them to 608.450018
+USDC (`0xc2b5bf4d…eda3`), burned them fast to the adapter (`0xcf09619e…fc01`, attested in ~40 s), `receive_redemption`,
+and its second keeper pass deallocated 606.62 USDC and paid the queue; the holder claimed 606.6223027 USDC (preview
+606.6851344). After it, the Master Vault shares of Agama's account (250,509.125567) = the 250,000 seed + the adapter's
+509.125567 units. The weekly loss budget is 10 bps of the position: with ~509 USDC left in the fund, 72% of this
+week's 0.51 USDC was used, so another round trip above ~1,000 USDC this week would revert `LossBudgetExceeded` until
+the window resets (testnet only; the owner can raise `loss_budget_bps` up to 1%).
+
 **Mainnet AUSD/USDC pool** given by the partner: `0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d`. On-chain it is a
 Uniswap V3 pool (factory `0x1F98431c…F984`) of AUSD `0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a` / USDC, `fee()` =
 **100, i.e. 0.01%** (the partner wrote 0.1%), tick −3 (AUSD ≈ 0.9997 USDC). The loss budget assumed ~2.5 bps per
