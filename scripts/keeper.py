@@ -25,7 +25,9 @@ Each round:
    same value (a stale or lying node cannot roll the price back or halt the
    feed with one read); the keeper alerts meanwhile. The relay timestamp is
    min(block timestamp, now - 5 s).
-2. Queue: if redemptions are pending, simulates `process_redeems` and sends
+2. Unwind (with --curator): while redemptions are pending, deallocates the
+   adapter's withdrawable USDC to the vault, up to the queue's shortfall.
+   Queue: if redemptions are pending, simulates `process_redeems` and sends
    it when at least one request can be processed; alerts when the queue has
    waited on liquidity for more than `--stall-rounds` rounds.
 3. Health: valuation, halted feed, price age against the adapter's max_age,
@@ -418,6 +420,25 @@ class Keeper:
         n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20))
         self.log("INFO", f"queue: processed {n} requests")
 
+    def unwind(self):
+        """Exits first: while the queue waits, the curator brings the adapter's
+        withdrawable USDC (CCTP redemptions received) back to the vault, up to
+        what the queue is short of, so `queue` can pay it in the same round."""
+        if not self.curator or int(self.view(self.c["vault"], "pending_shares")) == 0:
+            return
+        a = self.c["privateCreditAdapter"]
+        deployed = int(self.view(self.c["allocationEngine"], "total_value"))
+        short = int(self.view(self.c["vault"], "queue_shortfall_given", "--deployed", deployed))
+        amount = min(short, int(self.view(a, "available")))
+        if amount <= 0:
+            self.log("INFO", f"unwind: queue short {short / ONE:.2f} USDC, nothing withdrawable on the adapter")
+            return
+        if self.dry:
+            self.log("INFO", f"unwind: DRY-RUN would deallocate {amount / ONE:.2f} USDC")
+            return
+        self.call(self.curator, self.c["allocationEngine"], "deallocate", "--adapter", a, "--amount", amount)
+        self.log("INFO", f"unwind: deallocated {amount / ONE:.2f} USDC for the queue")
+
     def sweep(self):
         if not (self.curator and self.operator):
             return
@@ -562,7 +583,7 @@ class Keeper:
 
     def round(self):
         self.s["round"] += 1
-        for step in (self.partner, self.queue, self.sweep, self.health, self.ttl):
+        for step in (self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl):
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step

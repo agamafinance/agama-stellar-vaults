@@ -29,7 +29,7 @@ concurrency:
 jobs:
   round:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       # the deployed contracts' branch: repository variable KEEPER_REF
       # (audit/hardening until it is merged), else the default branch
@@ -121,6 +121,16 @@ jobs:
           python3 scripts/partner_cycle.py "${args[@]}" | tee cycle.log
           if grep -q "ALERT" cycle.log; then
             grep "ALERT" cycle.log | sed 's/^/::warning::/'
+          fi
+      - name: Pay the queue (after a redemption came back)
+        if: always() && hashFiles('cycle.log') != ''
+        shell: bash
+        run: |
+          grep -q "partner: redemption received" cycle.log || { echo "no redemption received, skipped"; exit 0; }
+          python3 scripts/keeper.py --deployment deployments/testnet-app.json --once --state keeper-state.json \
+            --allow-stale-nav --curator agv-curator --operator agv-operator --sweep-min 1 | tee keeper2.log
+          if grep -q "ALERT" keeper2.log; then
+            grep "ALERT" keeper2.log | sed 's/^/::warning::/'
           fi
       - name: Save round state
         # a dry run sends nothing, so its state is not kept
