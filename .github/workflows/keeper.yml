@@ -64,6 +64,7 @@ jobs:
           path: |
             keeper-state.json
             relay-state.json
+            cycle-state.json
           key: keeper-state-${{ github.run_id }}
           restore-keys: keeper-state-
       - name: Keeper round
@@ -105,6 +106,22 @@ jobs:
           if grep -q "ALERT" relay.log; then
             grep "ALERT" relay.log | sed 's/^/::warning::/'
           fi
+      - name: Partner subscription (testnet dedicated set)
+        if: always()
+        shell: bash
+        env:
+          PARTNER_OPERATOR_KEY: ${{ secrets.PARTNER_OPERATOR_KEY }}
+        run: |
+          [ -n "$PARTNER_OPERATOR_KEY" ] || { echo "no partner operator key, skipped"; exit 0; }
+          [ -f "$HOME/.config/stellar/identity/agv-operator.toml" ] || { echo "no operator identity, skipped"; exit 0; }
+          args=(--deployment deployments/testnet-app.json --state cycle-state.json)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/partner_cycle.py "${args[@]}" | tee cycle.log
+          if grep -q "ALERT" cycle.log; then
+            grep "ALERT" cycle.log | sed 's/^/::warning::/'
+          fi
       - name: Save round state
         # a dry run sends nothing, so its state is not kept
         if: always() && hashFiles('keeper-state.json') != '' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
@@ -113,4 +130,5 @@ jobs:
           path: |
             keeper-state.json
             relay-state.json
+            cycle-state.json
           key: keeper-state-${{ github.run_id }}
