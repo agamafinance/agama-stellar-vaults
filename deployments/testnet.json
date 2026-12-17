@@ -25,8 +25,14 @@
     ],
     "minRpcs": 3,
     "confirmations": 3,
-    "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
-    "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0",
-    "feedSymbol": "TKUSD"
+    "masterVault": "0x4a46Fb6B731cACc4bBBc383fD5c052254B1b8E60",
+    "oracle": "0x7FE3116e0e76C16133FF0851B921F29859618BF8",
+    "feedSymbol": "TKUSD",
+    "dedicatedSet": true,
+    "matchingEngine": "0xe669F9FC5BAa8ba9B29fabf904109C6B9EF18fbd",
+    "registry": "0x258535Ab8126CAf05044b60C76745b2229fC0667",
+    "kyc": "0x5749E04275DD9328B8D8B176185eC59Cbd2D8084",
+    "fundingVault": "0xA2C52DB31d08736dD5a8eD25964a20082d5BB003",
+    "asset": "0xB3679dfE5e7F096A9822d2a460E8Fc3D14e4080E"
   }
 }
