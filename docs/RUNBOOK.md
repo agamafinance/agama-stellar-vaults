@@ -337,20 +337,35 @@ operator's burns through Horizon and Circle Iris and sends
 caller and always mint to `partnerBridge.recipient`, and a message to another
 recipient is refused). It also reports whether Agama's account holds partner KYC.
 
-On testnet the subscription leg is automated too: `scripts/partner_cycle.py` runs
-on the partner's dedicated Sepolia set (`partner.dedicatedSet`), where Agama's
-account is KYC'd and holds the matching engine's OPERATOR and STRATEGIC roles and
-the oracle's OPERATOR role. For the adapter's `in_transit` it pays the same amount
-of the partner's mock AUSD (no USDC/AUSD pool on Sepolia; the CCTP USDC stays on
-the account), posts a funded BID at NAV, republishes the unchanged fund-admin NAV
-if the oracle week has none, settles it with `matchOrders(bid, none)`, puts the
-window back to PRE_WINDOW and books the shares from the `OrderFilled` event with
-`confirm_subscription`. A state file makes it resumable: a run that stops after
-`postOrder` settles that order instead of posting a second one. It needs
-`PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the secret the CI
-step is skipped and the leg stays manual. It refuses to run on mainnet, where the
-window, the matching and the NAV belong to the partner and the AUSD comes from the
-Uniswap V3 AUSD/USDC pool. With a 0% reserve floor nearly all USDC leaves the vault:
+On testnet both Ethereum legs are automated by `scripts/partner_cycle.py`, on the
+partner's dedicated Sepolia set (`partner.dedicatedSet`), where Agama's account is
+KYC'd and holds the matching engine's OPERATOR and STRATEGIC roles and the oracle's
+OPERATOR role. USDC <-> AUSD goes through a Uniswap V3 pool (`partner.swap`: on
+Sepolia a USDC / mock AUSD pool, fee 100, that Agama seeded with 20,000 of each)
+with a minimum output 10 bps under 1:1.
+
+- **Subscription** (adapter `in_transit` > 0 and the USDC has landed): swap USDC to
+  AUSD, funded BID at NAV, fresh NAV if the oracle week has none, `matchOrders(bid,
+  none)`, back to PRE_WINDOW, `confirm_subscription` with the shares from
+  `OrderFilled`.
+- **Redemption** (the vault queue is short of more than the adapter's withdrawable
+  USDC): sells the units covering the shortfall plus 30 bps, funded ASK at NAV,
+  `matchOrders(none, ask)`, swap AUSD to USDC, `depositForBurn` to domain 27 with the
+  adapter as `mintRecipient` and `destinationCaller` (fast finality, ~1 bp fee,
+  attested in about a minute), `receive_redemption`. The keeper's `unwind` step then
+  deallocates the adapter's withdrawable USDC up to the shortfall and `queue` pays
+  the requests; the workflow runs that keeper pass right after a redemption comes
+  back.
+
+Each leg is a state machine in `cycle-state.json`: a run that stops half way
+resumes at the step it reached (posted order, swap done, burn sent) and never pays
+twice. It needs `PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the
+secret the CI step is skipped. It refuses to run on mainnet, where the window, the
+matching and the NAV belong to the partner. Costs: about 1 bp per swap and 1 bp of
+CCTP fast fee on exits, shared by all holders and bounded by the loss budget; NAV
+gains are released over the feed's `unlock_secs` (7 days), so a round trip can
+leave the share price a little under 1 for about a day on testnet, where the fund
+earns nothing unless a NAV is published. With a 0% reserve floor nearly all USDC leaves the vault:
 exits go through the queue or the Soroswap pool.
 
 ### Ethereum side: the partner orders

@@ -144,6 +144,15 @@ Stellar (`671ffaf4…4c1d`): 1,000,000,000 stroops minted to the adapter, `booke
 780.294657, `total_assets` unchanged at 880.294657. The ASK and the burn were run by hand; only the subscription
 leg is scheduled.
 
+**Sepolia USDC / mock AUSD pool**, created by Agama to run the swap the mainnet path needs:
+`0x701070BFc2e2373608F8f3052beD002D3F285674` (Uniswap V3, fee 100, price 1:1 at creation, 20,000 USDC + 20,000 AUSD
+in ticks −50..50). First automated round trip, 2026-12-17: a 300 USDC deposit went out, 400 USDC swapped for
+399.940030 AUSD (`0x221ef460…b72f`) and booked as 399.940030 units; a full exit of 667.391231 agUSD made the cycle sell
+669.359393 units (`0x13a6f556…be63`), swap them to 669.303369 USDC (`0x7823cc6a…d89c`), burn them fast to the
+adapter (`0xdfc44868…9b84`, attested in ~40 s), `receive_redemption`; the keeper deallocated 667.29 USDC, paid the
+queue, and the holder claimed 667.2877972 USDC. Cost of the round trip: ~0.18 USDC (two swaps and the CCTP fast fee),
+1.5 bps of the vault, inside the loss budget.
+
 **Mainnet AUSD/USDC pool** given by the partner: `0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d`. On-chain it is a
 Uniswap V3 pool (factory `0x1F98431c…F984`) of AUSD `0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a` / USDC, `fee()` =
 **100, i.e. 0.01%** (the partner wrote 0.1%), tick −3 (AUSD ≈ 0.9997 USDC). The loss budget assumed ~2.5 bps per
