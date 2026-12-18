@@ -1,0 +1,101 @@
+# Governance and emergency stops (Stellar)
+
+Who can change what on the Stellar contracts, who can stop them, and how a stop is undone. The Ethereum side (the
+treasury Safe and the bot's Zodiac Roles policy) is in [TREASURY.md](TREASURY.md).
+
+## Owner: a native multisig account
+
+Every contract (vault, engine, oracle, both adapters) is owned by one classic Stellar account whose master key is
+disabled and whose low, medium and high thresholds need 2 of its 3 signers. Soroban checks the owner's
+`require_auth` against the transaction's signatures when the owner is the transaction source, so an owner call is a
+transaction built for that account, then signed by two signers.
+
+```sh
+# once: three signers of weight 1, every threshold 2, master key weight 0
+python3 scripts/stellar_ms.py setup --account agv-owner --signers agv-ms1,agv-ms2,agv-ms3 --threshold 2
+# an owner call, signed by any two of them
+python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 --id $ENGINE -- \
+  set_adapter_cap --adapter $ETHERFUSE --cap_bps 2000
+```
+
+On mainnet the signers are hardware wallets: `invoke --build-only` prints the simulated, unsigned XDR, each signer
+signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them sends it.
+
+`scripts/redeploy-app.py` deploys with a plain key, wires everything, then hands every contract to the multisig in
+two steps: the deployer calls `transfer_ownership`, the multisig calls `accept_ownership`. The deployer keeps no
+role.
+
+## Guardian: can stop, cannot resume
+
+A hot key held by monitoring (the keeper). Set by the owner on three contracts:
+
+| Contract | Guardian call | Effect | Undone by (owner only) |
+| --- | --- | --- | --- |
+| oracle | `halt(guardian, asset)` | the feed returns no price: the vault cannot value the adapter, deposits and exits stop, claims still pay | `force_price` |
+| engine | `guardian_pause(guardian)` | `allocate` stops; `deallocate` keeps working, so capital can always come back | `unpause` |
+| vault | `guardian_pause(guardian)` | deposits, queue requests and processing stop; claims and agUSD transfers work | `unpause` |
+
+All three are idempotent, so a repeated alarm never fails. A leaked guardian key can stop the system, never move or
+price anything. `set_guardian(None)` removes it.
+
+## Split between adapters
+
+The engine caps each adapter at a share of total assets (`cap_bps`). Deployed: the private-credit adapter at 100%,
+the Etherfuse Stablebond adapter at 0%, reserve floor 0. Only the owner changes a cap:
+
+```sh
+python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 --id $ENGINE -- \
+  set_adapter_cap --adapter $ETHERFUSE --cap_bps 2000     # 80/20
+```
+
+Lowering a cap blocks new money; what the adapter holds still comes back (`deallocate`). Before raising the
+Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter needs no price, a funded one does.
+
+## Price bound
+
+The fund share's NAV steps once a week by roughly APY/52 (8 to 12% a year: 15 to 23 bps). The oracle checks every
+push against the price at the start of the current window and of the previous one; a push past `max_deviation_bps`
+of either halts the feed. Deployed: two-day windows (`resolution` 172800, fixed at construction) and 30 bps.
+
+| Windows, bound | Honest weekly steps | A stolen reporter key, in a week |
+| --- | --- | --- |
+| 1 day, 50 bps (before) | pass | ~2.0% |
+| 2 days, 30 bps (deployed) | pass up to ~15% a year, even two steps 5 days apart | ~0.6% |
+| 7 days, 30 bps | halt every other week (two steps against the previous window = ~46 bps) | 0.3% |
+
+Rises are also released into the share price over 7 days (`unlock_secs`), falls at once.
+
+## Reconciliation: Safe against adapter
+
+Each keeper round reads the Safe's fund shares on Ethereum (same RPC quorum, pinned block as the price relay) and the
+adapter's `units`, less a redemption in flight (sold on Ethereum, not yet received on Stellar, from the cycle state).
+If the adapter claims more than 2% above what the Safe holds for two rounds in a row, the guardian halts the fund
+share feed and pauses the engine and the vault. A surplus on the Safe only warns: the adapter then undervalues and
+nobody gains.
+
+```sh
+python3 scripts/keeper.py --deployment deployments/testnet-app.json --guardian agv-guardian \
+  [--recon-bps 200] [--recon-rounds 2] [--cycle-state cycle-state.json]
+```
+
+## After a Stellar redeploy
+
+A new adapter has a new contract id. The bot's Roles policy only burns USDC to the adapter it names, so two Safe
+owners re-point it ([`SetBurnTarget.s.sol`](../evm/script/SetBurnTarget.s.sol), the call is
+`TreasuryPolicy.burnScopeCall`). Until then, redemptions stop at the burn with "refused by the Roles policy
+(parameter not allowed)".
+
+## Testnet drill, 2026-12-18
+
+On the redeployed testnet system (owner `GDCN4IDO…M6SM`, guardian `GBMQNIWI…UDPQ`):
+
+1. Deposit leg through the GitHub keeper: 800 USDC to the Safe, 799.198449 units booked; reconciliation Safe =
+   adapter = 799.198449.
+2. The keeper, pointed at an Ethereum address holding no shares, alerted on round 1 and froze on round 2: feed
+   halted, engine and vault paused, a deposit refused with `EnforcedPause` (1000).
+3. The guardian's `unpause` needs the owner; one multisig signature is refused by the network (`TxBadAuth`); two
+   signatures re-priced the feed at the partner's NAV and unpaused the engine and the vault.
+4. The multisig moved Etherfuse to 20% and back to 0%; the curator alone cannot.
+5. Exit leg: 300 agUSD queued, the burn to the new adapter refused by Roles until two Safe owners re-pointed it
+   (`0x9b05b3b8…3860`), then 300.598517 units sold, burned, received, queue paid, 299.9720689 USDC claimed. The
+   reconciliation counted the units in flight and stayed clean.

@@ -71,7 +71,9 @@ not yet minted on Ethereum + USDC on the Safe not yet subscribed = `in_transit`;
 
 **Detection.** Oracle event `FeedHalted{asset, last, reported, timestamp}`; `is_halted` = `true`; keeper
 `ALERT fund share: ... moved past the bound; feed halted, vault frozen` (or `feed is halted` on `#4009`). The bound is
-`max_deviation_bps` (50 deployed) against the current and the previous `resolution` window anchor (1 day).
+`max_deviation_bps` (30 deployed) against the current and the previous `resolution` window anchor (2 days).
+The guardian can also halt the feed (event `FeedHaltedByGuardian`): the keeper does it when the Safe's fund shares
+fall short of the adapter's `units` ([GOVERNANCE.md](GOVERNANCE.md)); check that gap before `force_price`.
 
 **Effect.** `lastprice`, `price`, `prices`, `unlocked_price` return `None`. Whenever the adapter holds `units`,
 its `total_value` fails with `NoPrice` (6005), so `total_assets` fails and deposit, mint, withdraw, redeem,
@@ -422,10 +424,11 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 
 | Key | Worst case | Rotate (owner multisig unless stated) |
 | --- | --- | --- |
-| Reporter | Push the FSHARE price up to 50 bps from both window anchors per day (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
+| Reporter | Push the FSHARE price up to 30 bps from both window anchors (two-day windows: ~0.6% a week at most) (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
 | Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
 | Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0% today): fewer instant exits, no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
 | Ethereum operator (Safe signer or keeper EOA) | Post the partner orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask the partner not to match them meanwhile. |
+| Guardian | Halt the feed, pause the engine and the vault (a freeze, no theft). | `set_guardian --guardian <NEW_G>` on `$VAULT`, `$ENGINE`, `$ORACLE`; then resume (`force_price`, `unpause`). |
 | Owner | Everything: `set_engine` (after pausing) or `register_adapter` to a hostile contract, `set_bridge` to another recipient, `set_operator` + `set_bridge` None, `force_price`, `write_off_transit`, `set_limits` (`max_age` capped at 15 days, `MAX_PRICE_AGE`), `transfer_ownership` to itself. No on-chain recovery once the attacker controls the owner. | See below. |
 
 **Owner rotation.** The owner is a Stellar multisig account; a stolen signer below the threshold is removed at
@@ -484,7 +487,8 @@ likewise `Count`, `Anchor`, `PrevAnchor`, `Feed`, `Unlock`, `Halted` with the as
 
 ## 10. Pausing and unpausing
 
-Only the vault and the engine can be paused (owner). The oracle and the adapter have no pause.
+Only the vault and the engine can be paused: by the owner, or by the guardian (`guardian_pause --guardian $GUARDIAN`,
+idempotent), which can never unpause. The guardian can also `halt` an oracle feed. The adapters have no pause.
 
 ```sh
 stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT  -- pause --caller $OWNER | msig
@@ -534,7 +538,7 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 **New system** (`scripts/redeploy-app.py`):
 
 1. Deploy and wire vault, engine, oracle and adapter as `scripts/deploy-testnet.sh` does (with the production
-   network, multisig owner and dedicated role accounts): `set_reporter`, `add_feed` (50 bps, 604800 s),
+   network, multisig owner and dedicated role accounts): `set_reporter`, `add_feed` (30 bps, 604800 s; oracle `resolution` 172800),
    adapter config (`max_age` 1209600, `max_slippage_bps` 100), `set_bridge`, `set_transmitter`, `set_engine`,
    `set_cancel_delay`, `register_adapter`, `set_reserve_floor`.
 2. Owner opens the feed: `force_price` at `convertToAssets(1e6)` × 10 (a reporter cannot open a feed, `NoAnchor`

@@ -135,8 +135,8 @@ Every entry point was measured against mainnet's per-transaction limits (protoco
 - **Storage TTL** (low): reads never extend an instance's TTL. Deposits and exits now extend the vault's
   instance, and the keeper extends every contract instance daily.
 
-Scope: Agama allocates 100% to fund share. The Etherfuse Stablebond adapter and the CETES feed were removed;
-the engine keeps its multi-adapter interface (caps, up to 10 adapters) for future strategies.
+Scope: Agama allocates 100% to fund share. The Etherfuse Stablebond adapter was removed here and restored on
+2026-12-18 at a 0% cap (for Stellar-side partners; only the multisig owner raises it), see [GOVERNANCE.md](GOVERNANCE.md).
 
 ## Sixth pass (known-vulnerability sweep, STRIDE rewrite)
 
@@ -153,7 +153,8 @@ scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed
 - **Relay hides a stale NAV** (medium, keeper): the oracle timestamp is the relay's, so `max_age` could not see a
   The partner NAV that stopped updating. The keeper now reads the partner's NAV log and stops relaying past 14 days.
 - **Loose price bound** (medium, configuration): the FSHARE bound is now 50 bps per one-day window (fund share moves
-  about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts.
+  about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts. Since 2026-12-18: 30 bps
+  per two-day window (~0.6% a week for a thief, against ~2%), see [GOVERNANCE.md](GOVERNANCE.md).
 
 - **CCTP return custody gap** (medium, closed after this pass): USDC coming back from Ethereum was minted to the
   operator's Stellar account (through Circle's forwarder) and pulled in by `settle_redemption`, so the operator

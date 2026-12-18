@@ -23,10 +23,13 @@ flowchart LR
 | Allocation Engine | `contracts/allocation-engine` | OZ `Ownable`, `Pausable` |
 | Oracle | `contracts/oracle` | SEP-40, OZ `Ownable` |
 | Private credit adapter | `adapters/private-credit` | `StrategyAdapter`, reads SEP-40 |
+| Etherfuse Stablebond adapter (0% cap) | `adapters/etherfuse` | `StrategyAdapter`, reads SEP-40 |
 | Shared interfaces | `crates/agama-interfaces` | SEP-40 types, adapter / engine / vault clients |
 
 - How it works: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - Trust model, invariants and open points for the audit: [`docs/SECURITY.md`](docs/SECURITY.md)
+- Owner multisig, guardian, adapter split, price bound and Safe reconciliation: [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md)
+- Ethereum treasury (Safe + Zodiac Roles): [`docs/TREASURY.md`](docs/TREASURY.md)
 
 ## Build and test
 
