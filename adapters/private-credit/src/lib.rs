@@ -591,7 +591,7 @@ fn try_fill(
     // Every deviation from fair is charged, gains included: a fill booked
     // better than fair raises `total_value` for the holders who exit next,
     // so an operator key could otherwise mint value 1% per fill, unbudgeted
-    // (twelfth-pass audit, 2026-12-18).
+    // (fourteenth pass, 2026-12-18).
     let deviation = (usdc - fair).abs();
     if deviation > 0 {
         charge_loss(e, c, deviation, uncounted)?;

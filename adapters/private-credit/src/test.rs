@@ -974,7 +974,7 @@ fn gains_count_against_the_budget() {
 
 #[test]
 fn an_operator_cannot_mint_value_with_generous_fills() {
-    // twelfth pass: 10 subscriptions booking 0.99% more units than paid for
+    // fourteenth pass: 10 subscriptions booking 0.99% more units than paid for
     // used to add ~1% of value, unbudgeted. Now they stop at the week's 0.1%.
     let s = setup();
     big(&s);

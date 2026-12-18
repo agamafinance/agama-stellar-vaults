@@ -308,7 +308,7 @@ fn unlocked_price_is_none_exactly_when_lastprice_is() {
 
 #[test]
 fn restore_price_undoes_a_fake_fall_at_once_on_a_halted_feed_only() {
-    // twelfth pass: a stolen reporter key pushes the price down; force_price
+    // fourteenth pass: a stolen reporter key pushes the price down; force_price
     // would release the way back up over a week, keeping it cheap to buy in.
     let (e, rep, c) = unlocking();
     push(&e, &c, &rep, ONE * 997 / 1000, T0 + 10);
