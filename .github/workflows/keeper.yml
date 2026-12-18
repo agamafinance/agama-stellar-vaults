@@ -18,6 +18,10 @@ on:
         description: "Simulate only, send nothing"
         type: boolean
         default: true
+      fly_stopped:
+        description: "The Fly keeper is stopped (fly scale count 0) and its /data state copied here: required to send"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,14 +35,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # the deployed contracts' branch: repository variable KEEPER_REF
-      # (audit/hardening until it is merged), else the default branch
-      - uses: actions/checkout@v4
+      - name: One keeper at a time
+        # Fly and this workflow share the signers but not the round state: both sending at once could
+        # double a redemption or a subscription. Sending from here needs the Fly machine stopped first.
+        if: ${{ !inputs.dry_run && !inputs.fly_stopped }}
+        run: |
+          echo "::error::stop the Fly keeper first (fly scale count 0 -a agama-keeper-testnet), then rerun with fly_stopped"
+          exit 1
+      # actions pinned by commit; tools before the signers are written to disk
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df  # v2
         with:
-          ref: ${{ vars.KEEPER_REF || github.ref }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: stellar-cli
+          tool: stellar-cli@28.1.0
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf  # v1
       - name: Signers
         env:
           REPORTER: ${{ secrets.AGV_REPORTER_TOML }}
@@ -65,7 +74,7 @@ jobs:
           echo "reporter $(stellar keys address agv-reporter)"
           echo "keeper   $(stellar keys address agv-keeper)"
       - name: Restore round state
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: |
             keeper-state.json
@@ -97,8 +106,6 @@ jobs:
             echo "::warning::keeper raised alerts"
             grep "ALERT" keeper.log | sed 's/^/::warning::/'
           fi
-      - uses: foundry-rs/foundry-toolchain@v1
-        if: always()
       - name: CCTP relay (Ethereum leg)
         # completes the adapter's CCTP burns on Ethereum with a dedicated
         # relayer (SEPOLIA_RELAYER_KEY, no role, a little ETH); skipped without it
@@ -149,7 +156,7 @@ jobs:
       - name: Save round state
         # a dry run sends nothing, so its state is not kept
         if: always() && hashFiles('keeper-state.json') != '' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: |
             keeper-state.json
