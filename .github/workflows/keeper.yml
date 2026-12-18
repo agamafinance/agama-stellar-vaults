@@ -110,9 +110,12 @@ jobs:
         if: always()
         shell: bash
         env:
+          # testnet only: the partner's side of the dedicated set (NAV, matching), played by Agama
           PARTNER_OPERATOR_KEY: ${{ secrets.PARTNER_OPERATOR_KEY }}
+          # the treasury Safe's Roles member: acts on the Safe within the role's scopes, holds nothing
+          TREASURY_BOT_KEY: ${{ secrets.TREASURY_BOT_KEY }}
         run: |
-          [ -n "$PARTNER_OPERATOR_KEY" ] || { echo "no partner operator key, skipped"; exit 0; }
+          [ -n "$PARTNER_OPERATOR_KEY" ] && [ -n "$TREASURY_BOT_KEY" ] || { echo "no partner or bot key, skipped"; exit 0; }
           [ -f "$HOME/.config/stellar/identity/agv-operator.toml" ] || { echo "no operator identity, skipped"; exit 0; }
           args=(--deployment deployments/testnet-app.json --state cycle-state.json)
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
