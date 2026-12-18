@@ -100,13 +100,15 @@ def main():
                 pending += 1
                 log("INFO", f"cctp: {h[:10]} {amount:.2f} USDC waiting for Circle's attestation")
                 break
-            if (body.get("mintRecipient") or "").lower()[-40:] != recipient[-40:]:
-                log("ALERT", f"cctp: {h[:10]} mints to {body.get('mintRecipient')}, not Agama's account; not relayed")
-                st["done"].append(h)
-                break
+            # already received first: a burn made before the recipient changed (e.g. moved to the treasury
+            # Safe) is not an alert once it has landed
             used = int(cast("call", TRANSMITTER[net], "usedNonces(bytes32)(uint256)", m["eventNonce"], "--rpc-url", rpc).split()[0])
             if used:
                 log("INFO", f"cctp: {h[:10]} {amount:.2f} USDC already received on Ethereum")
+                st["done"].append(h)
+                break
+            if (body.get("mintRecipient") or "").lower()[-40:] != recipient[-40:]:
+                log("ALERT", f"cctp: {h[:10]} mints to {body.get('mintRecipient')}, not Agama's account; not relayed")
                 st["done"].append(h)
                 break
             if a.dry_run:
