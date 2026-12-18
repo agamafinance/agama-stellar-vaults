@@ -2,6 +2,9 @@
 #   fly deploy . --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
 app = "agama-keeper-testnet"
 primary_region = "fra"
+# run.sh finishes the step in progress on SIGTERM (an Ethereum receipt, a Circle attestation): give it time
+kill_signal = "SIGTERM"
+kill_timeout = 300
 
 [env]
   INTERVAL = "900"

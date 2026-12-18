@@ -53,10 +53,23 @@ def get(url):
 
 
 def cast(*args):
-    p = subprocess.run(["cast", *args], capture_output=True, text=True)
+    try:
+        p = subprocess.run(["cast", *args], capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"cast {args[0]} timed out after 300 s")
     if p.returncode:
         raise RuntimeError(p.stderr.strip()[-300:])
     return p.stdout.strip()
+
+
+def write_state(path, st):
+    """Atomic: a crash mid-write leaves the previous state, never a truncated file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def main():
@@ -132,7 +145,7 @@ def main():
             relayed += 1
             st["done"].append(h)
             if a.state:
-                json.dump(st, open(a.state, "w"), indent=1)
+                write_state(a.state, st)
     st["done"] = st["done"][-500:]
 
     bal = int(cast("call", USDC_ETH[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
@@ -145,7 +158,7 @@ def main():
             log("WARN", "partner: Agama's account has no partner KYC on this deployment: the BID order and "
                         "confirm_subscription wait for the partner to whitelist it")
     if a.state and not a.dry_run:
-        json.dump(st, open(a.state, "w"), indent=1)
+        write_state(a.state, st)
     return 1 if failed else 0
 
 

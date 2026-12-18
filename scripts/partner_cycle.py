@@ -38,6 +38,7 @@ window, the matching and the NAV belong to the partner: this script refuses to
 run there.
 """
 import argparse, base64, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
+from decimal import Decimal, ROUND_CEILING
 
 NAV_PRICE = 10_000
 ZERO = "0x" + "00" * 20
@@ -58,8 +59,11 @@ ROLES_STATUS = {1: "delegatecall not allowed", 2: "target not allowed", 3: "func
                 17: "allowance exceeded"}
 
 
-def run(*args):
-    p = subprocess.run(list(args), capture_output=True, text=True)
+def run(*args, timeout=300):
+    try:
+        p = subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{args[0]} {args[1] if len(args) > 1 else ''} timed out after {timeout} s")
     if p.returncode:
         err = (p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
         # Zodiac Roles refusal: ConditionViolation(uint8 status, bytes32 info)
@@ -148,26 +152,39 @@ class Cycle:
         self.net = d["network"]
         self.usdc = USDC_ETH[self.net]
         self.nonce = {}
+        self.save = lambda: None  # main() sets it: the state is written after every on-chain step
 
     # ------------------------------------------------------------ plumbing
 
     def call(self, to, sig, *args):
         return run("cast", "call", to, sig, *map(str, args), "--rpc-url", self.rpc).split()[0]
 
-    def send(self, to, sig, *args, via="partner"):
+    def send(self, to, sig, *args, via="partner", rec=None, key=None):
         """Sends as the partner's account, or as the bot through Roles (`via="treasury"`): the call is then
         executed by the Safe, and Roles refuses it unless the role's scopes allow it."""
         if via == "treasury":
             data = run("cast", "calldata", sig, *map(str, args))
             tx = self._send("bot", self.roles, "execTransactionWithRole(address,uint256,bytes,uint8,bytes32,bool)",
-                            to, 0, data, 0, self.role_key, "true")
+                            to, 0, data, 0, self.role_key, "true", rec=rec, key=key)
         else:
-            tx = self._send("partner", to, sig, *args)
+            tx = self._send("partner", to, sig, *args, rec=rec, key=key)
         log("INFO", f"eth: {sig.split('(')[0]}{' (Safe, via Roles)' if via == 'treasury' else ''} "
                     f"{tx['transactionHash']}")
         return tx
 
-    def _send(self, who, to, sig, *args):
+    def receipt(self, h):
+        """Waits for a sent transaction's receipt (a dropped one times out: next run, or by hand)."""
+        return json.loads(run("cast", "receipt", h, "--json", "--rpc-url", self.rpc, timeout=600))
+
+    def _send(self, who, to, sig, *args, rec=None, key=None):
+        """Broadcasts, then waits for the receipt. With `rec`/`key`, the hash is written to the state before
+        waiting: a run killed in between resumes on that receipt instead of sending the step a second time."""
+        if rec is not None and rec.get(key):
+            log("INFO", f"eth: {sig.split('(')[0]} already sent ({rec[key][:10]}), reading its receipt")
+            tx = self.receipt(rec[key])
+            if tx.get("status") not in ("0x1", 1, "1"):
+                raise RuntimeError(f"{sig.split('(')[0]} reverted: {rec[key]}: clear `{key}` to retry")
+            return tx
         # A load-balanced RPC can estimate gas or hand out a nonce from a node a block behind (the window
         # change just sent is not seen yet): retry a few times, re-reading the nonce on nonce errors.
         me = self.addr[who]
@@ -175,8 +192,8 @@ class Cycle:
             if self.nonce.get(who) is None:
                 self.nonce[who] = int(run("cast", "nonce", me, "--block", "pending", "--rpc-url", self.rpc))
             try:
-                tx = json.loads(run("cast", "send", to, sig, *map(str, args), "--rpc-url", self.rpc,
-                                    "--private-key", self.keys[who], "--nonce", str(self.nonce[who]), "--json"))
+                h = run("cast", "send", to, sig, *map(str, args), "--rpc-url", self.rpc, "--async",
+                        "--private-key", self.keys[who], "--nonce", str(self.nonce[who])).split()[-1]
                 break
             except RuntimeError as e:
                 msg = str(e)
@@ -187,13 +204,25 @@ class Cycle:
                 log("WARN", f"eth: {sig.split('(')[0]} retry {attempt + 1}: {msg[-120:]}")
                 time.sleep(4)
         self.nonce[who] += 1
+        if rec is not None:
+            rec[key] = h
+            self.save()
+        tx = self.receipt(h)
         if tx.get("status") not in ("0x1", 1, "1"):
             raise RuntimeError(f"{sig.split('(')[0]} reverted: {tx.get('transactionHash')}")
         return tx
 
     def soroban(self, contract, fn, *args, send=True):
-        return run("stellar", "contract", "invoke", "--network", self.net, "--source", "agv-operator",
-                   "--id", contract, *([] if send else ["--send=no"]), "--", fn, *map(str, args)).strip('"')
+        for attempt in range(4):
+            try:
+                return run("stellar", "contract", "invoke", "--network", self.net, "--source", "agv-operator",
+                           "--id", contract, *([] if send else ["--send=no"]), "--", fn,
+                           *map(str, args)).strip('"')
+            except RuntimeError as e:
+                # refused before submission (RPC busy): nothing was sent, a retry is safe
+                if attempt == 3 or not re.search(r"queue full|TRY_AGAIN_LATER", str(e)):
+                    raise
+                time.sleep(10 * (attempt + 1))
 
     def stellar(self, fn, *args, send=True):
         return self.soroban(self.adapter, fn, *args, send=send)
@@ -229,14 +258,17 @@ class Cycle:
                   h, "--rpc-url", self.rpc).split("\n")
         return int(out[2].split()[0])
 
-    def swap(self, token_in, token_out, amount):
+    def swap(self, token_in, token_out, amount, rec):
         """Exact-input swap through the configured pool, at most SLIPPAGE_BPS under 1:1 (both 6 dp).
-        Returns what was received, from the receipt."""
+        Returns what was received, from the receipt. The hash goes in rec["swapTx"]."""
         sw = self.p["swap"]
-        self.send(token_in, "approve(address,uint256)", sw["router"], amount, via="treasury")
-        min_out = amount * (10_000 - SLIPPAGE_BPS) // 10_000
+        if not rec.get("swapTx"):
+            self.send(token_in, "approve(address,uint256)", sw["router"], amount, via="treasury")
+        # rounded up, as the Roles condition checks it (minOut * 10000 >= amountIn * (10000 - bps))
+        min_out = -(-amount * (10_000 - SLIPPAGE_BPS) // 10_000)
         tx = self.send(sw["router"], "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
-                       f"({token_in},{token_out},{sw['fee']},{self.me},{amount},{min_out},0)", via="treasury")
+                       f"({token_in},{token_out},{sw['fee']},{self.me},{amount},{min_out},0)", via="treasury",
+                       rec=rec, key="swapTx")
         got = transferred(tx, token_out, self.me)
         if got < min_out:
             raise RuntimeError(f"swap gave {got}, under the minimum {min_out}")
@@ -249,8 +281,8 @@ class Cycle:
         empty = f"(((0,{ZERO},0,0,0,{ZERO},{ZERO},0,0x{'00' * 32}),{EMPTY_3009},{ZERO},0x),0)"
         mine = f"({signed},{o['ausd'] if side == BID else o['units']})"
         bid, ask = (mine, empty) if side == BID else (empty, mine)
-        tx = self.send(self.p["matchingEngine"], f"matchOrders(({SIGNED_T},uint256),({SIGNED_T},uint256))", bid, ask)
-        o["fillTx"] = tx["transactionHash"]
+        tx = self.send(self.p["matchingEngine"], f"matchOrders(({SIGNED_T},uint256),({SIGNED_T},uint256))", bid, ask,
+                       rec=o, key="fillTx")
         res = filled(tx, self.p["matchingEngine"], o["hash"], side)
         self.window(PRE_WINDOW)
         return res
@@ -268,6 +300,10 @@ class Cycle:
             self.send(token, "approve(address,uint256)", p["matchingEngine"], amount, via="treasury")
             self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true", via="treasury")
             st = POSTED
+        if st in (POSTED, FILLED) and not o.get("posted"):
+            # an ask's shares are now in the engine's escrow: the keeper's reconciliation counts them in flight
+            o["posted"], o["since"] = True, int(time.time())
+            self.save()
         return st, signed
 
     def preflight(self):
@@ -323,17 +359,22 @@ class Cycle:
             o = {"usdc7": usdc * 10, "usdc": usdc, "ausd": None, "expiry": int(time.time()) + 3600,
                  "salt": "0x" + secrets.token_hex(32), "shares": None, "confirmed": False}
             st["order"] = o
+            self.save()
         if self.dry:
             log("INFO", f"partner: DRY-RUN, subscription in progress {o}")
             return
         if o["ausd"] is None:
-            o["ausd"] = self.swap(self.usdc, p["asset"], o["usdc"])
+            o["ausd"] = self.swap(self.usdc, p["asset"], o["usdc"], o)
+            self.save()
             o["expiry"] = int(time.time()) + 3600
             log("INFO", f"partner: swapped {o['usdc'] / 1e6:,.6f} USDC for {o['ausd'] / 1e6:,.6f} AUSD")
         status, signed = self.post(BID, o, p["asset"], o["ausd"])
+        if status == FILLED and not o.get("shares") and o.get("fillTx"):
+            o["shares"] = filled(self.receipt(o["fillTx"]), p["matchingEngine"], o["hash"], BID)[1]
         if status == POSTED:
             _, o["shares"] = self.match(BID, o, signed)
             status = FILLED
+        self.save()
         if status != FILLED or not o.get("shares"):
             raise RuntimeError(f"order {o['hash'][:10]} status {status}, shares unknown: book it by hand")
         if not o["confirmed"]:
@@ -368,6 +409,7 @@ class Cycle:
             r = {"units": units, "expiry": int(time.time()) + 3600, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
+            self.save()
         if r is None:
             need7 = self.shortfall()
             if need7 <= 0:
@@ -387,6 +429,7 @@ class Cycle:
             r = {"units": units, "expiry": int(time.time()) + 3600, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
+            self.save()
         if self.dry:
             log("INFO", f"partner: DRY-RUN, redemption in progress {r}")
             return
@@ -394,22 +437,30 @@ class Cycle:
             status, signed = self.post(ASK, r, p["masterVault"], r["units"])
             if status == POSTED:
                 r["ausd"], _ = self.match(ASK, r, signed)
+            elif status == FILLED and r.get("fillTx"):
+                r["ausd"] = filled(self.receipt(r["fillTx"]), p["matchingEngine"], r["hash"], ASK)[0]
             elif status == FILLED:
                 raise RuntimeError(f"ask {r['hash'][:10]} filled but proceeds unknown: set them in the state")
+            self.save()
             log("INFO", f"partner: sold {r['units'] / 1e6:,.6f} units for {r['ausd'] / 1e6:,.6f} AUSD")
         if r["usdc"] is None:
-            r["usdc"] = self.swap(p["asset"], self.usdc, r["ausd"])
+            r["usdc"] = self.swap(p["asset"], self.usdc, r["ausd"], r)
+            self.save()
             log("INFO", f"partner: swapped to {r['usdc'] / 1e6:,.6f} USDC")
-        if r["burnTx"] is None:
-            fees = get(f"{IRIS[self.net]}/v2/burn/USDC/fees/0/{STELLAR_DOMAIN}")
-            bps = next(f["minimumFee"] for f in fees if f["finalityThreshold"] == 1000)
-            max_fee = r["usdc"] * bps // 10_000 + 1
+        if not r.get("burnOk"):
+            if not r.get("burnTx"):
+                fees = get(f"{IRIS[self.net]}/v2/burn/USDC/fees/0/{STELLAR_DOMAIN}")
+                bps = Decimal(str(next(f["minimumFee"] for f in fees if f["finalityThreshold"] == 1000)))
+                r["maxFee"] = int((r["usdc"] * bps / 10_000).to_integral_value(ROUND_CEILING)) + 1
+                self.send(self.usdc, "approve(address,uint256)", TOKEN_MESSENGER[self.net], r["usdc"],
+                          via="treasury")
             dest = contract_bytes32(self.adapter)
-            self.send(self.usdc, "approve(address,uint256)", TOKEN_MESSENGER[self.net], r["usdc"], via="treasury")
-            tx = self.send(TOKEN_MESSENGER[self.net],
-                           "depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)",
-                           r["usdc"], STELLAR_DOMAIN, dest, self.usdc, dest, max_fee, 1000, via="treasury")
-            r["burnTx"] = tx["transactionHash"]
+            self.send(TOKEN_MESSENGER[self.net],
+                      "depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)",
+                      r["usdc"], STELLAR_DOMAIN, dest, self.usdc, dest, r.get("maxFee", 0), 1000, via="treasury",
+                      rec=r, key="burnTx")
+            r["burnOk"] = True
+            self.save()
         if not r["received"]:
             m = None
             for _ in range(40):  # fast finality: seconds to a few minutes
@@ -425,10 +476,21 @@ class Cycle:
             self.stellar("receive_redemption", *args, send=False)
             self.stellar("receive_redemption", *args)
             r["received"] = True
+            self.save()
             log("INFO", f"partner: redemption received, {r['units'] / 1e6:,.6f} units for "
                         f"{r['usdc'] / 1e6:,.6f} USDC burned")
         st.setdefault("done", []).append(st.pop("redeem"))
         st["done"] = st["done"][-100:]
+
+
+def write_state(path, st):
+    """Atomic: a crash mid-write leaves the previous state, never a truncated file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def main():
@@ -455,6 +517,8 @@ def main():
     if a.state and os.path.exists(a.state):
         st = json.load(open(a.state))
     c = Cycle(d, partner_key, bot_key, a.dry_run, a.redeem_all)
+    if a.state and not a.dry_run:
+        c.save = lambda: write_state(a.state, st)
     failed = 0
     try:
         c.preflight()
@@ -469,8 +533,7 @@ def main():
             failed = 1
             log("ALERT", f"partner/{leg.__name__}: {e}")
         finally:
-            if a.state and not a.dry_run:
-                json.dump(st, open(a.state, "w"), indent=1)
+            c.save()
     return failed
 
 
