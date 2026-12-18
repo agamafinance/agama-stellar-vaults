@@ -221,7 +221,8 @@ library TreasuryPolicy {
         c[f + 0] = _n(o, ParameterType.Static, Operator.Pass, ""); // orderType: BID or ASK
         c[f + 1] = _n(o, ParameterType.Static, Operator.EqualTo, abi.encode(p.fundShares)); // instrument
         c[f + 2] = _n(o, ParameterType.Static, Operator.EqualTo, abi.encode(uint256(0))); // trancheId
-        c[f + 3] = withDeposit  // amount: posting counts against the daily order allowance, cancelling does not
+        // amount: posting counts against the daily order allowance, cancelling does not
+        c[f + 3] = withDeposit
             ? _n(o, ParameterType.Static, Operator.WithinAllowance, abi.encode(orderAllowanceKey(p.roleKey)))
             : _n(o, ParameterType.Static, Operator.Pass, "");
         c[f + 4] = _n(o, ParameterType.Static, Operator.EqualTo, abi.encode(NAV_PRICE)); // price = NAV
