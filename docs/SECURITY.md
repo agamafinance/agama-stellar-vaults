@@ -416,12 +416,27 @@ Fixed:
 
 Open, by decision:
 
-- The Etherfuse adapter lacks the private-credit protections (no loss budget, `dispatch` pays the operator and does
-  not check the pause, `recognise_bonds` needs no pause) and its bond feed would need its own bound and relay. Its
-  cap stays 0% until it is brought to parity; see [GOVERNANCE.md](GOVERNANCE.md).
+- The Etherfuse adapter now has the private-credit protections (see "Etherfuse parity" below); its cap stays 0% until
+  a keeper relay pushes its bond price. See [GOVERNANCE.md](GOVERNANCE.md).
 - Testnet keys: the three Stellar signers and the three Safe owners each sit on one machine, so testnet multisigs
-  show the flow, not the protection. Mainnet: hardware wallets held apart, the bot key never next to owner keys.
-- Every hot key is on Fly and, for the manual fallback, in GitHub secrets. Mainnet: no curator, operator or partner
-  key on the keeper machine, the guardian on separate infrastructure, and the GitHub copies removed or behind a
-  protected environment.
+  show the flow, not the protection. The Safe bot key now lives in its own file, apart from the owners'. Mainnet:
+  hardware wallets held apart, the bot key never next to owner keys.
+- Hot keys: the guardian is on its own Fly app (London, guardian key only), the GitHub fallback's signers are behind
+  the protected `keeper` environment (maintainer approval, `main` only), and both Fly machines ping healthchecks.io
+  every round. Mainnet: no curator, operator or partner key on the keeper machine.
+
+### Etherfuse parity
+
+The Etherfuse adapter is brought to the private-credit adapter's level (redeploy needed: contracts are immutable):
+
+- every fill's deviation from the oracle value, gains included, is charged to a weekly loss budget (default 10 bps,
+  at most 1%, `set_loss_budget`), with the same two-window carry;
+- `dispatch` refuses while the vault is paused (`VaultPaused`) and keeps what the redeem queue needs (`QueueWaiting`);
+- what the operator holds for the adapter (USDC and valued bonds in transit) is capped by `max_transit`, 0 until the
+  owner sets it (`TransitCapExceeded`): the custody that key is trusted with is explicit;
+- `recognise_bonds` needs the vault paused, like the write-offs;
+- events on `set_operator`, `set_limits`, `set_loss_budget`, `set_max_transit`;
+- its own operator (`agv-ef-operator` on testnet) and a 300 bps bound on its bond feed (the peso moves the price);
+- a property fuzzer (`adapters/etherfuse/src/spec_props.rs`): random buys, sales, cancellations, clawbacks,
+  withdrawals, cap changes and price moves, checking the valuation, the cap and the budget after every step.
 - The guardian cannot stop the operator's booking calls; `write_off_units` is the repair.

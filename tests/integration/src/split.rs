@@ -179,6 +179,10 @@ fn everything_goes_to_the_partner_until_the_owner_opens_etherfuse() {
     s.engine.deallocate(&s.partner.address, &(200 * USDC));
     s.engine.allocate(&s.bonds.address, &(200 * USDC));
     assert!(s.engine.try_allocate(&s.bonds.address, &1).is_err()); // 20% cap
+
+    // and opens the Etherfuse operator's custody: 0 until then, nothing leaves
+    assert!(s.bonds.try_dispatch(&(200 * USDC)).is_err());
+    s.bonds.set_max_transit(&(200 * USDC));
     s.bonds.dispatch(&(200 * USDC));
     s.mint_bond.mint(&s.operator, &(200 * ONE));
     s.bonds.confirm_purchase(&(200 * USDC), &(200 * ONE));

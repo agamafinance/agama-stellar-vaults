@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bf951d54eb867dae40a6b525d35fd9281ad03f2ec9f55e387f6055869b34806c # shrinks to budget = 42, ops = [Buy(76, 0), Tick(185885, 0), Tick(250234, 0), Tick(168681, 0), Buy(1, -100), Clawback(32), Sell(74, -84)]

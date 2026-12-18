@@ -65,11 +65,12 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
 Lowering a cap blocks new money; what the adapter holds still comes back (`deallocate`). Before raising the
 Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter needs no price, a funded one does.
 
-**The Etherfuse cap stays at 0% for now.** That adapter does not have the private-credit protections yet: no loss
-budget on fills, `dispatch` pays its operator directly and ignores the pause, and `recognise_bonds` needs no pause.
-Its bond feed (priced in USDC, moved by the peso) would also halt at a 30 bps bound, and a halted feed stops the whole
-vault once the adapter holds bonds. Before any cap above 0: bring the adapter to parity, give it its own operator
-key, a wider per-feed bound and a keeper relay for its price.
+**The Etherfuse cap stays at 0% for now.** The adapter has the private-credit protections (loss budget on every fill,
+no dispatch while paused or while the queue waits, `recognise_bonds` only while paused), its own operator key and a
+300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
+`set_max_transit`, 0 by default. What is missing before a cap above 0: a keeper relay for the bond price (a stale
+price stops the whole vault once the adapter holds bonds). Opening it, by the multisig: `force_price` on the bond feed,
+`set_max_transit`, then `set_adapter_cap`.
 
 ## Price bound
 
