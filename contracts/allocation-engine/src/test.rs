@@ -4,9 +4,9 @@ extern crate std;
 use agama_interfaces::{StrategyAdapter, VaultLiquidity};
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    testutils::{Address as _, Events as _},
+    testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, Symbol,
+    Address, Env, IntoVal, Symbol,
 };
 
 use crate::{AllocationEngine, AllocationEngineClient, MAX_ADAPTERS};
@@ -300,4 +300,42 @@ fn owner_settings_are_events() {
     s.engine.set_curator(&Address::generate(&s.e));
     let log = std::format!("{:?}", s.e.events().all().events());
     assert!(log.contains("curator_set"));
+}
+
+// ---------------------------------------------------------------- guardian
+
+#[test]
+fn guardian_pauses_allocations_deallocate_still_works() {
+    let s = setup(100 * USDC);
+    let a = s.adapter(symbol_short!("PARTNER"), symbol_short!("LU"), 10_000);
+    s.engine.allocate(&a, &(60 * USDC));
+    let g = Address::generate(&s.e);
+    assert!(s.engine.try_guardian_pause(&g).is_err());
+    s.engine.set_guardian(&Some(g.clone()));
+    assert_eq!(s.engine.guardian(), Some(g.clone()));
+    assert!(s
+        .engine
+        .try_guardian_pause(&Address::generate(&s.e))
+        .is_err());
+    s.engine.guardian_pause(&g);
+    s.engine.guardian_pause(&g); // idempotent
+    assert!(s.engine.paused());
+    assert!(s.engine.try_allocate(&a, &USDC).is_err());
+    // Capital can always come back.
+    s.engine.deallocate(&a, &(20 * USDC));
+    assert_eq!(s.bal(&s.vault), 60 * USDC);
+    // Only the guardian signs: unpause (owner-only) is refused.
+    s.e.mock_auths(&[MockAuth {
+        address: &g,
+        invoke: &MockAuthInvoke {
+            contract: &s.engine.address,
+            fn_name: "unpause",
+            args: (g.clone(),).into_val(&s.e),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.engine.try_unpause(&g).is_err());
+    s.e.mock_all_auths();
+    s.engine.unpause(&s.owner);
+    s.engine.allocate(&a, &USDC);
 }

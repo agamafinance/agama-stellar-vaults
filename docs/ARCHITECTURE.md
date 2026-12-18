@@ -151,7 +151,8 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 
 | Role | Contract | Can |
 | --- | --- | --- |
-| Owner (multisig) | all | configure, register adapters, caps, pause, force a price |
+| Owner (2-of-3 multisig account) | all | configure, register adapters, caps, pause and unpause, force a price |
+| Guardian | vault, engine, oracle | pause the vault and the engine, halt a feed; never resume |
 | Curator | engine | allocate / deallocate |
 | Operator | private credit adapter | dispatch, confirm subscriptions, receive / settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |

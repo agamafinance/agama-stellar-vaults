@@ -26,6 +26,8 @@ pub enum DataKey {
     ReservedAssets,
     Request(u64),
     Claimable(Address),
+    /// May pause the vault, never unpause it.
+    Guardian,
 }
 
 pub fn bump_instance(e: &Env) {
@@ -154,4 +156,16 @@ pub fn set_claimable(e: &Env, owner: &Address, v: i128) {
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
+}
+
+pub fn guardian(e: &Env) -> Option<Address> {
+    e.storage().instance().get(&DataKey::Guardian)
+}
+
+pub fn set_guardian(e: &Env, guardian: &Option<Address>) {
+    match guardian {
+        Some(g) => e.storage().instance().set(&DataKey::Guardian, g),
+        None => e.storage().instance().remove(&DataKey::Guardian),
+    }
+    bump_instance(e);
 }

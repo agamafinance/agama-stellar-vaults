@@ -81,6 +81,8 @@ pub enum VaultError {
     InvalidCancelDelay = 3011,
     /// Deposits are closed by the owner; exits stay open.
     DepositsClosed = 3012,
+    /// The caller is not the guardian.
+    NotGuardian = 3013,
 }
 
 #[contractevent]
@@ -93,6 +95,18 @@ pub struct EngineSet {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DepositsClosedSet {
     pub closed: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianSet {
+    pub guardian: Option<Address>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianPaused {
+    pub guardian: Address,
 }
 
 #[contractevent]
@@ -147,6 +161,33 @@ impl AgamaVaultContract {
     pub fn set_deposits_closed(e: &Env, closed: bool) {
         storage::set_deposits_closed(e, closed);
         DepositsClosedSet { closed }.publish(e);
+    }
+
+    /// Sets (or clears) the guardian: a hot key held by monitoring that can
+    /// pause the vault when something looks wrong, and nothing else. Only the
+    /// owner unpauses, so a leaked guardian key can stop the vault (claims
+    /// still pay out) but never move or misprice anything.
+    #[only_owner]
+    pub fn set_guardian(e: &Env, guardian: Option<Address>) {
+        storage::set_guardian(e, &guardian);
+        GuardianSet { guardian }.publish(e);
+    }
+
+    pub fn guardian(e: &Env) -> Option<Address> {
+        storage::guardian(e)
+    }
+
+    /// Pauses the vault, for the guardian. Idempotent: pausing a paused vault
+    /// is not an error, so an alarm repeated by monitoring never fails.
+    pub fn guardian_pause(e: &Env, guardian: Address) {
+        guardian.require_auth();
+        if storage::guardian(e) != Some(guardian.clone()) {
+            soroban_sdk::panic_with_error!(e, VaultError::NotGuardian);
+        }
+        if !pausable::paused(e) {
+            pausable::pause(e);
+        }
+        GuardianPaused { guardian }.publish(e);
     }
 
     /// Queue surplus still being released to the holders.

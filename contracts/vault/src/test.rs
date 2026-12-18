@@ -4,9 +4,9 @@ extern crate std;
 use agama_interfaces::{AllocationEngineView, VaultLiquidityClient};
 use soroban_sdk::{
     contract, contractimpl, contracttype,
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String,
+    Address, Env, IntoVal, String,
 };
 
 pub(crate) use crate::{AgamaVaultContract, AgamaVaultContractClient};
@@ -745,4 +745,54 @@ fn a_deposit_while_the_surplus_cap_binds_is_worth_what_was_paid() {
     assert!((ta1 - ta0 - 100 * USDC).abs() <= 1, "{ta0} -> {ta1}");
     assert!(s.vault.preview_redeem(&shares) >= 100 * USDC - 2);
     assert!(s.vault.preview_redeem(&s.vault.balance(&bob)) >= bob_before - 1);
+}
+
+// ---------------------------------------------------------------- guardian
+
+#[test]
+fn guardian_pauses_but_only_the_owner_unpauses() {
+    let s = setup();
+    let g = Address::generate(&s.e);
+    assert_eq!(s.vault.guardian(), None);
+    // No guardian yet: nobody can use guardian_pause.
+    assert!(s.vault.try_guardian_pause(&g).is_err());
+    s.vault.set_guardian(&Some(g.clone()));
+    assert_eq!(s.vault.guardian(), Some(g.clone()));
+    let u = s.user(100 * USDC);
+    s.deposit(&u, 50 * USDC);
+    // Someone else is refused.
+    let other = Address::generate(&s.e);
+    assert!(s.vault.try_guardian_pause(&other).is_err());
+    s.vault.guardian_pause(&g);
+    assert!(s.vault.paused());
+    // Idempotent: a repeated alarm does not fail.
+    s.vault.guardian_pause(&g);
+    assert!(s.vault.try_deposit(&(USDC), &u, &u, &u).is_err());
+    // Only the guardian signs: unpause (owner-only) is refused.
+    s.e.mock_auths(&[MockAuth {
+        address: &g,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "unpause",
+            args: (g.clone(),).into_val(&s.e),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.vault.try_unpause(&g).is_err());
+    s.e.mock_all_auths();
+    s.vault.unpause(&s.owner);
+    s.deposit(&u, 10 * USDC);
+    // Clearing the guardian removes the power.
+    s.vault.set_guardian(&None);
+    assert!(s.vault.try_guardian_pause(&g).is_err());
+}
+
+#[test]
+fn guardian_pause_needs_the_guardian_signature() {
+    let s = setup();
+    let g = Address::generate(&s.e);
+    s.vault.set_guardian(&Some(g.clone()));
+    s.e.set_auths(&[]);
+    assert!(s.vault.try_guardian_pause(&g).is_err());
+    assert!(!s.vault.paused());
 }

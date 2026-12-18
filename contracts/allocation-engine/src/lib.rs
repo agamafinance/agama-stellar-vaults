@@ -63,6 +63,8 @@ pub enum EngineError {
     OriginatorCapExceeded = 5009,
     JurisdictionCapExceeded = 5010,
     RenounceDisabled = 5011,
+    /// The caller is not the guardian.
+    NotGuardian = 5012,
 }
 
 #[contracttype]
@@ -84,6 +86,20 @@ enum DataKey {
     Adapter(Address),
     OriginatorCap(Symbol),
     JurisdictionCap(Symbol),
+    /// May pause allocations, never unpause them.
+    Guardian,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianSet {
+    pub guardian: Option<Address>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianPaused {
+    pub guardian: Address,
 }
 
 /// Every owner setting change is an event, so monitoring sees it.
@@ -233,6 +249,36 @@ impl AllocationEngine {
     pub fn set_curator(e: &Env, curator: Address) {
         set(e, &DataKey::Curator, &curator);
         CuratorSet { curator }.publish(e);
+    }
+
+    /// Sets (or clears) the guardian: a hot key held by monitoring that can
+    /// pause allocations, and nothing else (`deallocate` keeps working while
+    /// paused, so capital can always come back; only the owner unpauses).
+    #[only_owner]
+    pub fn set_guardian(e: &Env, guardian: Option<Address>) {
+        match &guardian {
+            Some(g) => e.storage().instance().set(&DataKey::Guardian, g),
+            None => e.storage().instance().remove(&DataKey::Guardian),
+        }
+        bump(e);
+        GuardianSet { guardian }.publish(e);
+    }
+
+    pub fn guardian(e: &Env) -> Option<Address> {
+        e.storage().instance().get(&DataKey::Guardian)
+    }
+
+    /// Pauses allocations, for the guardian. Idempotent.
+    pub fn guardian_pause(e: &Env, guardian: Address) {
+        guardian.require_auth();
+        let g: Option<Address> = e.storage().instance().get(&DataKey::Guardian);
+        if g != Some(guardian.clone()) {
+            panic_with_error!(e, EngineError::NotGuardian);
+        }
+        if !pausable::paused(e) {
+            pausable::pause(e);
+        }
+        GuardianPaused { guardian }.publish(e);
     }
 
     #[only_owner]

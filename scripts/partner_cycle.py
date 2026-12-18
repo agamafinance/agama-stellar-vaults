@@ -37,7 +37,7 @@ way picks up at the step it reached instead of paying twice. On mainnet the
 window, the matching and the NAV belong to the partner: this script refuses to
 run there.
 """
-import argparse, base64, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
 
 NAV_PRICE = 10_000
 ZERO = "0x" + "00" * 20
@@ -53,10 +53,21 @@ def log(level, msg):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
 
 
+ROLES_STATUS = {1: "delegatecall not allowed", 2: "target not allowed", 3: "function not allowed",
+                5: "no Or branch matched", 7: "parameter not allowed", 16: "custom condition refused",
+                17: "allowance exceeded"}
+
+
 def run(*args):
     p = subprocess.run(list(args), capture_output=True, text=True)
     if p.returncode:
-        raise RuntimeError(p.stderr.strip()[-400:])
+        err = (p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
+        # Zodiac Roles refusal: ConditionViolation(uint8 status, bytes32 info)
+        m = re.search(r"0x(?:0x)?d0a9bf58([0-9a-fA-F]{64})", err.replace("data: ", ""))
+        if m:
+            st = int(m.group(1), 16)
+            err = f"refused by the Roles policy ({ROLES_STATUS.get(st, f'status {st}')}): {err[-200:]}"
+        raise RuntimeError(err)
     return p.stdout.strip()
 
 
@@ -115,7 +126,8 @@ def filled(tx, engine, order_hash, side):
 
 
 class Cycle:
-    def __init__(self, d, partner_key, bot_key, dry):
+    def __init__(self, d, partner_key, bot_key, dry, redeem_all=False):
+        self.redeem_all = redeem_all
         self.d, self.p, self.dry = d, d["partner"], dry
         self.rpc = self.p["rpcs"][0]
         t = d["treasury"]
@@ -344,6 +356,18 @@ class Cycle:
     def redeem(self, st):
         p = self.p
         r = st.get("redeem")
+        if r is None and self.redeem_all:
+            units = int(self.stellar("units", send=False))
+            if units <= 0:
+                log("INFO", "partner: wind-down, no units left")
+                return
+            log("INFO", f"partner: wind-down, redeem all {units / 1e6:,.6f} units")
+            if self.dry:
+                log("INFO", "partner: DRY-RUN, nothing sent")
+                return
+            r = {"units": units, "expiry": int(time.time()) + 3600, "salt": "0x" + secrets.token_hex(32),
+                 "ausd": None, "usdc": None, "burnTx": None, "received": False}
+            st["redeem"] = r
         if r is None:
             need7 = self.shortfall()
             if need7 <= 0:
@@ -412,6 +436,8 @@ def main():
     ap.add_argument("--deployment", required=True)
     ap.add_argument("--state")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--redeem-all", action="store_true",
+                    help="wind-down: redeem every unit the adapter holds, subscribe nothing")
     a = ap.parse_args()
     d = json.load(open(a.deployment))
     if d["network"] != "testnet" or not d["partner"].get("dedicatedSet"):
@@ -428,14 +454,15 @@ def main():
     st = {}
     if a.state and os.path.exists(a.state):
         st = json.load(open(a.state))
-    c = Cycle(d, partner_key, bot_key, a.dry_run)
+    c = Cycle(d, partner_key, bot_key, a.dry_run, a.redeem_all)
     failed = 0
     try:
         c.preflight()
     except RuntimeError as e:
         log("ALERT", f"partner: {e}")
         return 1
-    for leg in (c.redeem, c.subscribe):  # exits first: the queue is waiting on them
+    legs = (c.redeem,) if a.redeem_all else (c.redeem, c.subscribe)
+    for leg in legs:  # exits first: the queue is waiting on them
         try:
             leg(st)
         except RuntimeError as e:

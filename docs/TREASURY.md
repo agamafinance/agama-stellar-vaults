@@ -81,6 +81,10 @@ On mainnet the owners are hardware wallets of the team, and the partner must KYC
 engine requires a KYC'd receiver, and its interface supports a Safe (`setApprovedSigner` is meant for it; Agama posts
 as the payer, so no signer is needed).
 
+After a Stellar redeploy the new adapter has a new id: two owners re-point the bot's burns with
+[`SetBurnTarget.s.sol`](../evm/script/SetBurnTarget.s.sol) (see [GOVERNANCE.md](GOVERNANCE.md)). The keeper reconciles the
+Safe's fund shares with the adapter's units every round; a lasting shortfall makes the guardian freeze Stellar.
+
 ### Sepolia (testnet)
 
 | | |

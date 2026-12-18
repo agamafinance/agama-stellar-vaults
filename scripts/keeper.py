@@ -39,7 +39,15 @@ Each round:
    USDC, because every CCTP burn costs one mint transaction on Ethereum; the
    engine still enforces the reserve floor and the caps, and the adapter keeps
    what the queue needs. Both are simulated first and skipped on refusal.
-5. Storage: once a day, extends every contract instance's TTL and every
+5. Reconciliation (deployments with a `treasury` Safe): the Safe's fund shares,
+   read with the same RPC quorum at a pinned block, against the adapter's
+   `units` less a redemption in flight (sold on Ethereum, not yet received;
+   from the cycle state `--cycle-state`). If the adapter claims more than
+   `--recon-bps` above what the Safe holds for `--recon-rounds` rounds in a
+   row, the guardian (`--guardian`) halts the fund share feed and pauses the
+   engine and the vault; only the owner (the multisig) resumes. A surplus on
+   the Safe only warns (the adapter undervalues, nobody gains).
+6. Storage: once a day, extends every contract instance's TTL and every
    contract's Wasm code TTL; a failure on one contract does not stop the rest.
 
 A move larger than the feed's deviation bound halts the feed on-chain (the
@@ -76,6 +84,7 @@ SEL_WEEKLY_NAV = "aa3ed882"  # weeklyFundNav(address,uint256) -> (week, timestam
 SEL_CONVERT_TO_ASSETS = "07a2d13a"  # convertToAssets(uint256)
 SEL_DECIMALS = "313ce567"  # decimals()
 SEL_ASSET = "38d52e0f"  # asset()
+SEL_BALANCE_OF = "70a08231"  # balanceOf(address)
 NAV_MAX_AGE = 14 * 86_400  # the partner treats a NAV as stale after one missed week
 BLOCK_MAX_AGE = 600  # a pinned block older than this is refused
 TRANSIT_STUCK = 20 * 3600
@@ -163,10 +172,15 @@ class Keeper:
         self.curator = a.curator
         self.operator = a.operator
         self.sweep_min = int(round(a.sweep_min * ONE))
+        self.treasury = d.get("treasury")
+        self.guardian = a.guardian
+        self.cycle_state = a.cycle_state
+        self.recon_bps = a.recon_bps
+        self.recon_rounds = a.recon_rounds
         if self.net == "mainnet" and (a.curator or a.operator) and a.sweep_min < 1000:
             raise SystemExit("mainnet sweep needs --sweep-min of at least 1000 USDC (one Ethereum mint per dispatch)")
         self.s = {"round": 0, "last_block": 0, "last_log_count": None, "pending": None,
-                  "last_pushed": None, "transit": None, "stall": 0, "last_ttl": 0}
+                  "last_pushed": None, "transit": None, "stall": 0, "last_ttl": 0, "recon": 0}
         if self.state_file and os.path.exists(self.state_file):
             self.s.update(json.load(open(self.state_file)))
         if d.get("reporter") and d["reporter"] != self.reporter:
@@ -545,6 +559,64 @@ class Keeper:
         level = "ALERT" if bal < self.min_xlm else "INFO"
         self.log(level, f"reporter balance {bal:,.2f} XLM (threshold {self.min_xlm})")
 
+    # ------------------------------------------------------------ reconciliation
+
+    def in_flight_units(self):
+        """Units sold on Ethereum whose USDC has not reached the adapter yet
+        (the cycle's redemption in progress, after the sale)."""
+        if not self.cycle_state or not os.path.exists(self.cycle_state):
+            return 0
+        r = json.load(open(self.cycle_state)).get("redeem")
+        if r and r.get("ausd") is not None and not r.get("received"):
+            return int(r["units"])
+        return 0
+
+    def reconcile(self):
+        if not self.treasury:
+            return
+        safe = self.treasury["safe"]
+        number, _, _, urls, _ = self.pin_block()
+        data = "0x" + SEL_BALANCE_OF + safe[2:].lower().rjust(64, "0")
+        shares = int(self.eth_call(self.t["master_vault"], data, hex(number), urls), 16)
+        units = int(self.view(self.c["privateCreditAdapter"], "units"))
+        flight = self.in_flight_units()
+        expected = units - flight
+        gap = expected - shares
+        what = (f"Safe holds {shares / 10 ** self.share_dec:,.6f} shares, adapter claims "
+                f"{units / 10 ** self.share_dec:,.6f} units" + (f" ({flight / 10 ** self.share_dec:,.6f} in flight)"
+                                                                 if flight else ""))
+        if gap * BPS <= expected * self.recon_bps or gap <= 1:
+            if -gap * BPS > max(expected, 1) * self.recon_bps:
+                self.log("WARN", f"reconcile: {what}: surplus on the Safe (the adapter undervalues)")
+            else:
+                self.log("INFO", f"reconcile: {what}: ok")
+            self.s["recon"] = 0
+            return
+        self.s["recon"] += 1
+        self.log("ALERT", f"reconcile: {what}: the adapter claims {gap / 10 ** self.share_dec:,.6f} more "
+                          f"than the Safe holds (round {self.s['recon']}/{self.recon_rounds})")
+        if self.s["recon"] >= self.recon_rounds:
+            self.freeze(f"Safe/adapter gap {gap / 10 ** self.share_dec:,.6f} units")
+
+    def freeze(self, why):
+        """The guardian stops everything it can stop; it cannot resume anything."""
+        if not self.guardian:
+            self.log("ALERT", f"freeze needed ({why}) but no --guardian: the owner must pause")
+            return
+        g = sh(["stellar", "keys", "address", self.guardian])
+        steps = [(self.c["oracle"], "halt", "--guardian", g, "--asset", FSHARE),
+                 (self.c["allocationEngine"], "guardian_pause", "--guardian", g),
+                 (self.c["vault"], "guardian_pause", "--guardian", g)]
+        for cid, fn, *args in steps:
+            if self.dry:
+                self.log("ALERT", f"freeze: DRY-RUN would call {fn} on {cid[:8]}")
+                continue
+            try:
+                self.call(self.guardian, cid, fn, *args)
+                self.log("ALERT", f"freeze: {fn} on {cid[:8]} ({why}); the owner resumes")
+            except RuntimeError as e:
+                self.log("ALERT", f"freeze: {fn} on {cid[:8]} failed: {str(e).strip()[-200:]}")
+
     def ttl(self):
         if time.time() - self.s["last_ttl"] < 86_400:
             return
@@ -583,7 +655,7 @@ class Keeper:
 
     def round(self):
         self.s["round"] += 1
-        for step in (self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl):
+        for step in (self.reconcile, self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl):
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
@@ -629,6 +701,13 @@ def main():
     ap.add_argument("--operator", help="identity allowed to dispatch; enables the sweep with --curator")
     ap.add_argument("--sweep-min", type=float, default=1.0,
                     help="smallest USDC amount the sweep allocates or dispatches (mainnet: at least 1000)")
+    ap.add_argument("--guardian", help="identity of the guardian: freezes on a Safe/adapter gap")
+    ap.add_argument("--cycle-state", default="cycle-state.json",
+                    help="partner_cycle state file (a redemption in flight is not a gap)")
+    ap.add_argument("--recon-bps", type=int, default=200,
+                    help="gap between the adapter's units and the Safe's shares that counts as a breach")
+    ap.add_argument("--recon-rounds", type=int, default=2,
+                    help="consecutive breaching rounds before the guardian freezes")
     a = ap.parse_args()
     k = Keeper(a)
     if a.dry_run:

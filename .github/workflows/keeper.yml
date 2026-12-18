@@ -45,6 +45,8 @@ jobs:
           KEEPER: ${{ secrets.AGV_KEEPER_TOML }}
           CURATOR: ${{ secrets.AGV_CURATOR_TOML }}
           OPERATOR: ${{ secrets.AGV_OPERATOR_TOML }}
+          # may only halt the feed and pause; the multisig owner resumes
+          GUARDIAN: ${{ secrets.AGV_GUARDIAN_TOML }}
         run: |
           d="$HOME/.config/stellar/identity"
           mkdir -p "$d" && chmod 700 "$d"
@@ -54,6 +56,10 @@ jobs:
             printf '%s\n' "$CURATOR" > "$d/agv-curator.toml"
             printf '%s\n' "$OPERATOR" > "$d/agv-operator.toml"
             echo "sweep    on"
+          fi
+          if [ -n "$GUARDIAN" ]; then
+            printf '%s\n' "$GUARDIAN" > "$d/agv-guardian.toml"
+            echo "guardian on"
           fi
           chmod 600 "$d"/*.toml
           echo "reporter $(stellar keys address agv-reporter)"
@@ -78,6 +84,10 @@ jobs:
           # dispatches through CCTP) when both keys are configured
           if [ -f "$HOME/.config/stellar/identity/agv-curator.toml" ]; then
             args+=(--curator agv-curator --operator agv-operator --sweep-min 1)
+          fi
+          # Safe/adapter reconciliation: the guardian freezes on a lasting gap
+          if [ -f "$HOME/.config/stellar/identity/agv-guardian.toml" ]; then
+            args+=(--guardian agv-guardian)
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
@@ -131,7 +141,8 @@ jobs:
         run: |
           grep -q "partner: redemption received" cycle.log || { echo "no redemption received, skipped"; exit 0; }
           python3 scripts/keeper.py --deployment deployments/testnet-app.json --once --state keeper-state.json \
-            --allow-stale-nav --curator agv-curator --operator agv-operator --sweep-min 1 | tee keeper2.log
+            --allow-stale-nav --curator agv-curator --operator agv-operator --sweep-min 1 \
+            $([ -f "$HOME/.config/stellar/identity/agv-guardian.toml" ] && echo --guardian agv-guardian) | tee keeper2.log
           if grep -q "ALERT" keeper2.log; then
             grep "ALERT" keeper2.log | sed 's/^/::warning::/'
           fi
