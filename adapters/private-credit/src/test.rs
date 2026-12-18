@@ -954,22 +954,80 @@ fn the_loss_window_resets_after_seven_days() {
 }
 
 #[test]
-fn gains_do_not_offset_losses() {
+fn gains_count_against_the_budget() {
     let s = setup();
     s.fund(1_000 * USDC);
     s.a.dispatch(&(1_000 * USDC));
     s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
     s.mint.mint(&s.operator, &(1_000 * USDC));
-    // a redemption 0.5% above fair: a gain, not a credit
+    // a redemption 0.5 USDC above fair: charged like a loss
     s.a.settle_redemption(&(100 * TK), &(100 * USDC + USDC / 2));
-    assert_eq!(s.a.loss_window().1, 0);
-    // the budget is 0.1% of ~1000.5: a 1 USDC loss fits, 0.1 more does not
-    s.a.settle_redemption(&(100 * TK), &(99 * USDC));
-    assert_eq!(s.a.loss_window().1, USDC);
+    assert_eq!(s.a.loss_window().1, USDC / 2);
+    // never netted: a 1 USDC loss after it is past the ~1 USDC budget
     assert_eq!(
-        s.a.try_settle_redemption(&(100 * TK), &(100 * USDC - USDC / 10)),
+        s.a.try_settle_redemption(&(100 * TK), &(99 * USDC)),
         Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
     );
+    s.a.settle_redemption(&(100 * TK), &(100 * USDC - USDC * 4 / 10));
+    assert_eq!(s.a.loss_window().1, USDC * 9 / 10);
+}
+
+#[test]
+fn an_operator_cannot_mint_value_with_generous_fills() {
+    // twelfth pass: 10 subscriptions booking 0.99% more units than paid for
+    // used to add ~1% of value, unbudgeted. Now they stop at the week's 0.1%.
+    let s = setup();
+    big(&s);
+    let v0 = s.a.total_value();
+    let mut booked = 0;
+    for _ in 0..10 {
+        s.fund(100_000 * USDC);
+        s.a.dispatch(&(100_000 * USDC));
+        if s.a
+            .try_confirm_subscription(&(100_000 * USDC), &(100_990 * TK))
+            .is_ok()
+        {
+            booked += 1;
+        } else {
+            s.a.cancel_transit(&(100_000 * USDC));
+        }
+    }
+    assert!(booked < 10, "every generous fill went through");
+    let gained = s.a.total_value() - v0 - 10 * 100_000 * USDC; // every round funded 100k
+                                                               // the week's gains stay within 0.1% of the value the budget is measured on
+    assert!(gained <= s.a.total_value() * 10 / 10_000, "gained {gained}");
+}
+
+#[test]
+fn owner_writes_off_units_the_safe_does_not_hold() {
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(1_000 * USDC));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    assert!(
+        s.a.try_write_off_units(&(10 * TK)).is_err(),
+        "vault not paused"
+    );
+    s.vault.set_paused(&true);
+    assert_eq!(
+        s.a.try_write_off_units(&(1_001 * TK)),
+        Err(Ok(crate::AdapterError::ExceedsUnits.into()))
+    );
+    s.a.write_off_units(&(10 * TK));
+    assert_eq!(s.a.units(), 990 * TK);
+    assert_eq!(s.a.total_value(), 990 * USDC);
+}
+
+#[test]
+#[should_panic]
+fn only_owner_writes_off_units() {
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.a.dispatch(&(1_000 * USDC));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.vault.set_paused(&true);
+    s.e.set_auths(&[]);
+    s.a.write_off_units(&(10 * TK));
 }
 
 #[test]

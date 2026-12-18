@@ -88,14 +88,15 @@ struct Model {
 
 impl Model {
     /// Runs one fill through `f`, checking the loss-budget contract: an
-    /// accepted fill adds exactly its loss (gains are not netted) and leaves
+    /// accepted fill adds exactly its deviation from fair, gains included
+    /// (never netted), and leaves
     /// the window within the budget of the value it was measured on; a
     /// budget refusal happens only past that budget.
     fn fill<F>(s: &S, usdc: i128, units: i128, redemption: bool, uncounted: i128, f: F)
     where
         F: FnOnce() -> Result<(), Option<AdapterError>>,
     {
-        let loss = fill_loss(s, usdc, units, redemption);
+        let loss = fill_loss(s, usdc, units, redemption).abs();
         let (start, used) = s.a.loss_window();
         let carried = s.a.loss_carried();
         let now_value = s.a.total_value() - uncounted;
@@ -114,7 +115,7 @@ impl Model {
             Ok(()) => {
                 let (start2, used2) = s.a.loss_window();
                 assert_eq!(start2, start);
-                assert_eq!(used2, used + loss.max(0));
+                assert_eq!(used2, used + loss);
                 if loss > 0 {
                     assert!(
                         carried + used2 <= budget,
