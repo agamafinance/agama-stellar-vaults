@@ -95,7 +95,7 @@ fn setup<'a>() -> S<'a> {
     let reporter = Address::generate(&e);
     let feed = Asset::Stellar(bond.clone());
     oracle.set_reporter(&reporter, &true);
-    oracle.add_feed(&feed, &200);
+    oracle.add_feed(&feed, &200, &0);
     oracle.force_price(&feed, &CETES_PRICE, &(10 * DAY));
     let cfg = Config {
         engine: engine.clone(),

@@ -6,6 +6,7 @@ members = [
   "contracts/oracle",
   "contracts/allocation-engine",
   "adapters/private-credit",
+  "adapters/etherfuse",
   "tests/integration",
 ]
 # Vendored Certora crates: path dependencies of the `certora` feature only,
