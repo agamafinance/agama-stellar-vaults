@@ -31,6 +31,7 @@ agv-owner = multisig owner, agv-ms1..3 its signers, agv-curator, agv-operator,
 agv-reporter, agv-guardian. The USDC is Circle's testnet USDC.
 """
 import argparse
+import base64
 import json
 import os
 import subprocess
@@ -260,6 +261,13 @@ out = {
     "partner": dict(PARTNER, feedSymbol="FSHARE"),
 }
 out.update({k: v for k, v in old.items() if k in ("treasury",)})
+if out.get("treasury"):
+    # the bot's CCTP burns are pinned to this 32-byte id: until two Safe owners run SetBurnTarget, redemptions
+    # cannot leave Ethereum (SetBurnTarget and UpdatePolicy check SepoliaAddresses.ADAPTER against it)
+    raw = base64.b32decode(C["privateCreditAdapter"])
+    out["treasury"]["adapter32"] = "0x" + raw[1:33].hex()
+    log(f"ACTION: set SepoliaAddresses.ADAPTER = {out['treasury']['adapter32']}, then two Safe owners run "
+        f"evm/script/SetBurnTarget.s.sol")
 with open(DEP, "w") as f:
     json.dump(out, f, indent=2)
     f.write("\n")
