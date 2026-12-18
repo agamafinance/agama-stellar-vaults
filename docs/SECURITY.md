@@ -427,7 +427,8 @@ Open, by decision:
 
 ### Etherfuse parity
 
-The Etherfuse adapter is brought to the private-credit adapter's level (redeploy needed: contracts are immutable):
+The Etherfuse adapter is brought to the private-credit adapter's level (live since the 2026-12-18 testnet redeploy,
+with F-I and F-J):
 
 - every fill's deviation from the oracle value, gains included, is charged to a weekly loss budget (default 10 bps,
   at most 1%, `set_loss_budget`), with the same two-window carry;
