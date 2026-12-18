@@ -77,6 +77,8 @@ pub enum OracleError {
     NoAnchor = 4008,
     /// The feed is halted; only the owner's `force_price` resumes it.
     FeedIsHalted = 4009,
+    /// The caller is not the guardian.
+    NotGuardian = 4013,
     /// `unlock_secs` above `MAX_UNLOCK_SECS`.
     InvalidUnlock = 4011,
     /// At most `MAX_FEEDS` feeds: the list sits in instance storage, read on
@@ -147,6 +149,8 @@ enum DataKey {
     /// missing until the owner sets a price, so nothing is priced at a value
     /// the market has already left.
     Halted(Asset),
+    /// May halt a feed, never resume one.
+    Guardian,
     /// The feed's [`Unlock`] state, read by `unlocked_price`.
     Unlock(Asset),
     /// Ledger time the feed's target last dropped.
@@ -180,6 +184,22 @@ pub struct PriceUpdated {
     pub price: i128,
     pub timestamp: u64,
     pub forced: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianSet {
+    pub guardian: Option<Address>,
+}
+
+/// A feed halted by the guardian (monitoring saw something wrong), not by a
+/// push past the bound: reads return `None` until the owner's `force_price`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedHaltedByGuardian {
+    #[topic]
+    pub asset: Asset,
+    pub guardian: Address,
 }
 
 #[contractevent]
@@ -601,6 +621,40 @@ impl AgamaOracle {
         }
         bump(e);
         ReporterSet { reporter, allowed }.publish(e);
+    }
+
+    /// Sets (or clears) the guardian: a hot key held by monitoring that can
+    /// halt a feed, and nothing else. Only the owner resumes a feed
+    /// (`force_price`), so a leaked guardian key can freeze pricing (the vault
+    /// stops) but never set a price.
+    #[only_owner]
+    pub fn set_guardian(e: &Env, guardian: Option<Address>) {
+        match &guardian {
+            Some(g) => e.storage().instance().set(&DataKey::Guardian, g),
+            None => e.storage().instance().remove(&DataKey::Guardian),
+        }
+        bump(e);
+        GuardianSet { guardian }.publish(e);
+    }
+
+    pub fn guardian(e: &Env) -> Option<Address> {
+        e.storage().instance().get(&DataKey::Guardian)
+    }
+
+    /// Halts `asset`'s feed, for the guardian. Idempotent. Consumers read no
+    /// price until the owner confirms one with `force_price`.
+    pub fn halt(e: &Env, guardian: Address, asset: Asset) {
+        guardian.require_auth();
+        let g: Option<Address> = e.storage().instance().get(&DataKey::Guardian);
+        if g != Some(guardian.clone()) {
+            panic_with_error!(e, OracleError::NotGuardian);
+        }
+        feed(e, &asset); // unknown feed: UnknownFeed
+        let key = DataKey::Halted(asset.clone());
+        let p = e.storage().persistent();
+        p.set(&key, &true);
+        p.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        FeedHaltedByGuardian { asset, guardian }.publish(e);
     }
 
     pub fn is_halted(e: &Env, asset: Asset) -> bool {

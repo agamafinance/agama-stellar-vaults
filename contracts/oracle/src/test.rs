@@ -548,3 +548,32 @@ fn a_fall_is_dated() {
     push(&e, &c, &rep, ONE * 999 / 1000, T0 + 20);
     assert_eq!(c.last_fall(&fshare()), T0 + 20);
 }
+
+// ---------------------------------------------------------------- guardian
+
+#[test]
+fn guardian_halts_and_only_force_price_resumes() {
+    let (e, _, rep, c) = setup();
+    c.force_price(&fshare(), &ONE, &999_000);
+    let g = Address::generate(&e);
+    assert!(c.try_halt(&g, &fshare()).is_err());
+    c.set_guardian(&Some(g.clone()));
+    assert_eq!(c.guardian(), Some(g.clone()));
+    assert!(c.try_halt(&Address::generate(&e), &fshare()).is_err());
+    // Unknown feed is refused.
+    assert!(c
+        .try_halt(&g, &Asset::Other(symbol_short!("NOPE")))
+        .is_err());
+    c.halt(&g, &fshare());
+    c.halt(&g, &fshare()); // idempotent
+    assert!(c.is_halted(&fshare()));
+    let r = Sep40OracleClient::new(&e, &c.address);
+    assert!(r.lastprice(&fshare()).is_none());
+    // The reporter cannot resume it.
+    assert!(c.try_set_price(&rep, &fshare(), &ONE, &999_600).is_err());
+    assert!(c.is_halted(&fshare()));
+    // The owner confirms a price.
+    c.force_price(&fshare(), &ONE, &999_700);
+    assert!(!c.is_halted(&fshare()));
+    assert_eq!(r.lastprice(&fshare()).unwrap().price, ONE);
+}
