@@ -1,0 +1,19 @@
+# Agama testnet keeper. Deploy from the repository root:
+#   fly deploy . --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
+app = "agama-keeper-testnet"
+primary_region = "fra"
+
+[env]
+  INTERVAL = "900"
+  DATA = "/data"
+
+[mounts]
+  source = "keeper_state"
+  destination = "/data"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
