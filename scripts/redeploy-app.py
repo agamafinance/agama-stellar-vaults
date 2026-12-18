@@ -3,9 +3,11 @@
 
     python3 scripts/redeploy-app.py [deployments/testnet-app.json] [--force]
 
-1. Deploys vault, engine, oracle (FSHARE feed) and the private-credit adapter with
-   `deploy-testnet.sh`: 100% to the partner, reserve floor 0, dispatch burns USDC
-   through CCTP to the Agama account on Ethereum Sepolia. The CCTP settings
+1. Deploys vault, engine, oracle (FSHARE feed), the private-credit adapter and the
+   Etherfuse adapter with `deploy-testnet.sh`: 100% to the partner, Etherfuse
+   registered at 0% (the owner raises it), reserve floor 0, the guardian set on
+   vault, engine and oracle, dispatch burns USDC through CCTP to the treasury
+   Safe on Ethereum Sepolia. The CCTP settings
    (messenger, domain, recipient, messageTransmitter) and the `partner` section
    come from the current deployment file.
 2. The owner opens the FSHARE feed at the partner's live share price
@@ -14,7 +16,9 @@
    oracle's last price, unless `--force`.
 3. The owner seeds the vault (first deposit, never redeemed).
 4. Creates the agUSD/USDC Soroswap pool for the new agUSD.
-5. Retires the old vault: `set_deposits_closed --closed true` (holders can
+5. Hands ownership of every contract to the multisig owner (`agv-owner`, 2 of
+   agv-ms1..3): `agama` proposes, the multisig accepts (scripts/stellar_ms.py).
+6. Retires the old vault: `set_deposits_closed --closed true` (holders can
    still exit), or `pause` on an older Wasm without it. Aborts if neither
    works. The old addresses go under "retired" and the file is rewritten.
 
@@ -22,15 +26,20 @@ Resumable: the new system's addresses are kept in DEP.new as they are
 deployed; a rerun continues from there and skips every step whose effect is
 already on-chain (feed open, vault seeded, pool funded).
 
-Roles (stellar-cli identities): agama = owner, agv-curator, agv-operator,
-agv-reporter. The USDC is Circle's testnet USDC.
+Roles (stellar-cli identities): agama = deployer (owner until step 5),
+agv-owner = multisig owner, agv-ms1..3 its signers, agv-curator, agv-operator,
+agv-reporter, agv-guardian. The USDC is Circle's testnet USDC.
 """
 import argparse
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stellar_ms  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("deployment", nargs="?", default="deployments/testnet-app.json")
@@ -43,9 +52,12 @@ ONE = 10_000_000
 SEED = 100 * ONE
 POOL = 500 * ONE  # each side
 FSHARE = '{"Other":"FSHARE"}'
+CETES = "CBHO5IB4NP5PJLDZWVZWF5HGQQI524FZMI5X77RIHKY2TQO6ZK6XTMPD"  # Etherfuse CETES on testnet
+MS, MS_SIGN = "agv-owner", ["agv-ms1", "agv-ms2"]
 
 old = json.load(open(DEP))
-FSHARE = json.dumps({"Other": old.get("partner", {}).get("feedSymbol", "FSHARE")}, separators=(",", ":"))
+# deploy-testnet.sh names the feed FSHARE (neutral); an older deployment may use another symbol.
+OLD_FEED = json.dumps({"Other": old.get("partner", {}).get("feedSymbol", "FSHARE")}, separators=(",", ":"))
 assert old["network"] == "testnet", "testnet only"
 OC = old["contracts"]
 USDC = old["usdc"]
@@ -122,7 +134,8 @@ if partial:
                OPERATOR=addr("agv-operator"), REPORTER=addr("agv-reporter"), RESERVE_BPS="0",
                CANCEL_DELAY="12", OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
                CCTP_DOMAIN=str(BR["domain"]), CCTP_RECIPIENT=BR["recipient"],
-               CCTP_TRANSMITTER=BR["messageTransmitter"], PARTNER_JSON=json.dumps(PARTNER))
+               CCTP_TRANSMITTER=BR["messageTransmitter"], PARTNER_JSON=json.dumps(PARTNER),
+               GUARDIAN=addr("agv-guardian"), BOND=CETES, BOND_CAP_BPS="0")
     log("deploying" + (" (resuming)" if os.path.exists(tmp) else ""))
     print(sh(["./scripts/deploy-testnet.sh"], env=env))
 else:
@@ -140,7 +153,7 @@ else:
     adec = int(eth_quorum(asset, "0x313ce567"), 16)
     assets = int(eth_quorum(mv, "0x07a2d13a" + (10 ** dec).to_bytes(32, "big").hex()), 16)
     price = assets * ONE // 10 ** adec
-    ref = view(OC["oracle"], "lastprice", "--asset", FSHARE)
+    ref = view(OC["oracle"], "lastprice", "--asset", OLD_FEED)
     if ref:
         dev = abs(price - int(ref["price"])) * 10_000 / int(ref["price"])
         log(f"The partner {price / ONE:.7f} vs old oracle {int(ref['price']) / ONE:.7f} ({dev:.1f} bps)")
@@ -188,7 +201,25 @@ else:
                              send=False))
     log(f"pool {pair}: {POOL / ONE:.0f} agUSD / {POOL / ONE:.0f} USDC")
 
-# ---------------------------------------------------------------- 5. retire the old system
+# ---------------------------------------------------------------- 5. multisig owner
+MS_ADDR = addr(MS)
+if stellar_ms.show(MS)["signers"].get(MS_ADDR, 1) != 0:
+    raise SystemExit(f"{MS} is not a multisig yet: scripts/stellar_ms.py setup first")
+for name, cid in C.items():
+    owner = view(cid, "get_owner")
+    if owner == MS_ADDR:
+        log(f"{name}: owned by the multisig")
+        continue
+    if owner != ME:
+        raise SystemExit(f"{name}: owner is {owner}, expected {ME} or {MS_ADDR}")
+    ledger = int(json.loads(sh(["stellar", "ledger", "latest", "--network", NET, "--output", "json"]))["sequence"])
+    invoke("agama", cid, "transfer_ownership", "--new_owner", MS_ADDR, "--live_until_ledger", ledger + 2000)
+    stellar_ms.invoke(MS, MS_SIGN, cid, ["accept_ownership"])
+    if view(cid, "get_owner") != MS_ADDR:
+        raise SystemExit(f"{name}: ownership did not move to the multisig")
+    log(f"{name}: ownership accepted by the multisig (2 of 3)")
+
+# ---------------------------------------------------------------- 6. retire the old system
 # Closing deposits keeps exits open; pausing would lock holders in, so it is
 # only the fallback for an old vault Wasm without set_deposits_closed.
 try:
@@ -216,15 +247,19 @@ retired[f"soroswapPair@{tag}"] = old["soroswap"]["pair"]
 out = {
     "network": "testnet",
     "usdc": USDC,
-    "owner": new["owner"], "curator": new["curator"], "operator": new["operator"],
-    "reporter": new["reporter"],
+    "owner": MS_ADDR, "ownerSigners": sorted(k for k, w in stellar_ms.show(MS)["signers"].items() if w),
+    "ownerThreshold": stellar_ms.show(MS)["thresholds"][1],
+    "curator": new["curator"], "operator": new["operator"],
+    "reporter": new["reporter"], "guardian": new.get("guardian"),
+    "oracleResolution": new.get("oracleResolution"), "bond": new.get("bond"),
     "contracts": C,
     "soroswap": {"router": ROUTER, "pair": pair},
     "usdcIssuer": old["usdcIssuer"],
     "retired": retired,
     "partnerBridge": BR,
-    "partner": PARTNER,
+    "partner": dict(PARTNER, feedSymbol="FSHARE"),
 }
+out.update({k: v for k, v in old.items() if k in ("treasury",)})
 with open(DEP, "w") as f:
     json.dump(out, f, indent=2)
     f.write("\n")

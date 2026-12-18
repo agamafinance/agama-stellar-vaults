@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Deploys the Agama contracts to Stellar testnet and wires them together:
-# vault (agUSD), allocation engine, oracle (FSHARE feed) and the private-credit adapter,
-# which takes 100% of the capital.
+# vault (agUSD), allocation engine, oracle (FSHARE feed), the private-credit adapter,
+# which takes 100% of the capital, and (with BOND set) the Etherfuse Stablebond
+# adapter, registered at a 0% cap that the owner can raise.
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
-#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [OUT=deployments/x.json] \
-#   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=50] [FSHARE_UNLOCK_SECS=604800] \
+#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [GUARDIAN=<G..>] [OUT=deployments/x.json] \
+#   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [ORACLE_RESOLUTION=172800] \
+#   [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=30] [FSHARE_UNLOCK_SECS=604800] \
+#   [BOND=<Stablebond SAC id, e.g. CETES> BOND_CAP_BPS=0] \
 #   [CANCEL_DELAY=<ledgers, default 720>] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
 #    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
@@ -42,9 +45,17 @@ RESERVE_BPS=${RESERVE_BPS:-0}
 # make every real fill lose a few bps: 0 would refuse them all. 10 bps of value a week.
 LOSS_BUDGET_BPS=${LOSS_BUDGET_BPS:-10}
 FSHARE_MAX_AGE=${FSHARE_MAX_AGE:-$((14*DAY))}
-# fund share moves about 0.1% a week; a tight bound limits what a stolen reporter
-# key can do before the feed halts (each window is one day).
-FSHARE_MAX_DEV_BPS=${FSHARE_MAX_DEV_BPS:-50}
+# The oracle bounds each push against the price at the start of the current
+# window and of the previous one, so a stolen reporter key gains at most the
+# bound every two windows. The fund's NAV steps once a week by APY/52 (8-12%:
+# 15-23 bps). Two-day windows and a 30 bps bound: any honest step up to ~15%
+# a year passes (even two steps 5 days apart), a thief gets ~0.6% a week before
+# monitoring halts the feed (one-day windows and 50 bps allowed ~2%).
+ORACLE_RESOLUTION=${ORACLE_RESOLUTION:-$((2*DAY))}
+FSHARE_MAX_DEV_BPS=${FSHARE_MAX_DEV_BPS:-30}
+BOND=${BOND:-}
+BOND_CAP_BPS=${BOND_CAP_BPS:-0}
+GUARDIAN=${GUARDIAN:-}
 # the fund share's NAV steps once a week and the step is public on Ethereum before the
 # push: the vault's valuation releases each rise over a week, so a deposit
 # timed around the push earns only the share of the step it held through.
@@ -72,13 +83,14 @@ if [ -n "${CCTP_RECIPIENT:-}" ]; then
 fi
 
 # ---------------------------------------------------------------- progress file
-VAULT="" ENGINE="" ORACLE="" PARTNER="" SEED=""
+VAULT="" ENGINE="" ORACLE="" PARTNER="" BONDS="" SEED=""
 if [ -f "$OUT" ] && [ "$(jq -r '.deployStatus // empty' "$OUT")" = partial ]; then
   [ "$(jq -r .usdc "$OUT")" = "$USDC" ] || { echo "$OUT is a partial deploy for another USDC" >&2; exit 1; }
   VAULT=$(jq -r '.contracts.vault // empty' "$OUT")
   ENGINE=$(jq -r '.contracts.allocationEngine // empty' "$OUT")
   ORACLE=$(jq -r '.contracts.oracle // empty' "$OUT")
   PARTNER=$(jq -r '.contracts.privateCreditAdapter // empty' "$OUT")
+  BONDS=$(jq -r '.contracts.etherfuseAdapter // empty' "$OUT")
   SEED=$(jq -r '.deploySeed // empty' "$OUT")
   echo "resuming partial deploy from $OUT" >&2
 fi
@@ -89,10 +101,14 @@ save() { # $1 = partial | complete
   jq -n --arg usdc "$USDC" --arg me "$ME" --arg cur "$CURATOR" --arg op "$OPERATOR" --arg rep "$REPORTER" \
     --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson partner "$PARTNER_JSON" \
     --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$PARTNER" \
+    --arg bonds "$BONDS" --arg bond "$BOND" --arg guardian "$GUARDIAN" --argjson res "$ORACLE_RESOLUTION" \
     --arg status "$1" --arg seed "$SEED" '
     {network: "testnet", usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
+     guardian: (if $guardian == "" then null else $guardian end), oracleResolution: $res,
+     bond: (if $bond == "" then null else $bond end),
      reserveFloorBps: $reserve, partnerBridge: $bridge,
-     contracts: ({vault: $vault, allocationEngine: $engine, oracle: $oracle, privateCreditAdapter: $adapter}
+     contracts: ({vault: $vault, allocationEngine: $engine, oracle: $oracle, privateCreditAdapter: $adapter,
+                  etherfuseAdapter: $bonds}
                  | with_entries(select(.value != ""))),
      partner: $partner}
     + (if $status == "partial" then {deployStatus: "partial", deploySeed: $seed} else {} end)' > "$OUT.tmp"
@@ -134,7 +150,7 @@ deploy() { # deploy <var> <wasm> <ctor args...>
 save partial
 deploy VAULT agama_vault --owner "$ME" --asset "$USDC" --name "Agama USD" --symbol agUSD
 deploy ENGINE agama_allocation_engine --owner "$ME" --curator "$CURATOR" --vault "$VAULT" --asset "$USDC"
-deploy ORACLE agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --decimals 7 --resolution $DAY
+deploy ORACLE agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --decimals 7 --resolution "$ORACLE_RESOLUTION"
 
 step "[ \"\$(view $ORACLE is_reporter --reporter $REPORTER)\" = true ]" \
   invoke "$ORACLE" set_reporter --reporter "$REPORTER" --allowed true
@@ -165,6 +181,29 @@ step "view $ENGINE adapter_info --adapter $PARTNER" \
   invoke "$ENGINE" register_adapter --adapter "$PARTNER" --originator PARTNER --jurisdiction LU --cap_bps 10000
 step "" invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
 step "" invoke "$PARTNER" set_loss_budget --loss_budget_bps "$LOSS_BUDGET_BPS"
+
+if [ -n "$BOND" ]; then
+  # Etherfuse Stablebonds for Stellar-side partners: registered at BOND_CAP_BPS
+  # (0 = no capital until the owner raises the cap with set_adapter_cap). The
+  # bond feed is created but not opened: an empty adapter needs no price, the
+  # owner opens it (force_price) before raising the cap.
+  BOND_FEED="{\"Stellar\":\"$BOND\"}"
+  step "view $ORACLE feed_config --asset '$BOND_FEED'" \
+    invoke "$ORACLE" add_feed --asset "$BOND_FEED" --max_deviation_bps "$FSHARE_MAX_DEV_BPS" --unlock_secs 0
+  deploy BONDS agama_etherfuse_adapter --owner "$ME" --config "{
+    \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"bond\":\"$BOND\",\"operator\":\"$OPERATOR\",
+    \"oracle\":\"$ORACLE\",\"feed\":$BOND_FEED,\"max_age\":$((3*DAY)),\"max_slippage_bps\":100}"
+  step "view $ENGINE adapter_info --adapter $BONDS" \
+    invoke "$ENGINE" register_adapter --adapter "$BONDS" --originator EFUSE --jurisdiction MX --cap_bps "$BOND_CAP_BPS"
+fi
+
+if [ -n "$GUARDIAN" ]; then
+  # The guardian can only stop: pause the vault and the engine, halt a feed.
+  # Resuming is the owner's (unpause, force_price).
+  for c in "$VAULT" "$ENGINE" "$ORACLE"; do
+    step "" invoke "$c" set_guardian --guardian "\"$GUARDIAN\""
+  done
+fi
 
 save complete
 cat "$OUT"
