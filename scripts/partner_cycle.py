@@ -264,7 +264,8 @@ class Cycle:
         sw = self.p["swap"]
         if not rec.get("swapTx"):
             self.send(token_in, "approve(address,uint256)", sw["router"], amount, via="treasury")
-        min_out = amount * (10_000 - SLIPPAGE_BPS) // 10_000
+        # rounded up, as the Roles condition checks it (minOut * 10000 >= amountIn * (10000 - bps))
+        min_out = -(-amount * (10_000 - SLIPPAGE_BPS) // 10_000)
         tx = self.send(sw["router"], "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
                        f"({token_in},{token_out},{sw['fee']},{self.me},{amount},{min_out},0)", via="treasury",
                        rec=rec, key="swapTx")
