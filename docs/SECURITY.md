@@ -375,3 +375,53 @@ Neither report has a Critical or High finding. What changes for Agama is in `doc
   the matching engine (OpenZeppelin M-05, yAudit 2.7.5), and emergency mode freezes everything.
 - RUNBOOK: Ethereum orders must always be posted funded (the partner may revoke KYC for an order not honoured), and a
   posted order cannot be cancelled during `SETTLING` (OpenZeppelin L-03).
+
+## Fourteenth pass (full re-audit after the guardian, multisig and Fly keeper, 2026-12-18)
+
+Four independent reviews: the Soroban contracts, the Ethereum treasury (with read-only checks and `eth_call`
+simulations against the live Sepolia deployment), the off-chain keeper on Fly, and a key inventory checked on-chain.
+No critical finding. The live state matched the documents: Stellar owner multisig 2-of-3 with master weight 0 on all
+five contracts, guardian set, the bot refused by Roles itself on every off-policy call tried (transfers, foreign
+approvals and recipients, other domains, delegatecall, ETH, Safe and Roles admin).
+
+Fixed:
+
+- **F-I** (medium-high, adapter): a fill better than fair used no loss budget, so a stolen operator key could raise
+  `total_value` by up to the 1% slippage band per fill, and nothing let the owner remove units. Every deviation from
+  fair is now charged to the budget (gains are never netted against losses), and the owner can `write_off_units`
+  while the vault is paused (`an_operator_cannot_mint_value_with_generous_fills`, `gains_count_against_the_budget`).
+- **F-J** (low-medium, oracle): a fake fall applies at once, while forcing the price back up is released over
+  `unlock_secs`. The owner can now `restore_price` on a halted feed, at once
+  (`restore_price_undoes_a_fake_fall_at_once_on_a_halted_feed_only`).
+- **F-K** (medium, treasury policy): approvals had no amount limit (the spenders are upgradeable contracts of the
+  partner and the router), orders had no size limit, and swaps were bounded at 30 bps when the bot asks for 10.
+  Approvals are now capped (`approveMax`), posting an order draws on a daily allowance, swaps are bounded at 10 bps,
+  and the owners re-apply the whole policy with `UpdatePolicy.s.sol` (applied on Sepolia: 16 Safe transactions).
+  `TreasuryDeploy.check` also requires Roles to be the Safe's only module; `SetBurnTarget` and `UpdatePolicy`
+  refuse an adapter id other than the deployment's `treasury.adapter32`.
+- **F-L** (high, operations): the partner cycle saved its state only at the end of a step, and a Fly stop killed it
+  mid-step: a redemption could be sold or burned twice. The state is now written after every on-chain step, the
+  Ethereum hash before waiting for the receipt (a restarted run reads that receipt instead of sending again), and
+  `run.sh` finishes the step in progress on SIGTERM (`kill_timeout` 300). Checked live: a restart during a
+  redemption stopped cleanly after the receipt; a simulated kill between send and receipt resumed with one send.
+- **F-M** (medium, operations): reconciliation could judge an old block; a posted ask was not counted in flight;
+  alerts could be muted after a failed send, and amounts like 1,503 looked like HTTP 503. Fixed (fresh block only,
+  lagging RPCs set aside, posted asks in flight, 0.2% notice alert, alert de-duplication fixed).
+- **F-N** (high, keys): the 43 retired contracts (about 1,867 test USDC in old vaults) were still owned by the single
+  deployer key. Handed to the owner multisig (`scripts/handover_retired.py`).
+- Workflows: actions pinned by commit; the GitHub keeper fallback refuses to send unless the Fly keeper is stopped.
+  Fly image pinned by digest, stellar-cli and cast checked against pinned sha256.
+- The swap minimum is rounded up, as the Roles condition checks it (with the bound at exactly 10 bps a rounded-down
+  minimum would have been refused).
+
+Open, by decision:
+
+- The Etherfuse adapter lacks the private-credit protections (no loss budget, `dispatch` pays the operator and does
+  not check the pause, `recognise_bonds` needs no pause) and its bond feed would need its own bound and relay. Its
+  cap stays 0% until it is brought to parity; see [GOVERNANCE.md](GOVERNANCE.md).
+- Testnet keys: the three Stellar signers and the three Safe owners each sit on one machine, so testnet multisigs
+  show the flow, not the protection. Mainnet: hardware wallets held apart, the bot key never next to owner keys.
+- Every hot key is on Fly and, for the manual fallback, in GitHub secrets. Mainnet: no curator, operator or partner
+  key on the keeper machine, the guardian on separate infrastructure, and the GitHub copies removed or behind a
+  protected environment.
+- The guardian cannot stop the operator's booking calls; `write_off_units` is the repair.

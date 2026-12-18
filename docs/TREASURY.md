@@ -21,11 +21,11 @@ and the fork tests check it.
 
 | Target | Function | Conditions |
 |---|---|---|
-| USDC | `approve` | spender = the swap router or CCTP's TokenMessengerV2 |
-| AUSD | `approve` | spender = the swap router or the fund's matching engine |
-| fund shares | `approve` | spender = the matching engine |
-| SwapRouter02 | `exactInputSingle` | USDC ↔ AUSD only, fee tier fixed, recipient = the Safe, `amountIn` within the daily swap allowance, **`amountOutMinimum` ≥ `amountIn` − 30 bps** (custom condition) |
-| matching engine | `postOrder`, `cancelOrder` | instrument = the fund, tranche 0, **price = NAV (10000 bps)**, payer = receiver = the Safe, no ERC-3009 funding |
+| USDC | `approve` | spender = the swap router or CCTP's TokenMessengerV2, **amount ≤ `approveMax`** |
+| AUSD | `approve` | spender = the swap router or the fund's matching engine, amount ≤ `approveMax` |
+| fund shares | `approve` | spender = the matching engine, amount ≤ `approveMax` |
+| SwapRouter02 | `exactInputSingle` | USDC ↔ AUSD only, fee tier fixed, recipient = the Safe, `amountIn` within the daily swap allowance, **`amountOutMinimum` ≥ `amountIn` − 10 bps** (custom condition) |
+| matching engine | `postOrder`, `cancelOrder` | instrument = the fund, tranche 0, **price = NAV (10000 bps)**, payer = receiver = the Safe, no ERC-3009 funding; a posted `amount` draws on the daily order allowance |
 | TokenMessengerV2 | `depositForBurn` | domain = Stellar (27), `mintRecipient` = `destinationCaller` = **the Agama adapter**, token = USDC, `amount` within the daily burn allowance, **`maxFee` ≤ 3 bps of `amount`** (custom condition) |
 
 Everything else is refused by Roles before it reaches the Safe: transfers, approvals to anyone else, any other
@@ -41,17 +41,24 @@ Both are immutable, ownerless, and never revert (a refusal is `(false, reason)`)
 
 Lesson taken from reviewing live Roles setups: pinning recipients is not enough. A liquidity bot whose range and
 minimum amounts are free can be made to sell at any price, so every economic parameter here is bounded: swap output,
-order price, CCTP fee, daily volumes.
+order price, CCTP fee, daily volumes, approval amounts (the spenders are upgradeable: a standing unlimited approval
+would turn an upgrade gone wrong into a loss of the whole balance).
+
+Testnet values: 10 bps per swap, 3 bps CCTP fee, 10,000 a day of swaps, burns and orders, approvals up to 10,000.
+To change them, the owners re-apply the policy: [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol), one
+Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17).
 
 ## If a key leaks
 
 | Key | Can | Cannot |
 |---|---|---|
-| bot | swap USDC ↔ AUSD at ≥ 1:1 − 30 bps, post orders at NAV for the Safe, burn USDC to the Agama adapter on Stellar, up to 50,000 a day each | move anything anywhere else, change the policy, approve anyone else |
+| bot | swap USDC ↔ AUSD at ≥ 1:1 − 10 bps, post orders at NAV for the Safe, burn USDC to the Agama adapter on Stellar, up to 10,000 a day each | move anything anywhere else, change the policy, approve anyone else or above the cap |
 | one Safe owner | nothing alone (threshold 2) | |
 | two Safe owners | everything (that is the multisig) | |
 
-The bot's worst case is a bounded cost (30 bps per swap within the daily allowance), never theft. The owners can
+The bot's worst case is a bounded cost (10 bps per swap within the daily allowance, about 10 USDC a day on
+testnet), never theft. Selling every share or burning USDC nobody books is a nuisance the daily allowances bound and
+the Stellar-side reconciliation catches. The owners can
 remove the bot (`assignRoles`), lower the allowances or disable the module at any time.
 
 ## Deployment
@@ -92,7 +99,7 @@ Safe's fund shares with the adapter's units every round; a lasting shortfall mak
 | Safe | `0x1309D147F7dbb22F15E7112e8e1810D352236B56` (2-of-3) |
 | Roles | `0x1A90dD27a02Bc45509C0B6b25D7E4B913B199771`, role `agama-cycle` |
 | bot | `0x0c7154ACbFC182A02e8B3AaA269fDAD16A9E941b` |
-| StableSwapMinOutCondition | `0xaFEFB5F95B09b255f3323feadCf35B420e21a282` (30 bps) |
+| StableSwapMinOutCondition | `0xaFEFB5F95B09b255f3323feadCf35B420e21a282` (bound set per scope: 10 bps) |
 | CctpMaxFeeCondition | `0x3d321E08795483Db7E7aBe16428A38fB3c343Ae7` (3 bps) |
 
 The three testnet owner keys and the bot key live outside the repository. On the partner's dedicated set, Agama's
