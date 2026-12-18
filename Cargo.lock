@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "agama-interfaces",
  "agama-oracle",
+ "proptest",
  "soroban-sdk",
  "stellar-access",
  "stellar-macros",

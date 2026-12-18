@@ -19,3 +19,4 @@ agama-interfaces = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 agama-oracle = { path = "../../contracts/oracle" }
+proptest = { workspace = true }
