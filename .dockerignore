@@ -1,0 +1,5 @@
+target
+evm
+.git
+node_modules
+**/test_snapshots
