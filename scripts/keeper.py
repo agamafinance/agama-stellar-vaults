@@ -169,8 +169,11 @@ class Keeper:
         self.net = d["network"]
         self.c = d["contracts"]
         self.dry = a.dry_run
+        self.watch = a.watch
+        self.silent_after = a.silent_after
         self.reporter_key = a.reporter
-        self.reporter = sh(["stellar", "keys", "address", a.reporter])
+        # the watchdog holds no reporter key: it only reads, and freezes through the guardian
+        self.reporter = None if a.watch else sh(["stellar", "keys", "address", a.reporter])
         self.caller = a.caller
         self.refresh = a.refresh
         self.allow_stale_nav = a.allow_stale_nav
@@ -193,7 +196,7 @@ class Keeper:
                   "last_pushed": None, "transit": None, "stall": 0, "last_ttl": 0, "recon": 0}
         if self.state_file and os.path.exists(self.state_file):
             self.s.update(json.load(open(self.state_file)))
-        if d.get("reporter") and d["reporter"] != self.reporter:
+        if not a.watch and d.get("reporter") and d["reporter"] != self.reporter:
             self.log("WARN", f"--reporter {a.reporter} is not the deployment's reporter")
         self.startup_checks()
 
@@ -314,7 +317,7 @@ class Keeper:
         note = "" if (self.share_dec, self.asset_dec) == (6, 6) else " (scaled)"
         self.log("INFO", f"partner: chain {self.t['chain']}, {len(urls)}/{len(self.t['rpcs'])} RPCs agree, "
                          f"Master Vault decimals {self.share_dec}, asset decimals {self.asset_dec}{note}")
-        if not self.view(self.c["oracle"], "is_reporter", "--reporter", self.reporter):
+        if self.reporter and not self.view(self.c["oracle"], "is_reporter", "--reporter", self.reporter):
             self.log("ALERT", f"{self.reporter_key} is not an allowed reporter on the oracle")
 
     def read_partner(self):
@@ -634,7 +637,8 @@ class Keeper:
     def freeze(self, why):
         """The guardian stops everything it can stop; it cannot resume anything."""
         if not self.guardian:
-            self.log("ALERT", f"freeze needed ({why}) but no --guardian: the owner must pause")
+            self.log("ALERT", f"freeze needed ({why}): the guardian watchdog freezes if the gap lasts; "
+                              "else the owner pauses")
             return
         g = sh(["stellar", "keys", "address", self.guardian])
         steps = [(self.c["oracle"], "halt", "--guardian", g, "--asset", FSHARE),
@@ -686,9 +690,29 @@ class Keeper:
         if ok and not self.dry:
             self.s["last_ttl"] = time.time()
 
+    def liveness(self):
+        """Watchdog: the keeper re-pushes the fund share price at least every --refresh, so a price older than
+        --silent-after means the keeper (or its reporter key) has stopped, whatever the reason."""
+        oracle = self.c["oracle"]
+        if self.view(oracle, "is_halted", "--asset", FSHARE):
+            self.log("ALERT", "watch: the fund share feed is halted: the vault is frozen until the owner acts")
+            return
+        last = self.view(oracle, "lastprice", "--asset", FSHARE)
+        if not last:
+            self.log("ALERT", "watch: the fund share feed has no price")
+            return
+        age = int(time.time()) - int(last["timestamp"])
+        if age > self.silent_after:
+            self.log("ALERT", f"watch: no fund share price for {age / 3600:.1f} h: the keeper looks down "
+                              f"(check fly status -a agama-keeper-testnet)")
+        else:
+            self.log("INFO", f"watch: last fund share price {age // 60} min old: keeper alive")
+
     def round(self):
         self.s["round"] += 1
-        for step in (self.reconcile, self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl):
+        steps = (self.reconcile, self.liveness) if self.watch else (
+            self.reconcile, self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl)
+        for step in steps:
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
@@ -741,6 +765,11 @@ def main():
                     help="gap between the adapter's units and the Safe's shares that counts as a breach")
     ap.add_argument("--recon-rounds", type=int, default=2,
                     help="consecutive breaching rounds before the guardian freezes")
+    ap.add_argument("--watch", action="store_true",
+                    help="watchdog mode (separate machine, guardian key only): reconciliation and keeper "
+                         "liveness, nothing else")
+    ap.add_argument("--silent-after", type=int, default=3 * 3600,
+                    help="watch: alert when the fund share price is older than this (keeper down)")
     a = ap.parse_args()
     k = Keeper(a)
     if a.dry_run:
