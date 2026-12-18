@@ -26,3 +26,25 @@ jobs:
         run: stellar contract build
       - name: Test
         run: cargo test --locked --workspace
+
+  evm:
+    # Ethereum treasury: Safe + Zodiac Roles policy and its custom conditions.
+    # Unit tests always; fork tests against Sepolia's live contracts (partner's
+    # dedicated set, Uniswap pool, CCTP).
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: evm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Format
+        run: forge fmt --check
+      - name: Build
+        run: forge build
+      - name: Test (unit + Sepolia fork)
+        env:
+          SEPOLIA_RPC_URL: https://ethereum-sepolia-rpc.publicnode.com
+        run: forge test -vv

@@ -3,14 +3,22 @@
 the private-credit adapter has in transit into fund shares and books them, and
 sells shares back when the vault's redemption queue needs USDC.
 
-    PARTNER_OPERATOR_KEY=0x... python3 scripts/partner_cycle.py \
+    PARTNER_OPERATOR_KEY=0x... TREASURY_BOT_KEY=0x... python3 scripts/partner_cycle.py \
         --deployment deployments/testnet-app.json [--state cycle-state.json] [--dry-run]
 
-TESTNET ONLY. On the dedicated set Agama's Ethereum account is KYC'd, holds the
-matching engine's OPERATOR and STRATEGIC roles and the oracle's OPERATOR role, so
-one run plays the weekly cycle the partner runs in production. USDC <-> AUSD goes
-through a Uniswap V3 pool (`partner.swap`: on Sepolia a USDC / mock AUSD pool
-Agama seeded, fee 100, like the mainnet pool), with a minimum output.
+Custody: everything on Ethereum (the USDC CCTP mints, the AUSD, the fund's shares)
+sits in the treasury Safe (`treasury.safe`, owners' multisig). The bot
+(TREASURY_BOT_KEY) holds nothing: it acts on the Safe through Zodiac Roles, which
+only lets it approve the router/engine/CCTP, swap USDC <-> AUSD back to the Safe
+with a minimum output, post orders at NAV for the Safe, and burn USDC to the
+Agama adapter on Stellar (evm/src/TreasuryPolicy.sol).
+
+TESTNET ONLY. On the dedicated set Agama's Ethereum account (PARTNER_OPERATOR_KEY)
+holds the matching engine's OPERATOR and STRATEGIC roles and the oracle's
+OPERATOR role, so one run also plays the partner's side of the weekly cycle
+(fund NAV, window, matching). USDC <-> AUSD goes through a Uniswap V3 pool
+(`partner.swap`: on Sepolia a USDC / mock AUSD pool Agama seeded, fee 100, like
+the mainnet pool).
 
 Subscription (adapter `in_transit` > 0, the CCTP USDC has landed):
   swap USDC -> AUSD, funded BID at NAV (price 10000), fresh NAV, SETTLING,
@@ -107,43 +115,68 @@ def filled(tx, engine, order_hash, side):
 
 
 class Cycle:
-    def __init__(self, d, key, dry):
-        self.d, self.p, self.dry, self.key = d, d["partner"], dry, key
+    def __init__(self, d, partner_key, bot_key, dry):
+        self.d, self.p, self.dry = d, d["partner"], dry
         self.rpc = self.p["rpcs"][0]
-        self.me = d["partnerBridge"]["recipient"]
+        t = d["treasury"]
+        # The treasury Safe holds everything on Ethereum: the USDC CCTP mints, the AUSD, the fund's shares.
+        # The bot holds nothing and acts on the Safe only through Zodiac Roles, within the role's scopes.
+        self.me, self.roles, self.role_key = t["safe"], t["roles"], t["roleKey"]
+        if d["partnerBridge"]["recipient"].lower() != self.me.lower():
+            raise SystemExit("partnerBridge.recipient must be the treasury Safe")
+        # Testnet only: the partner's side (fund NAV, matching window, matching) is played by Agama's account,
+        # which holds those roles on the dedicated set. On mainnet the partner runs it.
+        self.keys = {"partner": partner_key, "bot": bot_key}
+        self.addr = {k: run("cast", "wallet", "address", "--private-key", v) if v else None
+                     for k, v in self.keys.items()}
+        if self.addr["bot"] and self.addr["bot"].lower() != t["bot"].lower():
+            raise SystemExit("TREASURY_BOT_KEY is not the treasury's bot")
         self.c = d["contracts"]
         self.adapter = self.c["privateCreditAdapter"]
         self.net = d["network"]
         self.usdc = USDC_ETH[self.net]
-        self.nonce = None
+        self.nonce = {}
 
     # ------------------------------------------------------------ plumbing
 
     def call(self, to, sig, *args):
         return run("cast", "call", to, sig, *map(str, args), "--rpc-url", self.rpc).split()[0]
 
-    def send(self, to, sig, *args):
+    def send(self, to, sig, *args, via="partner"):
+        """Sends as the partner's account, or as the bot through Roles (`via="treasury"`): the call is then
+        executed by the Safe, and Roles refuses it unless the role's scopes allow it."""
+        if via == "treasury":
+            data = run("cast", "calldata", sig, *map(str, args))
+            tx = self._send("bot", self.roles, "execTransactionWithRole(address,uint256,bytes,uint8,bytes32,bool)",
+                            to, 0, data, 0, self.role_key, "true")
+        else:
+            tx = self._send("partner", to, sig, *args)
+        log("INFO", f"eth: {sig.split('(')[0]}{' (Safe, via Roles)' if via == 'treasury' else ''} "
+                    f"{tx['transactionHash']}")
+        return tx
+
+    def _send(self, who, to, sig, *args):
         # A load-balanced RPC can estimate gas or hand out a nonce from a node a block behind (the window
         # change just sent is not seen yet): retry a few times, re-reading the nonce on nonce errors.
+        me = self.addr[who]
         for attempt in range(6):
-            if self.nonce is None:
-                self.nonce = int(run("cast", "nonce", self.me, "--block", "pending", "--rpc-url", self.rpc))
+            if self.nonce.get(who) is None:
+                self.nonce[who] = int(run("cast", "nonce", me, "--block", "pending", "--rpc-url", self.rpc))
             try:
                 tx = json.loads(run("cast", "send", to, sig, *map(str, args), "--rpc-url", self.rpc,
-                                    "--private-key", self.key, "--nonce", str(self.nonce), "--json"))
+                                    "--private-key", self.keys[who], "--nonce", str(self.nonce[who]), "--json"))
                 break
             except RuntimeError as e:
                 msg = str(e)
                 if attempt == 5 or not any(k in msg for k in ("estimate gas", "nonce", "underpriced")):
                     raise
                 if "estimate gas" not in msg:
-                    self.nonce = None
+                    self.nonce[who] = None
                 log("WARN", f"eth: {sig.split('(')[0]} retry {attempt + 1}: {msg[-120:]}")
                 time.sleep(4)
-        self.nonce += 1
+        self.nonce[who] += 1
         if tx.get("status") not in ("0x1", 1, "1"):
             raise RuntimeError(f"{sig.split('(')[0]} reverted: {tx.get('transactionHash')}")
-        log("INFO", f"eth: {sig.split('(')[0]} {tx['transactionHash']}")
         return tx
 
     def soroban(self, contract, fn, *args, send=True):
@@ -188,10 +221,10 @@ class Cycle:
         """Exact-input swap through the configured pool, at most SLIPPAGE_BPS under 1:1 (both 6 dp).
         Returns what was received, from the receipt."""
         sw = self.p["swap"]
-        self.send(token_in, "approve(address,uint256)", sw["router"], amount)
+        self.send(token_in, "approve(address,uint256)", sw["router"], amount, via="treasury")
         min_out = amount * (10_000 - SLIPPAGE_BPS) // 10_000
         tx = self.send(sw["router"], "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
-                       f"({token_in},{token_out},{sw['fee']},{self.me},{amount},{min_out},0)")
+                       f"({token_in},{token_out},{sw['fee']},{self.me},{amount},{min_out},0)", via="treasury")
         got = transferred(tx, token_out, self.me)
         if got < min_out:
             raise RuntimeError(f"swap gave {got}, under the minimum {min_out}")
@@ -220,21 +253,30 @@ class Cycle:
             if o["expiry"] < time.time() + 300:
                 raise RuntimeError(f"order {o['hash'][:10]} never posted and about to expire: clear it from the state")
             self.window(PRE_WINDOW)
-            self.send(token, "approve(address,uint256)", p["matchingEngine"], amount)
-            self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true")
+            self.send(token, "approve(address,uint256)", p["matchingEngine"], amount, via="treasury")
+            self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true", via="treasury")
             st = POSTED
         return st, signed
 
     def preflight(self):
-        p, me = self.p, self.me
+        p, me, partner = self.p, self.me, self.addr["partner"]
+        t = self.d["treasury"]
+
+        def role(contract, who, name):
+            return self.call(contract, "operators(address,bytes32)(bool)", who,
+                             self.call(contract, f"{name}()(bytes32)")) == "true"
+
         checks = {
-            "KYC": int(self.call(p["registry"], "isKYC(address)(uint256)", me)) > 0,
-            "matching OPERATOR": self.call(p["matchingEngine"], "operators(address,bytes32)(bool)", me,
-                                           self.call(p["matchingEngine"], "OPERATOR_ROLE()(bytes32)")) == "true",
-            "matching STRATEGIC": self.call(p["matchingEngine"], "operators(address,bytes32)(bool)", me,
-                                            self.call(p["matchingEngine"], "STRATEGIC_ROLE()(bytes32)")) == "true",
-            "oracle OPERATOR": self.call(p["oracle"], "operators(address,bytes32)(bool)", me,
-                                         self.call(p["oracle"], "OPERATOR_ROLE()(bytes32)")) == "true",
+            "Safe KYC": int(self.call(p["registry"], "isKYC(address)(uint256)", me)) > 0,
+            "Roles is a module of the Safe": self.call(me, "isModuleEnabled(address)(bool)", self.roles) == "true",
+            "the Safe owns Roles": self.call(self.roles, "owner()(address)").lower() == me.lower(),
+            "Roles acts on the Safe": self.call(self.roles, "avatar()(address)").lower() == me.lower()
+            and self.call(self.roles, "target()(address)").lower() == me.lower(),
+            "bot enabled on Roles": self.call(self.roles, "isModuleEnabled(address)(bool)", t["bot"]) == "true",
+            "Safe threshold >= 2": int(self.call(me, "getThreshold()(uint256)")) >= 2,
+            "matching OPERATOR (partner side)": role(p["matchingEngine"], partner, "OPERATOR_ROLE"),
+            "matching STRATEGIC (partner side)": role(p["matchingEngine"], partner, "STRATEGIC_ROLE"),
+            "oracle OPERATOR (partner side)": role(p["oracle"], partner, "OPERATOR_ROLE"),
             "AUSD accepted": self.call(p["matchingEngine"], "paymentTokensAccepted(address)(bool)",
                                        p["asset"]) == "true",
             "asset matches": self.call(p["masterVault"], "asset()(address)").lower() == p["asset"].lower(),
@@ -339,10 +381,10 @@ class Cycle:
             bps = next(f["minimumFee"] for f in fees if f["finalityThreshold"] == 1000)
             max_fee = r["usdc"] * bps // 10_000 + 1
             dest = contract_bytes32(self.adapter)
-            self.send(self.usdc, "approve(address,uint256)", TOKEN_MESSENGER[self.net], r["usdc"])
+            self.send(self.usdc, "approve(address,uint256)", TOKEN_MESSENGER[self.net], r["usdc"], via="treasury")
             tx = self.send(TOKEN_MESSENGER[self.net],
                            "depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)",
-                           r["usdc"], STELLAR_DOMAIN, dest, self.usdc, dest, max_fee, 1000)
+                           r["usdc"], STELLAR_DOMAIN, dest, self.usdc, dest, max_fee, 1000, via="treasury")
             r["burnTx"] = tx["transactionHash"]
         if not r["received"]:
             m = None
@@ -375,14 +417,18 @@ def main():
     if d["network"] != "testnet" or not d["partner"].get("dedicatedSet"):
         log("ALERT", "partner_cycle runs on the testnet dedicated set only")
         return 1
-    key = os.environ.get("PARTNER_OPERATOR_KEY")
-    if not key and not a.dry_run:
-        log("ALERT", "PARTNER_OPERATOR_KEY not set; nothing sent")
+    if not d.get("treasury"):
+        log("ALERT", "no treasury Safe in the deployment")
+        return 1
+    partner_key = os.environ.get("PARTNER_OPERATOR_KEY")
+    bot_key = os.environ.get("TREASURY_BOT_KEY")
+    if not partner_key or (not bot_key and not a.dry_run):
+        log("ALERT", "PARTNER_OPERATOR_KEY (partner side) and TREASURY_BOT_KEY (Roles member) are needed")
         return 1
     st = {}
     if a.state and os.path.exists(a.state):
         st = json.load(open(a.state))
-    c = Cycle(d, key, a.dry_run)
+    c = Cycle(d, partner_key, bot_key, a.dry_run)
     failed = 0
     try:
         c.preflight()
