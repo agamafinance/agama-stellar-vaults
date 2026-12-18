@@ -1,6 +1,6 @@
 name: keeper
 
-# One keeper round (scripts/keeper.py --once) every hour: fund share price relay,
+# One keeper round (scripts/keeper.py --once) on demand: fund share price relay,
 # redemption queue, sweep of new deposits to the partner, health checks, daily TTL
 # extension. Each run lasts about a minute; nothing runs in between. Signers
 # come from repository secrets: AGV_REPORTER_TOML (oracle reporter),
@@ -9,9 +9,9 @@ name: keeper
 # last two the sweep is skipped. These are testnet keys: on mainnet the curator
 # and operator stay off CI. Round state survives between runs in the cache.
 
+# The testnet keeper runs continuously on Fly.io (deploy/fly, every 15 minutes). This workflow is the
+# manual fallback only: two keepers at once would race on nonces and round state, so it has no schedule.
 on:
-  schedule:
-    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
