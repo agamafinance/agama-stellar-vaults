@@ -106,9 +106,11 @@ def sh(args, timeout=300):
             raise RuntimeError(f"{' '.join(args[:3])} timed out after {timeout} s")
         if p.returncode == 0:
             return p.stdout.strip()
-        err = p.stderr.strip()
-        if not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN")):
-            raise RuntimeError(err or "failed")
+        # the error is on stderr, or on stdout under --quiet: never report an empty one
+        err = (p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
+        if not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN",
+                                      "queue full")):
+            raise RuntimeError(err)
         time.sleep(4 * (attempt + 1))
     raise RuntimeError(err)
 
@@ -198,7 +200,7 @@ class Keeper:
     # ------------------------------------------------------------ stellar
 
     def call(self, source, contract, fn, *args, send=True):
-        cmd = ["stellar", "contract", "invoke", "--quiet", "--network", self.net, "--source", source,
+        cmd = ["stellar", "contract", "invoke", "--network", self.net, "--source", source,
                "--id", contract]
         if not send:
             cmd += ["--send", "no"]
