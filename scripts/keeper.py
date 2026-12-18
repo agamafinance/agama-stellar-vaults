@@ -88,16 +88,22 @@ SEL_BALANCE_OF = "70a08231"  # balanceOf(address)
 NAV_MAX_AGE = 14 * 86_400  # the partner treats a NAV as stale after one missed week
 BLOCK_MAX_AGE = 600  # a pinned block older than this is refused
 TRANSIT_STUCK = 20 * 3600
+IN_FLIGHT_MAX = 48 * 3600  # a redemption in flight longer than this is reported, not silently netted
+RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
+HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
 TTL_LEDGERS = 1_036_800  # 60 days
 # the SEP-40 feed of the fund share, set from the deployment's partner.feedSymbol
 FSHARE = '{"Other":"FSHARE"}'
 EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
-def sh(args):
+def sh(args, timeout=300):
     err = ""
     for attempt in range(4):
-        p = subprocess.run(args, capture_output=True, text=True)
+        try:
+            p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{' '.join(args[:3])} timed out after {timeout} s")
         if p.returncode == 0:
             return p.stdout.strip()
         err = p.stderr.strip()
@@ -166,6 +172,8 @@ class Keeper:
         self.caller = a.caller
         self.refresh = a.refresh
         self.allow_stale_nav = a.allow_stale_nav
+        if a.allow_stale_nav and self.net != "testnet":
+            sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
         self.stall_rounds = a.stall_rounds
         self.min_xlm = a.min_xlm
         self.state_file = a.state
@@ -269,6 +277,13 @@ class Keeper:
                 live.append(u)
             except Exception as e:
                 self.log("WARN", f"fund share: RPC {host(u)} unreachable ({type(e).__name__})")
+        if heads:  # a lagging RPC must not drag the pinned block back to old state
+            median = sorted(heads)[len(heads) // 2]
+            for u, h in list(zip(live, heads)):
+                if h < median - HEAD_LAG_MAX:
+                    self.log("WARN", f"fund share: RPC {host(u)} is {median - h} blocks behind; set aside")
+                    live.remove(u)
+                    heads.remove(h)
         if len(live) < self.t["min_rpcs"]:
             raise Disagreement(f"only {len(live)} RPCs on chain {self.t['chain']}, need {self.t['min_rpcs']}")
         number = min(heads) - self.t["confirmations"]
@@ -562,12 +577,20 @@ class Keeper:
     # ------------------------------------------------------------ reconciliation
 
     def in_flight_units(self):
-        """Units sold on Ethereum whose USDC has not reached the adapter yet
-        (the cycle's redemption in progress, after the sale)."""
+        """Units that left the Safe's balance for a redemption whose USDC has not reached the adapter
+        yet: from the ask's posting (the shares sit in the matching engine's escrow) to the receipt."""
         if not self.cycle_state or not os.path.exists(self.cycle_state):
             return 0
-        r = json.load(open(self.cycle_state)).get("redeem")
-        if r and r.get("ausd") is not None and not r.get("received"):
+        try:
+            r = json.load(open(self.cycle_state)).get("redeem")
+        except ValueError:
+            self.log("ALERT", "reconcile: cycle state unreadable; nothing counted in flight")
+            return 0
+        if r and (r.get("posted") or r.get("ausd") is not None) and not r.get("received"):
+            age = int(time.time()) - int(r.get("since") or time.time())
+            if age > IN_FLIGHT_MAX:
+                self.log("ALERT", f"reconcile: a redemption of {int(r['units']) / 10 ** self.share_dec:,.6f} units "
+                                  f"has been in flight for {age // 3600} h: check the cycle state")
             return int(r["units"])
         return 0
 
@@ -575,7 +598,13 @@ class Keeper:
         if not self.treasury:
             return
         safe = self.treasury["safe"]
-        number, _, _, urls, _ = self.pin_block()
+        number, bts, _, urls, _ = self.pin_block()
+        age = int(time.time()) - bts
+        if age > BLOCK_MAX_AGE or number < self.s["last_block"]:
+            # old state can show fewer shares (a false freeze) or more (a hidden gap): no verdict this round
+            self.log("WARN", f"reconcile: pinned block {number} is {age} s old (last seen {self.s['last_block']}); "
+                             f"skipped this round")
+            return
         data = "0x" + SEL_BALANCE_OF + safe[2:].lower().rjust(64, "0")
         shares = int(self.eth_call(self.t["master_vault"], data, hex(number), urls), 16)
         units = int(self.view(self.c["privateCreditAdapter"], "units"))
@@ -588,6 +617,8 @@ class Keeper:
         if gap * BPS <= expected * self.recon_bps or gap <= 1:
             if -gap * BPS > max(expected, 1) * self.recon_bps:
                 self.log("WARN", f"reconcile: {what}: surplus on the Safe (the adapter undervalues)")
+            elif gap > 1 and gap * BPS > expected * RECON_NOTICE_BPS:
+                self.log("ALERT", f"reconcile: {what}: small gap, under the freeze threshold; look into it")
             else:
                 self.log("INFO", f"reconcile: {what}: ok")
             self.s["recon"] = 0
