@@ -28,7 +28,8 @@ holders' USDC until they exit, so it must not stay under one hot key.
 
 ## Guardian: can stop, cannot resume
 
-A hot key held by monitoring (the keeper). Set by the owner on three contracts:
+A hot key held by monitoring: the guardian watchdog, a machine separate from the keeper (see Reconciliation). Set
+by the owner on three contracts:
 
 | Contract | Guardian call | Effect | Undone by (owner only) |
 | --- | --- | --- | --- |
@@ -92,10 +93,22 @@ If the adapter claims more than 2% above what the Safe holds for two rounds in a
 share feed and pauses the engine and the vault. A surplus on the Safe only warns: the adapter then undervalues and
 nobody gains.
 
+The guardian key does not live on the keeper machine. A separate Fly app, `agama-guardian-testnet` (London; the
+keeper is in Frankfurt), holds only that key and runs [`deploy/fly/watch.sh`](../deploy/fly/watch.sh) every 15
+minutes: the same reconciliation, freezing after 8 breaching rounds (2 h: it cannot see a redemption in flight, which
+normally lasts minutes), and a liveness check: the keeper re-pushes the fund share price at least hourly, so a price
+older than 3 h raises "the keeper looks down". The keeper itself still reconciles every round and alerts on a gap
+(above 0.2% a notice, above 2% a breach), without the power to freeze. A compromised keeper machine can no longer
+both cause a gap and suppress the freeze.
+
 ```sh
-python3 scripts/keeper.py --deployment deployments/testnet-app.json --guardian agv-guardian \
-  [--recon-bps 200] [--recon-rounds 2] [--cycle-state cycle-state.json]
+# the watchdog round, by hand
+python3 scripts/keeper.py --deployment deployments/testnet-app.json --once --watch --caller agv-guardian \
+  --guardian agv-guardian --cycle-state /nonexistent --recon-rounds 8 --silent-after 10800
 ```
+
+Both machines ping healthchecks.io after every round (`HEALTHCHECK_URL`, checks `agama-keeper-testnet` and
+`agama-guardian-testnet`, period 15 min, grace 30 min): if either machine dies, an email goes out within 45 minutes.
 
 ## After a Stellar redeploy
 

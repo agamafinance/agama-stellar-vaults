@@ -21,6 +21,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY scripts/keeper.py scripts/cctp_relay.py scripts/partner_cycle.py scripts/alert.py scripts/
 COPY deployments/testnet-app.json deployments/
-COPY deploy/fly/run.sh /app/run.sh
+COPY deploy/fly/run.sh deploy/fly/watch.sh /app/
 ENV PYTHONUNBUFFERED=1
 CMD ["/app/run.sh"]

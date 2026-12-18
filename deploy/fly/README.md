@@ -15,7 +15,8 @@ Round state (`keeper-state.json`, `relay-state.json`, `cycle-state.json`) lives 
 
 | Secret | What |
 | --- | --- |
-| `AGV_REPORTER_TOML`, `AGV_KEEPER_TOML`, `AGV_CURATOR_TOML`, `AGV_OPERATOR_TOML`, `AGV_GUARDIAN_TOML` | stellar-cli identity files (`~/.config/stellar/identity/agv-*.toml`) |
+| `AGV_REPORTER_TOML`, `AGV_KEEPER_TOML`, `AGV_CURATOR_TOML`, `AGV_OPERATOR_TOML` | stellar-cli identity files (`~/.config/stellar/identity/agv-*.toml`) |
+| `HEALTHCHECK_URL` | healthchecks.io ping after every round (dead-man switch, check `agama-keeper-testnet`) |
 | `RELAYER_KEY` | Sepolia relayer, no role, a little ETH |
 | `TREASURY_BOT_KEY` | the Safe's Roles member (holds nothing) |
 | `PARTNER_OPERATOR_KEY` | testnet only: the partner's side of the dedicated set |
@@ -41,6 +42,18 @@ python3 scripts/alert.py send "test"          # locally, with the two variables 
 Token: create a bot with @BotFather. Chat id: send the bot a message, then read `chat.id` from
 `https://api.telegram.org/bot<token>/getUpdates`.
 
+## Guardian watchdog (separate app)
+
+`agama-guardian-testnet` (London) runs [`watch.sh`](watch.sh) from the same image with only `AGV_GUARDIAN_TOML`,
+the Telegram secrets and its own `HEALTHCHECK_URL`: Safe/adapter reconciliation with the power to freeze (8 rounds,
+2 h) and keeper liveness (fund share price older than 3 h). The keeper machine has no guardian key.
+
+```sh
+fly deploy . --config deploy/fly/watch.toml --dockerfile deploy/fly/Dockerfile --ha=false
+{ printf 'AGV_GUARDIAN_TOML="""\n'; cat ~/.config/stellar/identity/agv-guardian.toml; printf '"""\n'; } \
+  | fly secrets import -a agama-guardian-testnet      # multi-line secrets: triple quotes
+```
+
 ## Deploy
 
 ```sh
@@ -50,8 +63,10 @@ fly logs -a agama-keeper-testnet
 fly machine restart <id> -a agama-keeper-testnet     # a round now instead of waiting
 ```
 
-The GitHub `keeper` workflow is the manual fallback (no schedule). Never run both at once: they share nonces and
-state. Mainnet keeps the curator, operator and partner keys off this machine.
+The GitHub `keeper` workflow is the manual fallback (no schedule). Its signers are secrets of the protected `keeper`
+environment (none at repository level): a run waits for a maintainer's approval, only from `main`, and refuses to
+send unless the Fly keeper is confirmed stopped (they share nonces, not state). Mainnet keeps the curator, operator
+and partner keys off this machine.
 
 **Validated 2026-12-18**, Fly alone: 150 USDC deposited, swept, burned to the Safe, subscribed (150.688860 units);
 150 agUSD queued, 150.280035 units redeemed through Roles, burned back, received, queue paid, 149.9753399 USDC

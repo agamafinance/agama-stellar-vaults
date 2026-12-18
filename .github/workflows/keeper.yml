@@ -3,7 +3,7 @@ name: keeper
 # One keeper round (scripts/keeper.py --once) on demand: fund share price relay,
 # redemption queue, sweep of new deposits to the partner, health checks, daily TTL
 # extension. Each run lasts about a minute; nothing runs in between. Signers
-# come from repository secrets: AGV_REPORTER_TOML (oracle reporter),
+# come from the `keeper` environment's secrets (required reviewer, main only): AGV_REPORTER_TOML (oracle reporter),
 # AGV_KEEPER_TOML (fee payer, no role on any contract), and, for the sweep,
 # AGV_CURATOR_TOML (allocate) and AGV_OPERATOR_TOML (dispatch). Without the
 # last two the sweep is skipped. These are testnet keys: on mainnet the curator
@@ -34,6 +34,9 @@ jobs:
   round:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # the signers are secrets of the protected `keeper` environment, not of the repository: a run waits for a
+    # maintainer's approval and only the main branch can use it
+    environment: keeper
     steps:
       - name: One keeper at a time
         # Fly and this workflow share the signers but not the round state: both sending at once could
