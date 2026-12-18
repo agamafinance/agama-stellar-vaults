@@ -120,6 +120,17 @@ owners re-point it ([`SetBurnTarget.s.sol`](../evm/script/SetBurnTarget.s.sol), 
 `SepoliaAddresses.ADAPTER` to it first, the script refuses any other. To change the rest of the policy (caps,
 allowances, slippage), the owners re-apply it whole with [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol).
 
+The order that worked on 2026-12-18 (redeploy for the fourteenth-pass fixes and Etherfuse parity):
+
+1. Stop the Fly keeper (`fly machine stop`: it finishes its step) and check `/data/cycle-state.json` has no open leg.
+2. Wind down the old adapter before the burn target moves: `partner_cycle.py --redeem-all` (Safe sells every share,
+   burns the USDC to the **old** adapter), then a keeper round **with `--curator` only**: with `--operator` the
+   sweep sends the returned USDC straight back to the fund. Curator `deallocate` what the adapter holds idle.
+3. `redeploy-app.py`: new contracts, feed, seed, pool, multisig ownership, old vault deposits closed (by the
+   multisig when it owns the old vault; exits stay open).
+4. `SepoliaAddresses.ADAPTER` = `treasury.adapter32`, two owners run `SetBurnTarget.s.sol`; check ExecutionSuccess.
+5. Sync the app's copy of the deployment file, redeploy both Fly apps, start the keeper, watch its first round.
+
 ## Testnet drill, 2026-12-18
 
 On the redeployed testnet system (owner `GDCN4IDO…M6SM`, guardian `GBMQNIWI…UDPQ`):
