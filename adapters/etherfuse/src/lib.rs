@@ -25,14 +25,24 @@
 //! × price`, where the price is the bond's SEP-40 price (Etherfuse publishes
 //! one on-chain, base USD), refused when older than `max_age`. Fills are
 //! checked against that price within `max_slippage_bps`.
+//!
+//! Same protections as the private-credit adapter (fourteenth pass): every
+//! fill's deviation from fair, gains included, is charged to a weekly loss
+//! budget; nothing is dispatched while the vault is paused or while its
+//! redeem queue needs the idle USDC; what the operator holds for the adapter
+//! (USDC and bonds in transit, valued) is capped by `max_transit`, 0 until the
+//! owner sets it; `recognise_bonds` needs the vault paused like every other
+//! booking that moves the share price by the owner's hand.
 
 #[cfg(test)]
 mod test;
 
-use agama_interfaces::{value_of, Asset, Sep40OracleClient, StrategyAdapter, BPS};
+use agama_interfaces::{
+    value_of, Asset, Sep40OracleClient, StrategyAdapter, StrategyAdapterClient, BPS,
+};
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    panic_with_error, token, Address, Env,
+    panic_with_error, token, Address, Env, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_macros::only_owner;
@@ -58,7 +68,20 @@ pub enum AdapterError {
     RenounceDisabled = 7009,
     /// More bonds recognised than the adapter holds unaccounted.
     NoSurplusBonds = 7010,
+    /// The fills' deviation from fair in the current 7-day window would pass
+    /// the loss budget.
+    LossBudgetExceeded = 7012,
+    /// Nothing is dispatched while the vault is paused.
+    VaultPaused = 7013,
+    /// The vault's redeem queue needs this idle USDC.
+    QueueWaiting = 7014,
+    /// The operator would hold more than `max_transit` for the adapter.
+    TransitCapExceeded = 7015,
 }
+
+pub const LOSS_WINDOW_SECS: u64 = 7 * 86_400;
+pub const DEFAULT_LOSS_BUDGET_BPS: u32 = 10;
+pub const MAX_LOSS_BUDGET_BPS: u32 = 100;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +111,37 @@ enum DataKey {
     /// token balance: a bond transfer from anyone must not change the value
     /// (or make an empty adapter depend on a price).
     BondsHeld,
+    LossBudget,
+    /// (start, used, carried, base, carried base): see `loss_windows`.
+    LossWindow,
+    /// Most the operator may hold for the adapter (USDC and valued bonds in
+    /// transit), in vault-asset units. 0 (the default): nothing leaves.
+    MaxTransit,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorSet {
+    pub operator: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LimitsSet {
+    pub max_age: u64,
+    pub max_slippage_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LossBudgetSet {
+    pub loss_budget_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxTransitSet {
+    pub max_transit: i128,
 }
 
 #[contractevent]
@@ -185,11 +239,15 @@ fn positive(e: &Env, amount: i128) {
 #[contractclient(name = "EngineViewClient")]
 pub trait EngineView {
     fn vault(env: Env) -> Address;
+    fn adapters(env: Env) -> Vec<Address>;
 }
 
 #[contractclient(name = "VaultPauseClient")]
 pub trait VaultPause {
     fn paused(env: Env) -> bool;
+    /// USDC the redeem queue is owed beyond the vault's liquid assets, given
+    /// the engine's deployed value.
+    fn queue_shortfall_given(env: Env, deployed: i128) -> i128;
 }
 
 /// Write-offs move the share price down at once: done with the vault paused.
@@ -230,11 +288,84 @@ fn bonds_value(e: &Env, c: &Config, bonds: i128) -> i128 {
     .unwrap_or_else(|| panic_with_error!(e, AdapterError::Overflow))
 }
 
+fn value(e: &Env, c: &Config) -> i128 {
+    let bonds = held(e, c) + get(e, &DataKey::BondsInTransit);
+    balance(e, &c.asset) + get(e, &DataKey::UsdcInTransit) + bonds_value(e, c, bonds)
+}
+
+/// What the operator holds for the adapter, valued.
+fn in_transit(e: &Env, c: &Config) -> i128 {
+    get(e, &DataKey::UsdcInTransit) + bonds_value(e, c, get(e, &DataKey::BondsInTransit))
+}
+
+fn check_transit_cap(e: &Env, c: &Config) {
+    let cap: i128 = e
+        .storage()
+        .instance()
+        .get(&DataKey::MaxTransit)
+        .unwrap_or(0);
+    if in_transit(e, c) > cap {
+        panic_with_error!(e, AdapterError::TransitCapExceeded);
+    }
+}
+
+/// `usdc` must be within `max_slippage_bps` of the oracle value of `bonds`,
+/// and its deviation from that value, gains included (a fill booked better
+/// than fair raises the share price for whoever exits next), must fit in the
+/// window's loss budget. Measured before the fill moves anything.
 fn check_fill(e: &Env, c: &Config, usdc: i128, bonds: i128) {
     let fair = bonds_value(e, c, bonds);
     if (usdc - fair).abs() * BPS > fair * c.max_slippage_bps as i128 {
         panic_with_error!(e, AdapterError::SlippageTooHigh);
     }
+    let deviation = (usdc - fair).abs();
+    if deviation > 0 {
+        charge(e, c, deviation);
+    }
+}
+
+fn loss_budget_bps(e: &Env) -> u32 {
+    e.storage()
+        .instance()
+        .get(&DataKey::LossBudget)
+        .unwrap_or(DEFAULT_LOSS_BUDGET_BPS)
+}
+
+/// The current 7-day window and the loss carried from the one before it when
+/// that one ended less than a window ago, so any 7-day span is bounded, not
+/// only each window (same scheme as the private-credit adapter).
+fn loss_windows(e: &Env) -> (u64, i128, i128, i128, i128) {
+    let now = e.ledger().timestamp();
+    let stored = e
+        .storage()
+        .instance()
+        .get::<_, (u64, i128, i128, i128, i128)>(&DataKey::LossWindow);
+    match stored {
+        Some(w) if now < w.0.saturating_add(LOSS_WINDOW_SECS) => w,
+        Some((start, loss, _, base, _)) if now < start.saturating_add(2 * LOSS_WINDOW_SECS) => {
+            (now, 0, loss, 0, base)
+        }
+        _ => (now, 0, 0, 0, 0),
+    }
+}
+
+fn charge(e: &Env, c: &Config, deviation: i128) {
+    let (start, used, prev, stored_base, prev_base) = loss_windows(e);
+    let now_value = value(e, c);
+    let base = if used == 0 {
+        now_value
+    } else {
+        now_value.max(stored_base)
+    };
+    let limit = if prev > 0 { base.max(prev_base) } else { base };
+    let budget = limit * loss_budget_bps(e) as i128 / BPS;
+    if prev + used + deviation > budget {
+        panic_with_error!(e, AdapterError::LossBudgetExceeded);
+    }
+    e.storage().instance().set(
+        &DataKey::LossWindow,
+        &(start, used + deviation, prev, base, prev_base),
+    );
 }
 
 #[contractimpl]
@@ -251,8 +382,10 @@ impl EtherfuseAdapter {
     #[only_owner]
     pub fn set_operator(e: &Env, operator: Address) {
         let mut c = config(e);
-        c.operator = operator;
+        c.operator = operator.clone();
         e.storage().instance().set(&DataKey::Config, &c);
+        bump(e);
+        OperatorSet { operator }.publish(e);
     }
 
     #[only_owner]
@@ -262,6 +395,40 @@ impl EtherfuseAdapter {
         c.max_slippage_bps = max_slippage_bps;
         validate(e, &c);
         e.storage().instance().set(&DataKey::Config, &c);
+        bump(e);
+        LimitsSet {
+            max_age,
+            max_slippage_bps,
+        }
+        .publish(e);
+    }
+
+    /// Most the fills may deviate from the oracle in a 7-day window, in bps of
+    /// the position's value, at most `MAX_LOSS_BUDGET_BPS`.
+    #[only_owner]
+    pub fn set_loss_budget(e: &Env, loss_budget_bps: u32) {
+        if loss_budget_bps > MAX_LOSS_BUDGET_BPS {
+            panic_with_error!(e, AdapterError::InvalidConfig);
+        }
+        e.storage()
+            .instance()
+            .set(&DataKey::LossBudget, &loss_budget_bps);
+        bump(e);
+        LossBudgetSet { loss_budget_bps }.publish(e);
+    }
+
+    /// Most the operator may hold for the adapter at once (USDC and valued
+    /// bonds in transit): the custody the operator's key is trusted with.
+    #[only_owner]
+    pub fn set_max_transit(e: &Env, max_transit: i128) {
+        if max_transit < 0 {
+            panic_with_error!(e, AdapterError::InvalidConfig);
+        }
+        e.storage()
+            .instance()
+            .set(&DataKey::MaxTransit, &max_transit);
+        bump(e);
+        MaxTransitSet { max_transit }.publish(e);
     }
 
     /// Recognises a loss on USDC sent to the operator for a purchase that
@@ -295,19 +462,40 @@ impl EtherfuseAdapter {
     // ------------------------------------------------------------ buy
 
     /// Sends idle USDC to the operator, who swaps it for bonds via Etherfuse.
+    /// Not while the vault is paused, not what the redeem queue needs, and
+    /// never past `max_transit` held by the operator.
     pub fn dispatch(e: &Env, usdc: i128) {
         let c = config(e);
         c.operator.require_auth();
         positive(e, usdc);
-        if usdc > balance(e, &c.asset) {
+        let engine = EngineViewClient::new(e, &c.engine);
+        let vault = VaultPauseClient::new(e, &engine.vault());
+        if vault.paused() {
+            panic_with_error!(e, AdapterError::VaultPaused);
+        }
+        let idle = balance(e, &c.asset);
+        if usdc > idle {
             panic_with_error!(e, AdapterError::InsufficientIdle);
         }
-        token::Client::new(e, &c.asset).transfer(&e.current_contract_address(), &c.operator, &usdc);
+        // The engine's value, this adapter included (the vault cannot call
+        // back into an adapter on the stack), as the private-credit adapter.
+        let me = e.current_contract_address();
+        let mut deployed = value(e, &c);
+        for a in engine.adapters().iter() {
+            if a != me {
+                deployed += StrategyAdapterClient::new(e, &a).total_value();
+            }
+        }
+        if idle - usdc < vault.queue_shortfall_given(&deployed) {
+            panic_with_error!(e, AdapterError::QueueWaiting);
+        }
+        token::Client::new(e, &c.asset).transfer(&me, &c.operator, &usdc);
         put(
             e,
             &DataKey::UsdcInTransit,
             get(e, &DataKey::UsdcInTransit) + usdc,
         );
+        check_transit_cap(e, &c);
         Dispatched { usdc }.publish(e);
     }
 
@@ -360,6 +548,7 @@ impl EtherfuseAdapter {
             &DataKey::BondsInTransit,
             get(e, &DataKey::BondsInTransit) + bonds,
         );
+        check_transit_cap(e, &c);
         BondsDispatched { bonds }.publish(e);
     }
 
@@ -413,12 +602,30 @@ impl EtherfuseAdapter {
         held(e, &config(e))
     }
 
+    pub fn loss_budget_bps(e: &Env) -> u32 {
+        loss_budget_bps(e)
+    }
+
+    /// (window start, deviation charged in it).
+    pub fn loss_window(e: &Env) -> (u64, i128) {
+        let (start, used, _, _, _) = loss_windows(e);
+        (start, used)
+    }
+
+    pub fn max_transit(e: &Env) -> i128 {
+        e.storage()
+            .instance()
+            .get(&DataKey::MaxTransit)
+            .unwrap_or(0)
+    }
+
     /// Books bonds that reached the adapter outside `confirm_purchase` /
-    /// `cancel_sale` (a plain transfer back from the operator). Owner only:
-    /// it raises the vault's value.
+    /// `cancel_sale` (a plain transfer back from the operator). Owner only,
+    /// vault paused: it raises the vault's value at once.
     #[only_owner]
     pub fn recognise_bonds(e: &Env, bonds: i128) {
         positive(e, bonds);
+        require_vault_paused(e, &config(e).engine);
         let held = held(e, &config(e));
         if bonds > balance(e, &config(e).bond) - held {
             panic_with_error!(e, AdapterError::NoSurplusBonds);
@@ -435,9 +642,7 @@ impl StrategyAdapter for EtherfuseAdapter {
     }
 
     fn total_value(e: Env) -> i128 {
-        let c = config(&e);
-        let bonds = held(&e, &c) + get(&e, &DataKey::BondsInTransit);
-        balance(&e, &c.asset) + get(&e, &DataKey::UsdcInTransit) + bonds_value(&e, &c, bonds)
+        value(&e, &config(&e))
     }
 
     fn available(e: Env) -> i128 {
