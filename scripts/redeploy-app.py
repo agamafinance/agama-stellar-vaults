@@ -28,7 +28,7 @@ already on-chain (feed open, vault seeded, pool funded).
 
 Roles (stellar-cli identities): agama = deployer (owner until step 5),
 agv-owner = multisig owner, agv-ms1..3 its signers, agv-curator, agv-operator,
-agv-reporter, agv-guardian. The USDC is Circle's testnet USDC.
+agv-reporter, agv-guardian, agv-ef-operator (the Etherfuse adapter's own operator). The USDC is Circle's testnet USDC.
 """
 import argparse
 import base64
@@ -136,7 +136,8 @@ if partial:
                CANCEL_DELAY="12", OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
                CCTP_DOMAIN=str(BR["domain"]), CCTP_RECIPIENT=BR["recipient"],
                CCTP_TRANSMITTER=BR["messageTransmitter"], PARTNER_JSON=json.dumps(PARTNER),
-               GUARDIAN=addr("agv-guardian"), BOND=CETES, BOND_CAP_BPS="0")
+               GUARDIAN=addr("agv-guardian"), BOND=CETES, BOND_CAP_BPS="0",
+               BOND_OPERATOR=addr("agv-ef-operator"))
     log("deploying" + (" (resuming)" if os.path.exists(tmp) else ""))
     print(sh(["./scripts/deploy-testnet.sh"], env=env))
 else:
@@ -253,6 +254,7 @@ out = {
     "curator": new["curator"], "operator": new["operator"],
     "reporter": new["reporter"], "guardian": new.get("guardian"),
     "oracleResolution": new.get("oracleResolution"), "bond": new.get("bond"),
+    "bondOperator": new.get("bondOperator"),
     "contracts": C,
     "soroswap": {"router": ROUTER, "pair": pair},
     "usdcIssuer": old["usdcIssuer"],

@@ -8,7 +8,7 @@
 #   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [GUARDIAN=<G..>] [OUT=deployments/x.json] \
 #   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [ORACLE_RESOLUTION=172800] \
 #   [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=30] [FSHARE_UNLOCK_SECS=604800] \
-#   [BOND=<Stablebond SAC id, e.g. CETES> BOND_CAP_BPS=0] \
+#   [BOND=<Stablebond SAC id, e.g. CETES> BOND_CAP_BPS=0 BOND_OPERATOR=<G..> BOND_MAX_DEV_BPS=300] \
 #   [CANCEL_DELAY=<ledgers, default 720>] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
 #    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
@@ -55,6 +55,11 @@ ORACLE_RESOLUTION=${ORACLE_RESOLUTION:-$((2*DAY))}
 FSHARE_MAX_DEV_BPS=${FSHARE_MAX_DEV_BPS:-30}
 BOND=${BOND:-}
 BOND_CAP_BPS=${BOND_CAP_BPS:-0}
+# The Etherfuse operator is its own account (it holds bonds and USDC in transit for that adapter
+# only). A Stablebond priced in USD moves with its currency (CETES: MXN, ~1% on a bad day), so its
+# feed gets a wider bound than the fund share's weekly NAV step.
+BOND_OPERATOR=${BOND_OPERATOR:-$OPERATOR}
+BOND_MAX_DEV_BPS=${BOND_MAX_DEV_BPS:-300}
 GUARDIAN=${GUARDIAN:-}
 # the fund share's NAV steps once a week and the step is public on Ethereum before the
 # push: the vault's valuation releases each rise over a week, so a deposit
@@ -102,10 +107,11 @@ save() { # $1 = partial | complete
     --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson partner "$PARTNER_JSON" \
     --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$PARTNER" \
     --arg bonds "$BONDS" --arg bond "$BOND" --arg guardian "$GUARDIAN" --argjson res "$ORACLE_RESOLUTION" \
-    --arg status "$1" --arg seed "$SEED" '
+    --arg bop "$BOND_OPERATOR" --arg status "$1" --arg seed "$SEED" '
     {network: "testnet", usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
      guardian: (if $guardian == "" then null else $guardian end), oracleResolution: $res,
      bond: (if $bond == "" then null else $bond end),
+     bondOperator: (if $bond == "" then null else $bop end),
      reserveFloorBps: $reserve, partnerBridge: $bridge,
      contracts: ({vault: $vault, allocationEngine: $engine, oracle: $oracle, privateCreditAdapter: $adapter,
                   etherfuseAdapter: $bonds}
@@ -186,12 +192,13 @@ if [ -n "$BOND" ]; then
   # Etherfuse Stablebonds for Stellar-side partners: registered at BOND_CAP_BPS
   # (0 = no capital until the owner raises the cap with set_adapter_cap). The
   # bond feed is created but not opened: an empty adapter needs no price, the
-  # owner opens it (force_price) before raising the cap.
+  # owner opens it (force_price) before raising the cap. The adapter's transit cap
+  # (set_max_transit) is 0 too: the operator holds nothing until the owner sets it.
   BOND_FEED="{\"Stellar\":\"$BOND\"}"
   step "view $ORACLE feed_config --asset '$BOND_FEED'" \
-    invoke "$ORACLE" add_feed --asset "$BOND_FEED" --max_deviation_bps "$FSHARE_MAX_DEV_BPS" --unlock_secs 0
+    invoke "$ORACLE" add_feed --asset "$BOND_FEED" --max_deviation_bps "$BOND_MAX_DEV_BPS" --unlock_secs 0
   deploy BONDS agama_etherfuse_adapter --owner "$ME" --config "{
-    \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"bond\":\"$BOND\",\"operator\":\"$OPERATOR\",
+    \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"bond\":\"$BOND\",\"operator\":\"$BOND_OPERATOR\",
     \"oracle\":\"$ORACLE\",\"feed\":$BOND_FEED,\"max_age\":$((3*DAY)),\"max_slippage_bps\":100}"
   step "view $ENGINE adapter_info --adapter $BONDS" \
     invoke "$ENGINE" register_adapter --adapter "$BONDS" --originator EFUSE --jurisdiction MX --cap_bps "$BOND_CAP_BPS"
