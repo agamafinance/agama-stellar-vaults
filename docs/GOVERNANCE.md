@@ -23,7 +23,8 @@ signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them 
 
 `scripts/redeploy-app.py` deploys with a plain key, wires everything, then hands every contract to the multisig in
 two steps: the deployer calls `transfer_ownership`, the multisig calls `accept_ownership`. The deployer keeps no
-role.
+role. Retired contracts are handed over the same way (`scripts/handover_retired.py`): an old vault keeps its
+holders' USDC until they exit, so it must not stay under one hot key.
 
 ## Guardian: can stop, cannot resume
 
@@ -36,7 +37,19 @@ A hot key held by monitoring (the keeper). Set by the owner on three contracts:
 | vault | `guardian_pause(guardian)` | deposits, queue requests and processing stop; claims and agUSD transfers work | `unpause` |
 
 All three are idempotent, so a repeated alarm never fails. A leaked guardian key can stop the system, never move or
-price anything. `set_guardian(None)` removes it.
+price anything. `set_guardian(None)` removes it: if the guardian key itself is suspect, remove it first, then
+`unpause`, or it pauses again right after. The guardian does not stop the operator's booking calls
+(`confirm_subscription`, `receive_redemption`, `book_received`); every fill stays within the slippage band and the
+loss budget, and bad units are removed with `write_off_units` (below).
+
+## Repairs (owner, vault paused)
+
+| What went wrong | Repair |
+| --- | --- |
+| units booked that the Safe does not hold (stolen operator key, reconciliation gap) | adapter `write_off_units(units)` |
+| USDC dispatched that will never be invested | adapter `write_off_transit(amount)` |
+| a stolen reporter key pushed the price down | guardian `halt`, then oracle `restore_price(asset, price, ts)`: the price applies at once (a `force_price` rise would be released over 7 days) |
+| a move past the bound halted the feed | oracle `force_price` (falls at once, rises released over 7 days) |
 
 ## Split between adapters
 
@@ -50,6 +63,12 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
 
 Lowering a cap blocks new money; what the adapter holds still comes back (`deallocate`). Before raising the
 Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter needs no price, a funded one does.
+
+**The Etherfuse cap stays at 0% for now.** That adapter does not have the private-credit protections yet: no loss
+budget on fills, `dispatch` pays its operator directly and ignores the pause, and `recognise_bonds` needs no pause.
+Its bond feed (priced in USDC, moved by the peso) would also halt at a 30 bps bound, and a halted feed stops the whole
+vault once the adapter holds bonds. Before any cap above 0: bring the adapter to parity, give it its own operator
+key, a wider per-feed bound and a keeper relay for its price.
 
 ## Price bound
 
@@ -83,7 +102,9 @@ python3 scripts/keeper.py --deployment deployments/testnet-app.json --guardian a
 A new adapter has a new contract id. The bot's Roles policy only burns USDC to the adapter it names, so two Safe
 owners re-point it ([`SetBurnTarget.s.sol`](../evm/script/SetBurnTarget.s.sol), the call is
 `TreasuryPolicy.burnScopeCall`). Until then, redemptions stop at the burn with "refused by the Roles policy
-(parameter not allowed)".
+(parameter not allowed)". `redeploy-app.py` writes the new id to `treasury.adapter32`; set
+`SepoliaAddresses.ADAPTER` to it first, the script refuses any other. To change the rest of the policy (caps,
+allowances, slippage), the owners re-apply it whole with [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol).
 
 ## Testnet drill, 2026-12-18
 

@@ -11,13 +11,14 @@ import {IRoles, ConditionFlat, ParameterType, Operator, ExecutionOptions} from "
 ///
 /// | target               | function           | conditions                                                          |
 /// |----------------------|--------------------|---------------------------------------------------------------------|
-/// | USDC                 | approve            | spender = swap router or CCTP TokenMessenger                         |
-/// | AUSD                 | approve            | spender = swap router or the fund's matching engine                  |
-/// | fund shares          | approve            | spender = the matching engine                                        |
+/// | USDC                 | approve            | spender = swap router or CCTP TokenMessenger, amount <= approveMax   |
+/// | AUSD                 | approve            | spender = swap router or the fund's matching engine, same cap        |
+/// | fund shares          | approve            | spender = the matching engine, same cap                              |
 /// | swap router          | exactInputSingle   | USDC <-> AUSD only, fee tier fixed, recipient = Safe, amountIn within |
 /// |                      |                    | the daily swap allowance, minimum out >= 1:1 - maxLoss (custom)      |
 /// | matching engine      | postOrder          | instrument = the fund, tranche 0, price = NAV (10000 bps), payer =   |
-/// |                      |                    | receiver = Safe, no ERC-3009 funding                                 |
+/// |                      |                    | receiver = Safe, no ERC-3009 funding, amount within the daily order  |
+/// |                      |                    | allowance                                                            |
 /// | matching engine      | cancelOrder        | same order constraints                                               |
 /// | CCTP TokenMessenger  | depositForBurn     | domain = Stellar, mintRecipient = destinationCaller = the Agama      |
 /// |                      |                    | adapter, token = USDC, amount within the daily burn allowance,       |
@@ -44,6 +45,8 @@ library TreasuryPolicy {
         uint16 burnMaxFeeBps;
         uint128 swapPerDay; // in token units (USDC and AUSD share decimals)
         uint128 burnPerDay;
+        uint128 orderPerDay; // AUSD (bids) and shares (asks) posted, both 6 decimals
+        uint256 approveMax; // no standing unlimited approval: an upgraded spender could pull it all
     }
 
     uint256 internal constant NAV_PRICE = 10_000;
@@ -71,48 +74,84 @@ library TreasuryPolicy {
         return keccak256(abi.encodePacked(roleKey, "burn"));
     }
 
-    /// Applies the whole policy. The caller must be the Roles owner (the deployer, before it hands ownership to
-    /// the Safe). Idempotent for scopes; resets the allowances to full.
-    function apply_(IRoles roles, Policy memory p) internal {
-        bytes32 k = p.roleKey;
+    function orderAllowanceKey(bytes32 roleKey) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(roleKey, "order"));
+    }
 
+    /// Applies the whole policy. The caller must be the Roles owner (the deployer, before it hands ownership to
+    /// the Safe).
+    function apply_(IRoles roles, Policy memory p) internal {
         roles.enableModule(p.bot);
         bytes32[] memory keys = new bytes32[](1);
-        keys[0] = k;
+        keys[0] = p.roleKey;
         bool[] memory member = new bool[](1);
         member[0] = true;
         roles.assignRoles(p.bot, keys, member);
+        bytes[] memory calls = scopeCalls(p, uint64(block.timestamp));
+        for (uint256 i; i < calls.length; i++) {
+            (bool ok, bytes memory ret) = address(roles).call(calls[i]);
+            if (!ok) {
+                assembly {
+                    revert(add(ret, 32), mload(ret))
+                }
+            }
+        }
+    }
 
+    /// Every Roles call that scopes the role and sets its allowances (full), in order. Idempotent: the Safe's
+    /// owners re-apply them to change the policy (script/UpdatePolicy.s.sol); `apply_` runs them at deployment.
+    function scopeCalls(Policy memory p, uint64 start) internal pure returns (bytes[] memory c) {
+        // the policy refuses what it cannot bound: every cap must be set
+        require(p.approveMax > 0 && p.orderPerDay > 0 && p.swapPerDay > 0 && p.burnPerDay > 0, "unbounded policy");
+        bytes32 k = p.roleKey;
+        c = new bytes[](16);
         address[] memory two = new address[](2);
         address[] memory one = new address[](1);
+        uint256 i;
 
-        roles.scopeTarget(k, p.usdc);
+        c[i++] = abi.encodeCall(IRoles.scopeTarget, (k, p.usdc));
         two[0] = p.swapRouter;
         two[1] = p.tokenMessenger;
-        roles.scopeFunction(k, p.usdc, APPROVE, approveTo(two), ExecutionOptions.None);
+        c[i++] = _scope(k, p.usdc, APPROVE, approveTo(two, p.approveMax));
 
-        roles.scopeTarget(k, p.ausd);
+        c[i++] = abi.encodeCall(IRoles.scopeTarget, (k, p.ausd));
         two[0] = p.swapRouter;
         two[1] = p.matchingEngine;
-        roles.scopeFunction(k, p.ausd, APPROVE, approveTo(two), ExecutionOptions.None);
+        c[i++] = _scope(k, p.ausd, APPROVE, approveTo(two, p.approveMax));
 
-        roles.scopeTarget(k, p.fundShares);
+        c[i++] = abi.encodeCall(IRoles.scopeTarget, (k, p.fundShares));
         one[0] = p.matchingEngine;
-        roles.scopeFunction(k, p.fundShares, APPROVE, approveTo(one), ExecutionOptions.None);
+        c[i++] = _scope(k, p.fundShares, APPROVE, approveTo(one, p.approveMax));
 
-        roles.scopeTarget(k, p.swapRouter);
-        roles.scopeFunction(k, p.swapRouter, EXACT_INPUT_SINGLE, swap(p), ExecutionOptions.None);
+        c[i++] = abi.encodeCall(IRoles.scopeTarget, (k, p.swapRouter));
+        c[i++] = _scope(k, p.swapRouter, EXACT_INPUT_SINGLE, swap(p));
 
-        roles.scopeTarget(k, p.matchingEngine);
-        roles.scopeFunction(k, p.matchingEngine, POST_ORDER, order(p, true), ExecutionOptions.None);
-        roles.scopeFunction(k, p.matchingEngine, CANCEL_ORDER, order(p, false), ExecutionOptions.None);
+        c[i++] = abi.encodeCall(IRoles.scopeTarget, (k, p.matchingEngine));
+        c[i++] = _scope(k, p.matchingEngine, POST_ORDER, order(p, true));
+        c[i++] = _scope(k, p.matchingEngine, CANCEL_ORDER, order(p, false));
 
-        roles.scopeTarget(k, p.tokenMessenger);
-        roles.scopeFunction(k, p.tokenMessenger, DEPOSIT_FOR_BURN, burn(p), ExecutionOptions.None);
+        c[i++] = abi.encodeCall(IRoles.scopeTarget, (k, p.tokenMessenger));
+        c[i++] = burnScopeCall(p);
 
         uint64 day = 1 days;
-        roles.setAllowance(swapAllowanceKey(k), p.swapPerDay, p.swapPerDay, p.swapPerDay, day, uint64(block.timestamp));
-        roles.setAllowance(burnAllowanceKey(k), p.burnPerDay, p.burnPerDay, p.burnPerDay, day, uint64(block.timestamp));
+        c[i++] = abi.encodeCall(
+            IRoles.setAllowance, (swapAllowanceKey(k), p.swapPerDay, p.swapPerDay, p.swapPerDay, day, start)
+        );
+        c[i++] = abi.encodeCall(
+            IRoles.setAllowance, (burnAllowanceKey(k), p.burnPerDay, p.burnPerDay, p.burnPerDay, day, start)
+        );
+        c[i++] = abi.encodeCall(
+            IRoles.setAllowance, (orderAllowanceKey(k), p.orderPerDay, p.orderPerDay, p.orderPerDay, day, start)
+        );
+        assert(i == c.length);
+    }
+
+    function _scope(bytes32 k, address target, bytes4 selector, ConditionFlat[] memory conditions)
+        private
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodeCall(IRoles.scopeFunction, (k, target, selector, conditions, ExecutionOptions.None));
     }
 
     /// Roles call that points the bot's CCTP burns at `p.adapter` (a redeployed Stellar adapter). Only the Roles
@@ -125,19 +164,20 @@ library TreasuryPolicy {
 
     // ------------------------------------------------------------------ condition trees
 
-    /// approve(spender, amount): spender is one of `spenders`, any amount.
-    function approveTo(address[] memory spenders) internal pure returns (ConditionFlat[] memory c) {
+    /// approve(spender, amount): spender is one of `spenders`, amount at most `max`.
+    function approveTo(address[] memory spenders, uint256 max) internal pure returns (ConditionFlat[] memory c) {
+        bytes memory cap = abi.encode(max + 1); // LessThan is strict
         if (spenders.length == 1) {
             c = new ConditionFlat[](3);
             c[0] = _n(0, ParameterType.Calldata, Operator.Matches, "");
             c[1] = _n(0, ParameterType.Static, Operator.EqualTo, abi.encode(spenders[0]));
-            c[2] = _n(0, ParameterType.Static, Operator.Pass, "");
+            c[2] = _n(0, ParameterType.Static, Operator.LessThan, cap);
             return c;
         }
         c = new ConditionFlat[](3 + spenders.length);
         c[0] = _n(0, ParameterType.Calldata, Operator.Matches, "");
         c[1] = _n(0, ParameterType.None, Operator.Or, "");
-        c[2] = _n(0, ParameterType.Static, Operator.Pass, "");
+        c[2] = _n(0, ParameterType.Static, Operator.LessThan, cap);
         for (uint256 i; i < spenders.length; i++) {
             c[3 + i] = _n(1, ParameterType.Static, Operator.EqualTo, abi.encode(spenders[i]));
         }
@@ -181,7 +221,10 @@ library TreasuryPolicy {
         c[f + 0] = _n(o, ParameterType.Static, Operator.Pass, ""); // orderType: BID or ASK
         c[f + 1] = _n(o, ParameterType.Static, Operator.EqualTo, abi.encode(p.fundShares)); // instrument
         c[f + 2] = _n(o, ParameterType.Static, Operator.EqualTo, abi.encode(uint256(0))); // trancheId
-        c[f + 3] = _n(o, ParameterType.Static, Operator.Pass, ""); // amount
+        // amount: posting counts against the daily order allowance, cancelling does not
+        c[f + 3] = withDeposit
+            ? _n(o, ParameterType.Static, Operator.WithinAllowance, abi.encode(orderAllowanceKey(p.roleKey)))
+            : _n(o, ParameterType.Static, Operator.Pass, "");
         c[f + 4] = _n(o, ParameterType.Static, Operator.EqualTo, abi.encode(NAV_PRICE)); // price = NAV
         c[f + 5] = _n(o, ParameterType.Static, Operator.EqualToAvatar, ""); // payer
         c[f + 6] = _n(o, ParameterType.Static, Operator.EqualToAvatar, ""); // receiver

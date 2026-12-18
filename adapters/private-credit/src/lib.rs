@@ -231,6 +231,12 @@ pub struct WrittenOff {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnitsWrittenOff {
+    pub units: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dispatched {
     pub amount: i128,
 }
@@ -582,12 +588,13 @@ fn try_fill(
     if (usdc - fair).abs() * BPS > fair * c.max_slippage_bps as i128 {
         return Err(AdapterError::SlippageTooHigh);
     }
-    let loss = match fill {
-        Fill::Subscription => usdc - fair,
-        Fill::Redemption => fair - usdc,
-    };
-    if loss > 0 {
-        charge_loss(e, c, loss, uncounted)?;
+    // Every deviation from fair is charged, gains included: a fill booked
+    // better than fair raises `total_value` for the holders who exit next,
+    // so an operator key could otherwise mint value 1% per fill, unbudgeted
+    // (fourteenth pass, 2026-12-18).
+    let deviation = (usdc - fair).abs();
+    if deviation > 0 {
+        charge_loss(e, c, deviation, uncounted)?;
     }
     defer(e, c, units, fill);
     Ok(())
@@ -634,8 +641,9 @@ fn loss_window(e: &Env) -> (u64, i128) {
     (start, loss)
 }
 
-/// Adds a fill's loss to the window, refusing it past the budget. Gains are
-/// never netted: a fill better than fair does not buy room for a worse one.
+/// Adds a fill's deviation from fair to the window, refusing it past the
+/// budget. A gain is charged like a loss, never netted against one: a fill
+/// better than fair does not buy room for a worse one.
 fn charge_loss(e: &Env, c: &Config, loss: i128, uncounted: i128) -> Result<(), AdapterError> {
     let (start, used, prev, stored_base, prev_base) = loss_windows(e);
     let now_value = value(e, c) - uncounted;
@@ -758,6 +766,23 @@ impl PrivateCreditAdapter {
         }
         put(e, &DataKey::InTransit, in_transit - amount);
         WrittenOff { amount }.publish(e);
+    }
+
+    /// Removes booked units the Safe does not hold (a fill booked by a
+    /// stolen operator key, a reconciliation gap): `total_value` falls at
+    /// once, shared by every holder, instead of the fills' 1% band and the
+    /// loss budget taking weeks to undo it. Vault paused only, like every
+    /// other write-off.
+    #[only_owner]
+    pub fn write_off_units(e: &Env, units: i128) {
+        positive(e, units);
+        require_vault_paused(e, &config(e).engine);
+        let held = get(e, &DataKey::Units);
+        if units > held {
+            panic_with_error!(e, AdapterError::ExceedsUnits);
+        }
+        put(e, &DataKey::Units, held - units);
+        UnitsWrittenOff { units }.publish(e);
     }
 
     // ------------------------------------------------------------ operator

@@ -45,8 +45,9 @@ library SepoliaAddresses {
         });
     }
 
-    /// Testnet policy: 30 bps max loss per swap (the cycle asks for 10), CCTP fee up to 3 bps (fast is ~1),
-    /// 50,000 USDC a day of swaps and of burns.
+    /// Testnet policy: 10 bps max loss per swap (what the cycle asks for: a stolen bot key sandwiching its own
+    /// swaps takes at most that), CCTP fee up to 3 bps (fast is ~1), 10,000 a day of swaps, burns and orders,
+    /// no approval above 10,000.
     function policy(bytes32 roleKey, address bot) internal pure returns (TreasuryPolicy.Policy memory p) {
         p.roleKey = roleKey;
         p.bot = bot;
@@ -59,9 +60,11 @@ library SepoliaAddresses {
         p.tokenMessenger = TOKEN_MESSENGER;
         p.stellarDomain = STELLAR_DOMAIN;
         p.adapter = ADAPTER;
-        p.swapMaxLossBps = 30;
+        p.swapMaxLossBps = 10;
         p.burnMaxFeeBps = 3;
-        p.swapPerDay = 50_000e6;
-        p.burnPerDay = 50_000e6;
+        p.swapPerDay = 10_000e6;
+        p.burnPerDay = 10_000e6;
+        p.orderPerDay = 10_000e6;
+        p.approveMax = 10_000e6;
     }
 }

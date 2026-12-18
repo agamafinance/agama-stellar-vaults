@@ -170,6 +170,10 @@ interface ISafe {
     function getThreshold() external view returns (uint256);
     function isModuleEnabled(address module) external view returns (bool);
     function enableModule(address module) external;
+    function getModulesPaginated(address start, uint256 pageSize)
+        external
+        view
+        returns (address[] memory array, address next);
 }
 
 interface ISafeProxyFactory {

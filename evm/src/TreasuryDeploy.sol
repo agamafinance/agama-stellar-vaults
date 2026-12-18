@@ -94,6 +94,9 @@ library TreasuryDeploy {
             if (!found) revert NotConfigured("owner missing");
         }
         if (!s.isModuleEnabled(d.roles)) revert NotConfigured("roles not a Safe module");
+        // Roles is the Safe's only module: any other could move funds outside the policy
+        (address[] memory mods,) = s.getModulesPaginated(address(0x1), 10);
+        if (mods.length != 1 || mods[0] != d.roles) revert NotConfigured("modules other than roles");
         if (r.owner() != d.safe) revert NotConfigured("roles owner");
         if (r.avatar() != d.safe || r.target() != d.safe) revert NotConfigured("roles avatar/target");
         if (!r.isModuleEnabled(bot)) revert NotConfigured("bot not enabled on roles");

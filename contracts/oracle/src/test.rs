@@ -8,7 +8,7 @@ use soroban_sdk::{
     Address, Env,
 };
 
-use crate::{AgamaOracle, AgamaOracleClient, HISTORY};
+use crate::{AgamaOracle, AgamaOracleClient, OracleError, HISTORY};
 
 const ONE: i128 = 10_000_000; // 7 decimals
 
@@ -304,6 +304,43 @@ fn unlocked_price_is_none_exactly_when_lastprice_is() {
     c.force_price(&fshare(), &(ONE * 1005 / 1000), &(T0 + 30));
     assert_eq!(c.lastprice(&fshare()).unwrap().price, ONE * 1005 / 1000);
     assert!(c.unlocked_price(&fshare()).unwrap().price <= ONE * 1005 / 1000);
+}
+
+#[test]
+fn restore_price_undoes_a_fake_fall_at_once_on_a_halted_feed_only() {
+    // fourteenth pass: a stolen reporter key pushes the price down; force_price
+    // would release the way back up over a week, keeping it cheap to buy in.
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE * 997 / 1000, T0 + 10);
+    assert_eq!(c.unlocked_price(&fshare()).unwrap().price, ONE * 997 / 1000);
+    e.ledger().set_timestamp(T0 + 20);
+    assert_eq!(
+        c.try_restore_price(&fshare(), &ONE, &(T0 + 20)),
+        Err(Ok(OracleError::NotHalted.into()))
+    );
+    let g = Address::generate(&e);
+    c.set_guardian(&Some(g.clone()));
+    c.halt(&g, &fshare());
+    c.restore_price(&fshare(), &ONE, &(T0 + 20));
+    assert!(!c.is_halted(&fshare()));
+    assert_eq!(c.unlocked_price(&fshare()).unwrap().price, ONE);
+    assert_eq!(c.lastprice(&fshare()).unwrap().price, ONE);
+    // the bound is measured from the restored price again
+    push(&e, &c, &rep, ONE * 1001 / 1000, T0 + 30);
+    assert!(!c.is_halted(&fshare()));
+}
+
+#[test]
+#[should_panic]
+fn only_owner_restores_a_price() {
+    let (e, rep, c) = unlocking();
+    push(&e, &c, &rep, ONE * 997 / 1000, T0 + 10);
+    let g = Address::generate(&e);
+    c.set_guardian(&Some(g.clone()));
+    c.halt(&g, &fshare());
+    e.ledger().set_timestamp(T0 + 20);
+    e.set_auths(&[]);
+    c.restore_price(&fshare(), &ONE, &(T0 + 20));
 }
 
 #[test]
