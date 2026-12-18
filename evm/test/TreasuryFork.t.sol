@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {IRoles, ISafe, Operation} from "../src/interfaces/IRoles.sol";
 import {TreasuryPolicy} from "../src/TreasuryPolicy.sol";
 import {TreasuryDeploy} from "../src/TreasuryDeploy.sol";
+import {SafeOwners} from "../src/SafeOwners.sol";
 import {SepoliaAddresses as A} from "../script/SepoliaAddresses.sol";
 
 interface IERC20 {
@@ -100,6 +101,7 @@ contract TreasuryForkTest is Test {
     address bot = makeAddr("bot");
     address attacker = makeAddr("attacker");
     address[] owners;
+    uint256[] ownerKeys;
     TreasuryDeploy.Deployed d;
     TreasuryPolicy.Policy p;
     IRoles roles;
@@ -112,9 +114,11 @@ contract TreasuryForkTest is Test {
         vm.createSelectFork(rpc);
         forked = true;
 
-        owners.push(makeAddr("owner1"));
-        owners.push(makeAddr("owner2"));
-        owners.push(makeAddr("owner3"));
+        for (uint256 i = 1; i <= 3; i++) {
+            (address o, uint256 k) = makeAddrAndKey(string.concat("owner", vm.toString(i)));
+            owners.push(o);
+            ownerKeys.push(k);
+        }
         p = A.policy(ROLE, bot);
         d = TreasuryDeploy.deploy(A.infra(), owners, 2, p, uint256(keccak256("agama-treasury-test")), address(this));
         p.swapCondition = d.swapCondition;
@@ -399,5 +403,41 @@ contract TreasuryForkTest is Test {
         vm.expectRevert();
         ISafe(safe).execTransaction(attacker, 0, "", Operation.Call, 0, 0, 0, address(0), payable(address(0)), "");
         assertEq(roles.owner(), safe);
+    }
+
+    /// After a Stellar redeploy, two owners re-point the bot's burns at the new adapter; one is not enough, and
+    /// the old adapter is refused afterwards.
+    function test_ownersRepointBurnsAtANewAdapter() public onlyFork {
+        bytes32 next = keccak256("the redeployed adapter");
+        TreasuryPolicy.Policy memory q = p;
+        q.adapter = next;
+        bytes memory data = TreasuryPolicy.burnScopeCall(q);
+
+        uint256[] memory one = new uint256[](1);
+        one[0] = ownerKeys[0];
+        bytes memory sig1 = SafeOwners.signatures(ISafe(safe), address(roles), data, one);
+        vm.expectRevert(bytes("GS020")); // signatures data too short: below the threshold
+        SafeOwners.exec(ISafe(safe), address(roles), data, sig1);
+
+        uint256[] memory two = new uint256[](2);
+        two[0] = ownerKeys[2];
+        two[1] = ownerKeys[0];
+        bytes memory sig2 = SafeOwners.signatures(ISafe(safe), address(roles), data, two);
+        assertTrue(SafeOwners.exec(ISafe(safe), address(roles), data, sig2));
+
+        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.TOKEN_MESSENGER, 1_000e6)));
+        _denied(
+            A.TOKEN_MESSENGER,
+            abi.encodeCall(
+                ITokenMessenger.depositForBurn, (100e6, A.STELLAR_DOMAIN, A.ADAPTER, A.USDC, A.ADAPTER, 0, 1000)
+            ),
+            PARAMETER_NOT_ALLOWED
+        );
+        uint256 before = IERC20(A.USDC).balanceOf(safe);
+        _exec(
+            A.TOKEN_MESSENGER,
+            abi.encodeCall(ITokenMessenger.depositForBurn, (100e6, A.STELLAR_DOMAIN, next, A.USDC, next, 0, 1000))
+        );
+        assertEq(IERC20(A.USDC).balanceOf(safe), before - 100e6);
     }
 }

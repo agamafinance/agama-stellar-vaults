@@ -115,6 +115,14 @@ library TreasuryPolicy {
         roles.setAllowance(burnAllowanceKey(k), p.burnPerDay, p.burnPerDay, p.burnPerDay, day, uint64(block.timestamp));
     }
 
+    /// Roles call that points the bot's CCTP burns at `p.adapter` (a redeployed Stellar adapter). Only the Roles
+    /// owner can make it: the Safe, i.e. its owners' multisig.
+    function burnScopeCall(Policy memory p) internal pure returns (bytes memory) {
+        return abi.encodeCall(
+            IRoles.scopeFunction, (p.roleKey, p.tokenMessenger, DEPOSIT_FOR_BURN, burn(p), ExecutionOptions.None)
+        );
+    }
+
     // ------------------------------------------------------------------ condition trees
 
     /// approve(spender, amount): spender is one of `spenders`, any amount.
