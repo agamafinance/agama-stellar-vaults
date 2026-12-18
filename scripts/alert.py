@@ -7,7 +7,8 @@
 
 Env: ALERT_TELEGRAM_TOKEN, ALERT_TELEGRAM_CHAT (both needed, or nothing is sent),
 ALERT_PREFIX (default "Agama testnet"), ALERT_STATE (default /data/alert-state.json),
-ALERT_REPEAT_SECS (default 21600: the same alert is sent again at most every 6 h),
+ALERT_REPEAT_SECS (default 21600: the same alert is sent again at most every 6 h; when only
+its numbers changed, after 1 h; a freeze, guardian or halt alert after 15 min),
 ALERT_HEARTBEAT_SECS (default 86400).
 
 Only ALERT lines are sent: WARN lines (stale NAV relayed, one RPC down out of six) are
@@ -22,8 +23,9 @@ import sys
 import time
 import urllib.request
 
-TRANSIENT = re.compile(r"retry later|queue full|timed? ?out|rate limit|\b429\b|\b50[234]\b|"
+TRANSIENT = re.compile(r"retry later|queue full|timed? ?out|rate limit|(?<![\d.,])(?:429|50[234])(?![\d.,])|"
                        r"temporarily|connection reset|block not found", re.I)
+URGENT = re.compile(r"freeze|guardian|halt", re.I)  # never held, never muted for long
 PENDING_SECS = 3600  # a transient alert seen again within this window is real
 
 
@@ -44,10 +46,13 @@ def load():
 
 
 def save(s):
-    tmp = state_path() + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(s, f)
-    os.replace(tmp, state_path())
+    try:
+        tmp = state_path() + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(s, f)
+        os.replace(tmp, state_path())
+    except OSError as e:  # a full disk must not break the pipe of the step being logged
+        print(f"WARN  alert state not saved: {type(e).__name__}", flush=True)
 
 
 def post(text):
@@ -81,17 +86,23 @@ def alert(msg, now=None, s=None):
     now = now or time.time()
     own = s is None
     s = load() if own else s
-    sent, pending = s.setdefault("sent", {}), s.setdefault("pending", {})
+    sent, pending, last = s.setdefault("sent", {}), s.setdefault("pending", {}), s.setdefault("text", {})
     k = key(msg)
-    if k in sent and now - sent[k] < int(env("ALERT_REPEAT_SECS", "21600")):
+    urgent = bool(URGENT.search(msg))
+    quiet = 900 if urgent else int(env("ALERT_REPEAT_SECS", "21600")) if last.get(k) == msg else 3600
+    if k in sent and now - sent[k] < quiet:
         result = "repeat"
-    elif TRANSIENT.search(msg) and (k not in pending or now - pending[k] > PENDING_SECS):
+    elif not urgent and TRANSIENT.search(msg) and (k not in pending or now - pending[k] > PENDING_SECS):
         pending[k] = now
         result = "pending"
-    else:
+    elif post(fmt("🚨", msg)):
         pending.pop(k, None)
-        sent[k] = now
-        result = "sent" if post(fmt("🚨", msg)) else "unsent"
+        sent[k], last[k] = now, msg
+        result = "sent"
+    else:
+        result = "unsent"  # not marked sent: the next occurrence tries again
+    for old in [x for x in last if x not in sent]:
+        del last[old]
     for d in (sent, pending):  # forget what is older than a day
         for old in [x for x, t in d.items() if now - t > 86400]:
             del d[old]
@@ -107,6 +118,7 @@ EXITED = re.compile(r"exited \d+$")
 
 
 def tee():
+    """Never raises while reading: the step piping into it must not get a broken pipe."""
     held = False  # a transient error is on hold: its "step exited 1" follow-up is held too
     for line in sys.stdin:
         sys.stdout.write(line)
@@ -115,8 +127,13 @@ def tee():
         if m:
             msg = m.group(1).strip()
             if held and EXITED.search(msg):
+                held = False  # holds only the "step exited" line that follows the transient error
                 continue
-            held = alert(msg) == "pending" or held
+            try:
+                held = alert(msg) == "pending"
+            except Exception as e:
+                held = False
+                print(f"WARN  alert not processed: {type(e).__name__}", flush=True)
 
 
 def main():
