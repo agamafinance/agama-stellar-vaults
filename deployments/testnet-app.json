@@ -69,7 +69,7 @@
   "partnerBridge": {
     "cctpTokenMessenger": "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP",
     "domain": 0,
-    "recipient": "0x4Ae5478e01cb01eb26C14c7011F283A13e6631Be",
+    "recipient": "0x1309D147F7dbb22F15E7112e8e1810D352236B56",
     "minFinality": 2000,
     "maxFeeBps": 0,
     "messageTransmitter": "CBJ6MTCKKZG73PMDZCJMSFRD7DQEMI4FKDH7CGDSV4W6FHCRBCQAVVJY"
@@ -99,6 +99,26 @@
       "pool": "0x701070BFc2e2373608F8f3052beD002D3F285674",
       "router": "0x3bFA4769FB09eefC5a80d6E87c3B9C650f7Ae48E",
       "fee": 100
+    }
+  },
+  "treasury": {
+    "safe": "0x1309D147F7dbb22F15E7112e8e1810D352236B56",
+    "owners": [
+      "0x846605b91B5EE683373b7509946452D65Fbe52b7",
+      "0xF6C04f8009d93f41A75908448cF4ECFD669b41e1",
+      "0xe77ca0b638d1367Ece61F8f9404Bb365dC66Bd5c"
+    ],
+    "threshold": 2,
+    "roles": "0x1A90dD27a02Bc45509C0B6b25D7E4B913B199771",
+    "roleKey": "0x6167616d612d6379636c65000000000000000000000000000000000000000000",
+    "bot": "0x0c7154ACbFC182A02e8B3AaA269fDAD16A9E941b",
+    "swapCondition": "0xaFEFB5F95B09b255f3323feadCf35B420e21a282",
+    "burnCondition": "0x3d321E08795483Db7E7aBe16428A38fB3c343Ae7",
+    "policy": {
+      "swapMaxLossBps": 30,
+      "burnMaxFeeBps": 3,
+      "swapPerDay": 50000000000,
+      "burnPerDay": 50000000000
     }
   }
 }
