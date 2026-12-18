@@ -37,7 +37,7 @@ way picks up at the step it reached instead of paying twice. On mainnet the
 window, the matching and the NAV belong to the partner: this script refuses to
 run there.
 """
-import argparse, base64, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
 
 NAV_PRICE = 10_000
 ZERO = "0x" + "00" * 20
@@ -53,10 +53,21 @@ def log(level, msg):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
 
 
+ROLES_STATUS = {1: "delegatecall not allowed", 2: "target not allowed", 3: "function not allowed",
+                5: "no Or branch matched", 7: "parameter not allowed", 16: "custom condition refused",
+                17: "allowance exceeded"}
+
+
 def run(*args):
     p = subprocess.run(list(args), capture_output=True, text=True)
     if p.returncode:
-        raise RuntimeError(p.stderr.strip()[-400:])
+        err = (p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
+        # Zodiac Roles refusal: ConditionViolation(uint8 status, bytes32 info)
+        m = re.search(r"0x(?:0x)?d0a9bf58([0-9a-fA-F]{64})", err.replace("data: ", ""))
+        if m:
+            st = int(m.group(1), 16)
+            err = f"refused by the Roles policy ({ROLES_STATUS.get(st, f'status {st}')}): {err[-200:]}"
+        raise RuntimeError(err)
     return p.stdout.strip()
 
 

@@ -35,7 +35,8 @@ HORIZON = {"testnet": "https://horizon-testnet.stellar.org", "mainnet": "https:/
 def sh(args, stdin=None):
     r = subprocess.run([str(a) for a in args], input=stdin, capture_output=True, text=True)
     if r.returncode:
-        raise RuntimeError(f"{' '.join(map(str, args[:6]))}: {r.stderr.strip()[-800:]}")
+        err = (r.stderr.strip() or r.stdout.strip())[-800:]
+        raise RuntimeError(f"{' '.join(map(str, args[:6]))}: {err}")
     return r.stdout.strip()
 
 
@@ -87,7 +88,15 @@ def invoke(a, sign, cid, fn_args, net=NET, build_only=False):
         return tx
     for s in sign:
         tx = sh(["stellar", "tx", "sign", "--network", net, "--sign-with-key", s], stdin=tx)
-    return sh(["stellar", "tx", "send", "--network", net, "--quiet"], stdin=tx)
+    try:
+        out = sh(["stellar", "tx", "send", "--network", net], stdin=tx)
+    except RuntimeError as e:  # e.g. TxBadAuth: fewer signatures than the threshold
+        raise RuntimeError(str(e).splitlines()[-1]) from None
+    try:
+        res = json.loads(out)
+        return f"{res.get('status')} {res.get('tx_hash')}"
+    except json.JSONDecodeError:
+        return out
 
 
 def main():
