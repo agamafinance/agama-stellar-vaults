@@ -9,10 +9,10 @@ use soroban_sdk::{
     Address, Env,
 };
 
-use crate::{Config, EtherfuseAdapter, EtherfuseAdapterClient};
+use crate::{AdapterError, Config, EtherfuseAdapter, EtherfuseAdapterClient};
 
 mod mocks {
-    use soroban_sdk::{contract, contractimpl, Address, Env};
+    use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
 
     /// The engine as write-offs see it: it names its vault.
     #[contract]
@@ -25,6 +25,9 @@ mod mocks {
         pub fn vault(e: Env) -> Address {
             e.storage().instance().get(&0u32).unwrap()
         }
+        pub fn adapters(e: Env) -> Vec<Address> {
+            Vec::new(&e)
+        }
     }
 
     #[contract]
@@ -36,6 +39,13 @@ mod mocks {
         }
         pub fn paused(e: Env) -> bool {
             e.storage().instance().get(&0u32).unwrap_or(false)
+        }
+        /// What the redeem queue is owed beyond the vault's liquidity.
+        pub fn set_shortfall(e: Env, shortfall: i128) {
+            e.storage().instance().set(&1u32, &shortfall);
+        }
+        pub fn queue_shortfall_given(e: Env, _deployed: i128) -> i128 {
+            e.storage().instance().get(&1u32).unwrap_or(0)
         }
     }
 }
@@ -108,6 +118,8 @@ fn setup<'a>() -> S<'a> {
         max_slippage_bps: 100,
     };
     let id = e.register(EtherfuseAdapter, (owner, cfg));
+    // the custody the operator is trusted with: 0 by default, set by the owner
+    EtherfuseAdapterClient::new(&e, &id).set_max_transit(&(1_000_000 * USDC));
     S {
         engine,
         operator,
@@ -129,6 +141,12 @@ fn bonds_for(usdc: i128, price: i128) -> i128 {
 }
 
 impl S<'_> {
+    fn vault(&self) -> MockVaultClient<'_> {
+        MockVaultClient::new(
+            &self.e,
+            &MockEngineClient::new(&self.e, &self.engine).vault(),
+        )
+    }
     fn fund(&self, amount: i128) {
         self.mint_usdc.mint(&self.a.address, &amount);
         self.a.deposit(&amount);
@@ -330,10 +348,112 @@ fn donated_bonds_change_nothing_until_recognised() {
     s.bond.transfer(&attacker, &s.a.address, &17);
     assert_eq!(s.a.total_value(), 0, "no price needed, no value added");
     assert_eq!(s.a.bonds(), 0);
-    // the owner can book them on purpose
+    // the owner can book them on purpose, vault paused (it moves the price)
+    assert_eq!(
+        s.a.try_recognise_bonds(&17),
+        Err(Ok(AdapterError::VaultNotPaused.into()))
+    );
+    s.vault().set_paused(&true);
     assert!(s.a.try_recognise_bonds(&18).is_err());
     s.a.recognise_bonds(&17);
     assert_eq!(s.a.bonds(), 17);
+}
+
+#[test]
+fn gains_count_against_the_budget() {
+    // Fourteenth pass, as on the private-credit adapter: a fill booked above
+    // fair is charged like a loss and never buys room for one below.
+    let s = setup();
+    s.fund(10_000 * USDC);
+    assert_eq!(s.a.loss_budget_bps(), 10); // 10 USDC of 10,000 per 7 days
+                                           // +0.6%: 6 USDC of bonds more than paid for
+    s.a.dispatch(&(1_000 * USDC));
+    let rich = bonds_for(1_006 * USDC, CETES_PRICE);
+    s.mint_bond.mint(&s.operator, &rich);
+    s.a.confirm_purchase(&(1_000 * USDC), &rich);
+    assert!(s.a.loss_window().1 >= 6 * USDC - 1);
+    // -0.6% next: would net to ~0, but 12 > 10 is refused
+    s.a.dispatch(&(1_000 * USDC));
+    let poor = bonds_for(994 * USDC, CETES_PRICE);
+    s.mint_bond.mint(&s.operator, &poor);
+    assert_eq!(
+        s.a.try_confirm_purchase(&(1_000 * USDC), &poor),
+        Err(Ok(AdapterError::LossBudgetExceeded.into()))
+    );
+    // a fair fill passes; a week later the budget is free again
+    let fair = bonds_for(1_000 * USDC, CETES_PRICE);
+    s.mint_bond.mint(&s.operator, &fair);
+    s.a.confirm_purchase(&(1_000 * USDC), &fair);
+    s.e.ledger().set_timestamp(10 * DAY + 14 * DAY);
+    s.oracle.force_price(&s.feed, &CETES_PRICE, &(24 * DAY));
+    s.a.dispatch(&(1_000 * USDC));
+    s.a.confirm_purchase(&(1_000 * USDC), &poor);
+    // the owner may widen the budget up to 1%, not further
+    assert!(s.a.try_set_loss_budget(&101).is_err());
+    s.a.set_loss_budget(&100);
+    assert_eq!(s.a.loss_budget_bps(), 100);
+}
+
+#[test]
+fn nothing_leaves_while_paused_or_while_the_queue_waits() {
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.vault().set_paused(&true);
+    assert_eq!(
+        s.a.try_dispatch(&USDC),
+        Err(Ok(AdapterError::VaultPaused.into()))
+    );
+    s.vault().set_paused(&false);
+    // the redeem queue is owed 400 beyond the vault's own liquidity
+    s.vault().set_shortfall(&(400 * USDC));
+    assert_eq!(
+        s.a.try_dispatch(&(601 * USDC)),
+        Err(Ok(AdapterError::QueueWaiting.into()))
+    );
+    s.a.dispatch(&(600 * USDC));
+    assert_eq!(s.a.available(), 400 * USDC);
+}
+
+#[test]
+fn the_operator_holds_at_most_max_transit() {
+    let s = setup();
+    s.fund(1_000 * USDC);
+    s.a.set_max_transit(&0);
+    assert_eq!(
+        s.a.try_dispatch(&USDC),
+        Err(Ok(AdapterError::TransitCapExceeded.into()))
+    );
+    assert!(s.a.try_set_max_transit(&-1).is_err());
+    s.a.set_max_transit(&(300 * USDC));
+    assert_eq!(s.a.max_transit(), 300 * USDC);
+    assert_eq!(
+        s.a.try_dispatch(&(301 * USDC)),
+        Err(Ok(AdapterError::TransitCapExceeded.into()))
+    );
+    let bonds = s.buy(300 * USDC);
+    // bonds sent for sale count at their value
+    s.a.dispatch(&(100 * USDC));
+    assert_eq!(
+        s.a.try_dispatch_bonds(&(bonds * 3 / 4)),
+        Err(Ok(AdapterError::TransitCapExceeded.into()))
+    );
+    s.a.dispatch_bonds(&(bonds / 2));
+}
+
+#[test]
+#[should_panic]
+fn only_owner_sets_the_loss_budget() {
+    let s = setup();
+    s.e.set_auths(&[]);
+    s.a.set_loss_budget(&50);
+}
+
+#[test]
+#[should_panic]
+fn only_owner_sets_max_transit() {
+    let s = setup();
+    s.e.set_auths(&[]);
+    s.a.set_max_transit(&0);
 }
 
 #[test]
@@ -352,3 +472,6 @@ fn a_clawback_cannot_leave_phantom_bonds() {
     // what remains can still be sold
     s.a.dispatch_bonds(&(bonds / 2));
 }
+
+#[path = "spec_props.rs"]
+mod spec_props;
