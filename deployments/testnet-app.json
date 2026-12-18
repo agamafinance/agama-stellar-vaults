@@ -130,10 +130,13 @@
     "swapCondition": "0xaFEFB5F95B09b255f3323feadCf35B420e21a282",
     "burnCondition": "0x3d321E08795483Db7E7aBe16428A38fB3c343Ae7",
     "policy": {
-      "swapMaxLossBps": 30,
+      "swapMaxLossBps": 10,
       "burnMaxFeeBps": 3,
-      "swapPerDay": 50000000000,
-      "burnPerDay": 50000000000
-    }
+      "swapPerDay": 10000000000,
+      "burnPerDay": 10000000000,
+      "orderPerDay": 10000000000,
+      "approveMax": 10000000000
+    },
+    "adapter32": "0x8ecdbf4622581e68ae47b9c6fc2d31dffbcd581d3a023ceb3d3179320b1f5604"
   }
 }

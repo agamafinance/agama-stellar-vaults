@@ -152,6 +152,7 @@ contract TreasuryForkTest is Test {
     uint8 constant FUNCTION_NOT_ALLOWED = 3;
     uint8 constant OR_VIOLATION = 5;
     uint8 constant PARAMETER_NOT_ALLOWED = 7;
+    uint8 constant LESS_THAN_VIOLATION = 9; // ParameterGreaterThanAllowed
     uint8 constant CUSTOM_CONDITION_VIOLATION = 16;
     uint8 constant ALLOWANCE_EXCEEDED = 17;
     bytes4 constant CONDITION_VIOLATION = bytes4(keccak256("ConditionViolation(uint8,bytes32)"));
@@ -262,7 +263,7 @@ contract TreasuryForkTest is Test {
         uint256 back = IERC20(A.AUSD).balanceOf(safe);
         assertGt(back, 0, "ask proceeds");
         _exec(A.AUSD, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, back)));
-        _exec(A.SWAP_ROUTER, _swapData(A.AUSD, A.USDC, safe, back, back * 9_990 / 10_000));
+        _exec(A.SWAP_ROUTER, _swapData(A.AUSD, A.USDC, safe, back, (back * 9_990 + 9_999) / 10_000)); // rounded up
 
         // burn to the Agama adapter on Stellar, fast finality, fee <= 3 bps
         uint256 usdc = IERC20(A.USDC).balanceOf(safe);
@@ -308,8 +309,9 @@ contract TreasuryForkTest is Test {
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, attacker, 100e6, 100e6), PARAMETER_NOT_ALLOWED); // recipient
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 0), CUSTOM_CONDITION_VIOLATION); // no minimum
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.6e6), CUSTOM_CONDITION_VIOLATION); // 40 bps
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.7e6), CUSTOM_CONDITION_VIOLATION); // 30 bps
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.MASTER_VAULT, safe, 100e6, 100e6), OR_VIOLATION); // token
-        _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.7e6)); // 30 bps under: the cap, allowed
+        _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.9e6)); // 10 bps under: the cap, allowed
         bytes memory otherFee = abi.encodeCall(
             IRouter.exactInputSingle, (IRouter.ExactInputSingleParams(A.USDC, A.AUSD, 3000, safe, 1e6, 1e6, 0))
         );
@@ -321,12 +323,59 @@ contract TreasuryForkTest is Test {
         bytes32 key = TreasuryPolicy.swapAllowanceKey(ROLE);
         vm.prank(safe);
         roles.setAllowance(key, 1_500e6, 1_500e6, 1_500e6, 1 days, uint64(block.timestamp));
-        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, type(uint256).max)));
+        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, p.approveMax)));
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 1_501e6, 1_501e6), ALLOWANCE_EXCEEDED);
         _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 1_000e6, 999e6));
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 600e6, 600e6), ALLOWANCE_EXCEEDED); // 500 left
         vm.warp(block.timestamp + 1 days + 1);
-        _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 600e6, 599e6)); // refilled
+        _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 600e6, 599.4e6)); // refilled
+    }
+
+    /// No standing unlimited approval: the spenders are the partner's upgradeable contracts and the router.
+    function test_approvalsAreCapped() public onlyFork {
+        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, p.approveMax)));
+        _denied(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, p.approveMax + 1)), LESS_THAN_VIOLATION);
+        _denied(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, type(uint256).max)), LESS_THAN_VIOLATION);
+        _denied(A.AUSD, abi.encodeCall(IERC20.approve, (A.ENGINE, type(uint256).max)), LESS_THAN_VIOLATION);
+        _denied(A.MASTER_VAULT, abi.encodeCall(IERC20.approve, (A.ENGINE, type(uint256).max)), LESS_THAN_VIOLATION);
+        _exec(A.MASTER_VAULT, abi.encodeCall(IERC20.approve, (A.ENGINE, 0))); // revoking stays possible
+    }
+
+    /// Posting counts against a daily order allowance (a stolen key cannot sell every share at once and trip
+    /// the Stellar-side reconciliation); cancelling does not.
+    function test_orderAllowanceCapsDailyPosts() public onlyFork {
+        vm.prank(safe);
+        roles.setAllowance(TreasuryPolicy.orderAllowanceKey(ROLE), 150e6, 150e6, 150e6, 1 days, uint64(block.timestamp));
+        vm.startPrank(A.PARTNER_OPERATOR);
+        IERC20(A.AUSD).transfer(safe, 300e6);
+        vm.stopPrank();
+        _toState(1);
+        _exec(A.AUSD, abi.encodeCall(IERC20.approve, (A.ENGINE, 300e6)));
+        SignedOrder memory first = _order(BID, 100e6, 10_000, safe, safe);
+        _exec(A.ENGINE, abi.encodeCall(IEngine.postOrder, (first, true)));
+        vm.warp(block.timestamp + 1);
+        _denied(
+            A.ENGINE,
+            abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_000, safe, safe), true)),
+            ALLOWANCE_EXCEEDED
+        );
+        _exec(A.ENGINE, abi.encodeCall(IEngine.cancelOrder, (first)));
+    }
+
+    /// The owners re-apply the whole policy (script/UpdatePolicy.s.sol): one Safe transaction per Roles call,
+    /// two signatures each. The bot keeps working afterwards.
+    function test_ownersReapplyThePolicy() public onlyFork {
+        bytes[] memory calls = TreasuryPolicy.scopeCalls(p, uint64(block.timestamp));
+        uint256[] memory two = new uint256[](2);
+        two[0] = ownerKeys[0];
+        two[1] = ownerKeys[1];
+        for (uint256 i; i < calls.length; i++) {
+            bytes memory sigs = SafeOwners.signatures(ISafe(safe), address(roles), calls[i], two);
+            assertTrue(SafeOwners.exec(ISafe(safe), address(roles), calls[i], sigs));
+        }
+        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, 100e6)));
+        _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.9e6));
+        _denied(A.USDC, abi.encodeCall(IERC20.transfer, (attacker, 1)), FUNCTION_NOT_ALLOWED);
     }
 
     function test_orderGuards() public onlyFork {

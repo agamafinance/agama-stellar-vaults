@@ -23,6 +23,8 @@ contract SetBurnTarget is Script {
         TreasuryPolicy.Policy memory p =
             A.policy(vm.parseJsonBytes32(j, ".treasury.roleKey"), vm.parseJsonAddress(j, ".treasury.bot"));
         p.burnCondition = vm.parseJsonAddress(j, ".treasury.burnCondition");
+        // the constant must be the adapter the deployment file names: a stale one would point burns elsewhere
+        require(p.adapter == vm.parseJsonBytes32(j, ".treasury.adapter32"), "ADAPTER is not the deployed adapter");
         require(IRoles(roles).owner() == address(safe), "the Safe does not own Roles");
 
         uint256[] memory keys = new uint256[](2);
