@@ -224,9 +224,18 @@ for name, cid in C.items():
 # ---------------------------------------------------------------- 6. retire the old system
 # Closing deposits keeps exits open; pausing would lock holders in, so it is
 # only the fallback for an old vault Wasm without set_deposits_closed.
+OLD_OWNER = view(OC["vault"], "get_owner")
 try:
-    invoke("agama", OC["vault"], "set_deposits_closed", "--closed", "true")
-    log("old vault retired with set_deposits_closed (exits stay open)")
+    if view(OC["vault"], "deposits_closed") is True:
+        log("old vault deposits already closed")
+    elif OLD_OWNER == MS_ADDR:  # a system deployed after the multisig: 2 of 3 close it
+        stellar_ms.invoke(MS, MS_SIGN, OC["vault"], ["set_deposits_closed", "--closed", "true"])
+        if view(OC["vault"], "deposits_closed") is not True:
+            raise RuntimeError("the multisig's set_deposits_closed did not land")
+        log("old vault retired with set_deposits_closed by the multisig (exits stay open)")
+    else:
+        invoke("agama", OC["vault"], "set_deposits_closed", "--closed", "true")
+        log("old vault retired with set_deposits_closed (exits stay open)")
 except RuntimeError as e:
     if not any(s in str(e) for s in ("unrecognized subcommand", "not found in contract spec")):
         raise SystemExit(f"ABORT: closing deposits on the old vault failed, deployment file not "
