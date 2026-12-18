@@ -12,6 +12,14 @@ DATA=${DATA:-/data}
 DEP=deployments/testnet-app.json
 ID="$HOME/.config/stellar/identity"
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
+export ALERT_STATE="$DATA/alert-state.json"
+die() { echo "ALERT $1"; python3 scripts/alert.py send "🚨 $1: the keeper is not running"; sleep 600; exit 1; }
+
+# A stop (deploy, restart) lands between steps: the step in progress finishes and saves its state.
+# The scripts also write their state after every on-chain step, so even a hard kill resumes cleanly.
+stop=0
+trap 'stop=1; echo "=== stop requested: finishing the current step"' TERM INT
+stopping() { [ "$stop" = 1 ] && { echo "=== stopped cleanly"; exit 0; }; return 0; }
 
 for role in reporter keeper curator operator guardian; do
   var="AGV_$(echo "$role" | tr a-z A-Z)_TOML"
@@ -21,17 +29,16 @@ for role in reporter keeper curator operator guardian; do
   fi
 done
 for role in reporter keeper curator operator guardian; do
-  [ -f "$ID/agv-$role.toml" ] || { echo "ALERT missing secret AGV_$(echo $role | tr a-z A-Z)_TOML"; exit 1; }
+  [ -f "$ID/agv-$role.toml" ] || die "missing secret AGV_$(echo $role | tr a-z A-Z)_TOML"
   echo "agv-$role $(stellar keys address agv-$role)"
 done
 for k in RELAYER_KEY PARTNER_OPERATOR_KEY TREASURY_BOT_KEY; do
-  [ -n "${!k:-}" ] || { echo "ALERT missing secret $k"; exit 1; }
+  [ -n "${!k:-}" ] || die "missing secret $k"
 done
 
 # Telegram (ALERT_TELEGRAM_TOKEN + ALERT_TELEGRAM_CHAT secrets): every ALERT line of every
 # step goes through alert.py, which sends it (deduplicated, transient RPC errors only when
 # they repeat). Without the secrets alert.py only echoes.
-export ALERT_STATE="$DATA/alert-state.json"
 notify() { python3 -u scripts/alert.py tee; }
 keeper() {
   python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" --allow-stale-nav \
@@ -44,15 +51,23 @@ while true; do
   start=$(date +%s)
   echo "=== round $(date -u +%FT%TZ)"
   { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify
+  stopping
   { python3 -u scripts/cctp_relay.py --deployment "$DEP" --state "$DATA/relay-state.json" \
     || echo "ALERT cctp relay exited $?"; } 2>&1 | notify
+  stopping
   { python3 -u scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" \
     || echo "ALERT partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify
+  stopping
   if grep -q "partner: redemption received" /tmp/cycle.log; then
     { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify
   fi
   took=$(( $(date +%s) - start ))
   echo "=== round done in ${took} s; next in ${INTERVAL} s"
   python3 scripts/alert.py heartbeat "keeper alive; last round ${took} s, Safe/adapter reconcile every ${INTERVAL} s"
-  sleep "$INTERVAL"
+  # dead-man switch (optional): an outside monitor that alerts when these pings stop, e.g. healthchecks.io
+  [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
+    "$HEALTHCHECK_URL" >/dev/null 2>&1
+  stopping
+  sleep "$INTERVAL" & wait $!   # a stop during the sleep exits at once
+  stopping
 done
