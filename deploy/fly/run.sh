@@ -28,25 +28,31 @@ for k in RELAYER_KEY PARTNER_OPERATOR_KEY TREASURY_BOT_KEY; do
   [ -n "${!k:-}" ] || { echo "ALERT missing secret $k"; exit 1; }
 done
 
-hook=()
-[ -n "${ALERT_WEBHOOK:-}" ] && hook=(--webhook "$ALERT_WEBHOOK")
+# Telegram (ALERT_TELEGRAM_TOKEN + ALERT_TELEGRAM_CHAT secrets): every ALERT line of every
+# step goes through alert.py, which sends it (deduplicated, transient RPC errors only when
+# they repeat). Without the secrets alert.py only echoes.
+export ALERT_STATE="$DATA/alert-state.json"
+notify() { python3 -u scripts/alert.py tee; }
 keeper() {
-  python3 scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" --allow-stale-nav \
+  python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" --allow-stale-nav \
     --curator agv-curator --operator agv-operator --sweep-min 1 --guardian agv-guardian \
-    --cycle-state "$DATA/cycle-state.json" "${hook[@]}"
+    --cycle-state "$DATA/cycle-state.json"
 }
+python3 scripts/alert.py send "keeper started (machine ${FLY_MACHINE_ID:-local}, every ${INTERVAL} s)"
 
 while true; do
   start=$(date +%s)
   echo "=== round $(date -u +%FT%TZ)"
-  keeper || echo "ALERT keeper round exited $?"
-  python3 scripts/cctp_relay.py --deployment "$DEP" --state "$DATA/relay-state.json" \
-    || echo "ALERT cctp relay exited $?"
-  python3 scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" | tee /tmp/cycle.log \
-    || echo "ALERT partner cycle exited $?"
+  { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify
+  { python3 -u scripts/cctp_relay.py --deployment "$DEP" --state "$DATA/relay-state.json" \
+    || echo "ALERT cctp relay exited $?"; } 2>&1 | notify
+  { python3 -u scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" \
+    || echo "ALERT partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify
   if grep -q "partner: redemption received" /tmp/cycle.log; then
-    keeper || echo "ALERT keeper round exited $?"
+    { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify
   fi
-  echo "=== round done in $(( $(date +%s) - start )) s; next in ${INTERVAL} s"
+  took=$(( $(date +%s) - start ))
+  echo "=== round done in ${took} s; next in ${INTERVAL} s"
+  python3 scripts/alert.py heartbeat "keeper alive; last round ${took} s, Safe/adapter reconcile every ${INTERVAL} s"
   sleep "$INTERVAL"
 done

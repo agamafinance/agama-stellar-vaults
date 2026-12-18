@@ -19,7 +19,29 @@ Round state (`keeper-state.json`, `relay-state.json`, `cycle-state.json`) lives 
 | `RELAYER_KEY` | Sepolia relayer, no role, a little ETH |
 | `TREASURY_BOT_KEY` | the Safe's Roles member (holds nothing) |
 | `PARTNER_OPERATOR_KEY` | testnet only: the partner's side of the dedicated set |
-| `ALERT_WEBHOOK` (optional) | alerts POSTed as JSON |
+| `ALERT_TELEGRAM_TOKEN`, `ALERT_TELEGRAM_CHAT` (optional) | Telegram bot token and chat id for the alerts |
+
+## Alerts (Telegram)
+
+Every step's output goes through [`alert.py`](../../scripts/alert.py) `tee`: lines are logged as before, and each
+`ALERT` line is also sent to Telegram, prefixed `Agama testnet`. That covers a guardian freeze, a Safe/adapter
+gap, a stuck redemption, a failed step. To keep it quiet:
+
+- `WARN` lines (stale NAV relayed, one RPC out of six down) stay in the logs only;
+- the same alert (numbers ignored) is sent again at most every 6 h (`ALERT_REPEAT_SECS`);
+- a transient RPC error (rate limit, queue full, timeout) is sent only if it comes back the next round, together
+  with its "step exited 1" follow-up;
+- a start-up message, and a daily `keeper alive` heartbeat: no heartbeat for a day means the machine is down.
+
+```sh
+printf 'ALERT_TELEGRAM_TOKEN=%s\nALERT_TELEGRAM_CHAT=%s\n' "$TOKEN" "$CHAT" | fly secrets import -a agama-keeper-testnet
+python3 scripts/alert.py send "test"          # locally, with the two variables exported
+```
+
+Token: create a bot with @BotFather. Chat id: send the bot a message, then read `chat.id` from
+`https://api.telegram.org/bot<token>/getUpdates`.
+
+## Deploy
 
 ```sh
 # from the repository root
