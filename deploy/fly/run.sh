@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The keeper loop on Fly.io (testnet). Each round, in order, as in the GitHub workflow:
-#   1. keeper round: reconcile Safe/adapter (guardian freeze), price relay, queue, sweep, health, TTL
+#   1. keeper round: reconcile Safe/adapter (alerts; the separate guardian watchdog freezes), price relay
+#      (re-pushed at least hourly: the watchdog reads that as the keeper being alive), queue, sweep, health, TTL
 #   2. CCTP relay: completes the adapter's burns on Ethereum (to the treasury Safe)
 #   3. partner cycle (testnet dedicated set): subscriptions and redemptions through the Safe's Roles
 #   4. a second keeper round when a redemption came back, to pay the queue at once
@@ -21,14 +22,14 @@ stop=0
 trap 'stop=1; echo "=== stop requested: finishing the current step"' TERM INT
 stopping() { [ "$stop" = 1 ] && { echo "=== stopped cleanly"; exit 0; }; return 0; }
 
-for role in reporter keeper curator operator guardian; do
+for role in reporter keeper curator operator; do
   var="AGV_$(echo "$role" | tr a-z A-Z)_TOML"
   if [ -n "${!var:-}" ]; then
     printf '%s\n' "${!var}" > "$ID/agv-$role.toml"
     chmod 600 "$ID/agv-$role.toml"
   fi
 done
-for role in reporter keeper curator operator guardian; do
+for role in reporter keeper curator operator; do
   [ -f "$ID/agv-$role.toml" ] || die "missing secret AGV_$(echo $role | tr a-z A-Z)_TOML"
   echo "agv-$role $(stellar keys address agv-$role)"
 done
@@ -42,7 +43,7 @@ done
 notify() { python3 -u scripts/alert.py tee; }
 keeper() {
   python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" --allow-stale-nav \
-    --curator agv-curator --operator agv-operator --sweep-min 1 --guardian agv-guardian \
+    --curator agv-curator --operator agv-operator --sweep-min 1 --refresh 3600 \
     --cycle-state "$DATA/cycle-state.json"
 }
 python3 scripts/alert.py send "keeper started (machine ${FLY_MACHINE_ID:-local}, every ${INTERVAL} s)"

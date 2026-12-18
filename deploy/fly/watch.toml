@@ -1,0 +1,19 @@
+# Agama testnet guardian watchdog: same image as the keeper, another app, another region, only the guardian key.
+#   fly deploy . --config deploy/fly/watch.toml --dockerfile deploy/fly/Dockerfile --ha=false
+app = "agama-guardian-testnet"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[experimental]
+  cmd = ["/app/watch.sh"]
+
+[env]
+  INTERVAL = "900"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

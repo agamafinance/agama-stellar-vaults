@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# The guardian watchdog on Fly.io (testnet), a separate app from the keeper (agama-guardian-testnet). It holds
+# only the guardian key, which can freeze and never move or price anything, so a compromised keeper machine
+# cannot both cause a Safe/adapter gap and suppress the freeze. Every INTERVAL seconds:
+#   - reconciliation: Safe fund shares (Ethereum RPC quorum) against the adapter's units; a gap above 2% for
+#     RECON_ROUNDS rounds in a row (2 h: longer than any normal redemption in flight, which this machine cannot
+#     see) makes the guardian halt the feed and pause the engine and the vault;
+#   - keeper liveness: the keeper re-pushes the fund share price every hour, so a price older than 3 h means the
+#     keeper is down, whatever the reason.
+# ALERT lines go to Telegram; HEALTHCHECK_URL (optional) is pinged after every round, so this machine dying
+# alerts too.
+set -uo pipefail
+
+: "${INTERVAL:=900}"
+: "${RECON_ROUNDS:=8}"
+: "${SILENT_AFTER:=10800}"
+DATA=${DATA:-/tmp/watch}
+DEP=deployments/testnet-app.json
+ID="$HOME/.config/stellar/identity"
+mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
+export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama testnet guardian}"
+
+if [ -z "${AGV_GUARDIAN_TOML:-}" ]; then
+  echo "ALERT missing secret AGV_GUARDIAN_TOML"
+  python3 scripts/alert.py send "🚨 missing secret AGV_GUARDIAN_TOML: the guardian watchdog is not running"
+  sleep 600; exit 1
+fi
+printf '%s\n' "$AGV_GUARDIAN_TOML" > "$ID/agv-guardian.toml" && chmod 600 "$ID/agv-guardian.toml"
+echo "agv-guardian $(stellar keys address agv-guardian)"
+
+stop=0
+trap 'stop=1' TERM INT
+python3 scripts/alert.py send "guardian watchdog started (machine ${FLY_MACHINE_ID:-local}, every ${INTERVAL} s)"
+while [ "$stop" = 0 ]; do
+  echo "=== watch $(date -u +%FT%TZ)"
+  { python3 -u scripts/keeper.py --deployment "$DEP" --once --watch --caller agv-guardian --guardian agv-guardian \
+      --state "$DATA/watch-state.json" --cycle-state /nonexistent --recon-rounds "$RECON_ROUNDS" \
+      --silent-after "$SILENT_AFTER" || echo "ALERT watch round exited $?"; } 2>&1 | python3 -u scripts/alert.py tee
+  [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
+    "$HEALTHCHECK_URL" >/dev/null 2>&1
+  [ "$stop" = 1 ] && break
+  sleep "$INTERVAL" & wait $!
+done
+echo "=== stopped cleanly"
