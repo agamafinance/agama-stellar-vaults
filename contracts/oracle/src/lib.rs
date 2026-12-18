@@ -84,6 +84,8 @@ pub enum OracleError {
     /// At most `MAX_FEEDS` feeds: the list sits in instance storage, read on
     /// every call.
     TooManyFeeds = 4012,
+    /// `restore_price` needs the feed halted first.
+    NotHalted = 4014,
 }
 
 #[contracttype]
@@ -680,6 +682,31 @@ impl AgamaOracle {
     #[only_owner]
     pub fn force_price(e: &Env, asset: Asset, price: i128, timestamp: u64) {
         write(e, &asset, price, timestamp, true);
+    }
+
+    /// Owner repair after an abused reporter key pushed the price down:
+    /// sets `price` at once, without the `unlock_secs` release a forced rise
+    /// gets (which would leave the price depressed, and cheap to buy into,
+    /// for days). Only on a halted feed: the guardian or the bound halts it
+    /// first, so nobody trades between the fake price and the restored one,
+    /// and this is never a routine way around the release.
+    #[only_owner]
+    pub fn restore_price(e: &Env, asset: Asset, price: i128, timestamp: u64) {
+        if !halted(e, &asset) {
+            panic_with_error!(e, OracleError::NotHalted);
+        }
+        write(e, &asset, price, timestamp, true);
+        let secs = feed(e, &asset).unlock_secs;
+        set_unlock_state(
+            e,
+            &asset,
+            &Unlock {
+                base: price,
+                target: price,
+                start: e.ledger().timestamp(),
+                secs,
+            },
+        );
     }
 }
 
