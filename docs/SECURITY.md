@@ -441,3 +441,30 @@ with F-I and F-J):
 - a property fuzzer (`adapters/etherfuse/src/spec_props.rs`): random buys, sales, cancellations, clawbacks,
   withdrawals, cap changes and price moves, checking the valuation, the cap and the budget after every step.
 - The guardian cannot stop the operator's booking calls; `write_off_units` is the repair.
+
+## Fifteenth pass (NAV protection, 2026-12-19)
+
+Study of fifteen tokenized-fund and vault designs and of the 2024-2026 NAV and oracle incidents, applied in
+[NAV_PROTECTION.md](NAV_PROTECTION.md). Findings on the previous design and what changed:
+
+- A stolen reporter key could raise the price within the window bound and let exits take value; a forged fall
+  minted cheap shares in the same ledger. Now rises wait for a confirmer that reads the NAV on its own providers,
+  and a fall reaches deposits only once confirmed (entry floor, 7-day expiry); deposits pay the entry value, exits
+  the exit value.
+- Nothing compared the Stellar price with the fund's NAV: the watchdog now does, every 5 minutes, and freezes.
+- A price up to 14 days old could price deposits and instant exits: the vault now refuses prices older than 6 h
+  for those, 24 h for queue processing.
+- The reporter's source timestamp was only checked against the last one and the ledger: now also against a 1 h
+  maximum age, with 5 minutes between pushes.
+- Instant exits had no budget or fee: now 1% of the vault a day, 0.25% per owner, refilling linearly, and a 5 bp
+  fee kept by the vault.
+
+Found while writing it: a budget measured on the current `total_assets` shrank after each large exit and could
+leave spent value above the new cap for more than a day; it is now measured on the vault before the day's exits and
+decays at least at the spent rate. A `max_redeem` that went through assets and back lost one share to rounding; it
+now bounds in shares. Tests: oracle (12 new), vault (5 new), end-to-end with the real oracle and adapter (1 new);
+the existing suites run with `OPEN_LIMITS` and confirm rises through `agama_oracle::testutils`.
+
+Open: the Etherfuse bond feed needs its own confirmation path before that adapter gets capital; the Certora vault
+rules predate the fee and budgets and must be rerun.
+
