@@ -2,6 +2,7 @@
 extern crate std;
 
 use agama_interfaces::Asset;
+use agama_oracle::testutils::{open_guard, Push};
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
@@ -106,6 +107,7 @@ fn setup<'a>() -> S<'a> {
     let feed = Asset::Stellar(bond.clone());
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&feed, &200, &0);
+    open_guard(&e, &oracle, &feed);
     oracle.force_price(&feed, &CETES_PRICE, &(10 * DAY));
     let cfg = Config {
         engine: engine.clone(),
@@ -187,8 +189,7 @@ fn accrual_and_sale_round_trip() {
     // CETES accrues 0.5%
     s.e.ledger().set_timestamp(10 * DAY + 600);
     let p = CETES_PRICE * 1005 / 1000;
-    s.oracle
-        .set_price(&s.reporter, &s.feed, &p, &(10 * DAY + 600));
+    s.oracle.push(&s.reporter, &s.feed, &p, &(10 * DAY + 600));
     let v = s.a.total_value();
     assert!((v - 100 * USDC * 1005 / 1000).abs() <= 2, "value {v}");
 

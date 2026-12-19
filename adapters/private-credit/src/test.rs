@@ -2,6 +2,7 @@
 extern crate std;
 
 use agama_interfaces::Asset;
+use agama_oracle::testutils::{open_guard, Push};
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use soroban_sdk::{
     symbol_short,
@@ -93,6 +94,7 @@ fn setup<'a>() -> S<'a> {
     let reporter = Address::generate(&e);
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&feed(), &500, &0);
+    open_guard(&e, &oracle, &feed());
     oracle.force_price(&feed(), &PRICE_ONE, &(100 * DAY));
     let cfg = Config {
         engine: engine.clone(),
@@ -126,7 +128,7 @@ impl S<'_> {
     }
     fn price(&self, price: i128, at: u64) {
         self.e.ledger().set_timestamp(at);
-        self.oracle.set_price(&self.reporter, &feed(), &price, &at);
+        self.oracle.push(&self.reporter, &feed(), &price, &at);
     }
 }
 

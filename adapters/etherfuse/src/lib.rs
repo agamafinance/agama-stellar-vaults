@@ -38,7 +38,8 @@
 mod test;
 
 use agama_interfaces::{
-    value_of, Asset, Sep40OracleClient, StrategyAdapter, StrategyAdapterClient, BPS,
+    value_of, Asset, EntryPriceClient, Sep40OracleClient, Side, StrategyAdapter,
+    StrategyAdapterClient, BPS,
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
@@ -266,14 +267,23 @@ fn held(e: &Env, c: &Config) -> i128 {
 
 /// Value of `bonds` in vault-asset units at the oracle price.
 fn bonds_value(e: &Env, c: &Config, bonds: i128) -> i128 {
+    bonds_value_at(e, c, bonds, false, c.max_age)
+}
+
+/// `entry`: the oracle's entry price (held up after an unconfirmed fall);
+/// `max_age`: the vault's freshness gate when tighter than the adapter's.
+fn bonds_value_at(e: &Env, c: &Config, bonds: i128, entry: bool, max_age: u64) -> i128 {
     if bonds == 0 {
         return 0;
     }
     let oracle = Sep40OracleClient::new(e, &c.oracle);
-    let p = oracle
-        .lastprice(&c.feed)
-        .unwrap_or_else(|| panic_with_error!(e, AdapterError::NoPrice));
-    if e.ledger().timestamp().saturating_sub(p.timestamp) > c.max_age {
+    let p = if entry {
+        EntryPriceClient::new(e, &c.oracle).entry_price(&c.feed)
+    } else {
+        oracle.lastprice(&c.feed)
+    }
+    .unwrap_or_else(|| panic_with_error!(e, AdapterError::NoPrice));
+    if e.ledger().timestamp().saturating_sub(p.timestamp) > max_age.min(c.max_age) {
         panic_with_error!(e, AdapterError::StalePrice);
     }
     let bond_decimals = token::Client::new(e, &c.bond).decimals();
@@ -289,8 +299,14 @@ fn bonds_value(e: &Env, c: &Config, bonds: i128) -> i128 {
 }
 
 fn value(e: &Env, c: &Config) -> i128 {
+    value_at(e, c, false, c.max_age)
+}
+
+fn value_at(e: &Env, c: &Config, entry: bool, max_age: u64) -> i128 {
     let bonds = held(e, c) + get(e, &DataKey::BondsInTransit);
-    balance(e, &c.asset) + get(e, &DataKey::UsdcInTransit) + bonds_value(e, c, bonds)
+    balance(e, &c.asset)
+        + get(e, &DataKey::UsdcInTransit)
+        + bonds_value_at(e, c, bonds, entry, max_age)
 }
 
 /// What the operator holds for the adapter, valued.
@@ -643,6 +659,10 @@ impl StrategyAdapter for EtherfuseAdapter {
 
     fn total_value(e: Env) -> i128 {
         value(&e, &config(&e))
+    }
+
+    fn value_for(e: Env, side: Side, max_age: u64) -> i128 {
+        value_at(&e, &config(&e), side == Side::Entry, max_age)
     }
 
     fn available(e: Env) -> i128 {
