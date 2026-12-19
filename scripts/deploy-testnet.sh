@@ -5,7 +5,7 @@
 # adapter, registered at a 0% cap that the owner can raise.
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
-#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [GUARDIAN=<G..>] [OUT=deployments/x.json] \
+#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [GUARDIAN=<G..>] [CONFIRMER=<G..>] [OUT=deployments/x.json] \
 #   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [ORACLE_RESOLUTION=172800] \
 #   [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=30] [FSHARE_UNLOCK_SECS=604800] \
 #   [BOND=<Stablebond SAC id, e.g. CETES> BOND_CAP_BPS=0 BOND_OPERATOR=<G..> BOND_MAX_DEV_BPS=300] \
@@ -210,6 +210,17 @@ if [ -n "$GUARDIAN" ]; then
   for c in "$VAULT" "$ENGINE" "$ORACLE"; do
     step "" invoke "$c" set_guardian --guardian "\"$GUARDIAN\""
   done
+fi
+
+# NAV protection (docs/NAV_PROTECTION.md): reporter rises apply, and falls reach
+# deposits, once the confirmer (the guardian watchdog, which reads the fund NAV
+# on its own RPCs) confirms them. Without one, rises never apply. The oracle
+# guard (source age, push interval, entry floor) and the vault limits (freshness
+# gates, instant-exit budget and fee) start at their contract defaults.
+CONFIRMER=${CONFIRMER:-$GUARDIAN}
+if [ -n "$CONFIRMER" ]; then
+  step "[ \"\$(view $ORACLE confirmer)\" = '\"$CONFIRMER\"' ]" \
+    invoke "$ORACLE" set_confirmer --confirmer "\"$CONFIRMER\""
 fi
 
 save complete

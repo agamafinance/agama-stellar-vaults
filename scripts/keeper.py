@@ -388,6 +388,10 @@ class Keeper:
             self.log("ALERT", f"{name}: feed has no price yet; the owner opens it with force_price")
             return
         lp, lt = int(last["price"]), int(last["timestamp"])
+        # a rise proposed earlier and not confirmed yet also dates the feed (oracle v2)
+        prop = self.view(oracle, "pending_price", "--asset", feed)
+        if prop:
+            lt = max(lt, int(prop["timestamp"]))
         if ts <= lt:
             self.log("INFO", f"{name}: relay timestamp {ts} not after the last price's {lt}; nothing to push")
             return
@@ -431,6 +435,13 @@ class Keeper:
                 self.log("ALERT", f"{name}: feed is halted; the vault is frozen until the owner "
                                   "confirms a price with force_price")
                 return
+            if "#4016" in str(err):
+                self.log("INFO", f"{name}: last push too recent for the oracle's min_interval; next round")
+                return
+            if "#4015" in str(err):
+                self.log("ALERT", f"{name}: source timestamp {ts} older than the oracle's max_source_age "
+                                  "(pinned block too old?)")
+                return
             raise
         self.s["last_pushed"] = price
         self.s["last_log_count"] = log_count
@@ -439,6 +450,11 @@ class Keeper:
         if self.view(oracle, "is_halted", "--asset", feed):
             self.log("ALERT", f"{name}: {price / ONE:.7f} moved past the bound; feed halted, vault "
                               "frozen; owner must pause, book any write-off, force_price, unpause")
+            return
+        prop = self.view(oracle, "pending_price", "--asset", feed)
+        if prop and int(prop["price"]) == price:
+            self.log("INFO", f"{name}: proposed {price / ONE:.7f} @ {ts} ({why}): a rise applies once the "
+                             "watchdog confirms it against the fund's NAV")
             return
         self.log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts} ({why})")
 
@@ -743,6 +759,9 @@ class Keeper:
             self.log("ALERT", f"nav check: the fund's NAV moved {(nav - prev) * BPS / prev:+.1f} bps between two "
                               f"reads ({prev / ONE:.7f} -> {nav / ONE:.7f}): check the source")
         self.s["last_nav"] = nav
+        jumped = prev and abs(nav - prev) * BPS > NAV_JUMP_BPS * prev
+        if not jumped:
+            raw = self.confirm(nav, raw)
         now = int(time.time())
         what = f"Stellar {raw / ONE:.7f} vs fund NAV {nav / ONE:.7f} ({gap:+.1f} bps)"
         if gap > NAV_ABOVE_BPS:
@@ -771,6 +790,51 @@ class Keeper:
             return
         self.s["nav_below_since"] = None
         self.log("INFO", f"nav check: {what}: ok")
+
+    def confirm(self, nav, raw):
+        """Watchdog as the oracle's confirmer (docs/NAV_PROTECTION.md, measure 2): a rise the reporter
+        proposed applies, and a fall reaches deposits, only once the price matches the fund's NAV this
+        watchdog reads on its own RPCs. A stolen reporter key alone can then raise nothing, and a forged
+        fall never sells cheap shares. Returns the price in force after it."""
+        if not self.guardian:
+            return raw
+        oracle = self.c["oracle"]
+        g = sh(["stellar", "keys", "address", self.guardian])
+        near = lambda p: abs(p - nav) * BPS <= NAV_ABOVE_BPS * nav
+        prop = self.view(oracle, "pending_price", "--asset", FSHARE)
+        if prop:
+            p = int(prop["price"])
+            gap = (p - nav) * BPS / nav
+            if not near(p):
+                self.log("ALERT", f"confirm: proposed rise {p / ONE:.7f} is {gap:+.1f} bps from the fund NAV "
+                                  f"{nav / ONE:.7f}: not confirmed")
+            elif self.dry:
+                self.log("INFO", f"confirm: DRY-RUN would confirm the rise to {p / ONE:.7f}")
+            else:
+                try:
+                    self.call(self.guardian, oracle, "confirm_price", "--confirmer", g, "--asset", FSHARE,
+                              "--price", p)
+                except RuntimeError as e:
+                    self.log("ALERT", f"confirm: rise to {p / ONE:.7f} failed: {str(e).strip()[-200:]}")
+                    return raw
+                self.log("INFO", f"confirm: rise to {p / ONE:.7f} confirmed ({gap:+.1f} bps from the NAV)")
+                return p
+        floor = self.view(oracle, "entry_floor", "--asset", FSHARE)
+        if floor:
+            f = int(floor["price"])
+            if not near(raw):
+                self.log("INFO", f"confirm: deposits held at {f / ONE:.7f} after a fall to {raw / ONE:.7f}, "
+                                 f"which is not the fund NAV {nav / ONE:.7f}")
+            elif self.dry:
+                self.log("INFO", f"confirm: DRY-RUN would accept the fall to {raw / ONE:.7f} for deposits")
+            else:
+                try:
+                    self.call(self.guardian, oracle, "confirm_price", "--confirmer", g, "--asset", FSHARE,
+                              "--price", raw)
+                    self.log("INFO", f"confirm: fall to {raw / ONE:.7f} accepted for deposits (was {f / ONE:.7f})")
+                except RuntimeError as e:
+                    self.log("ALERT", f"confirm: accepting the fall failed: {str(e).strip()[-200:]}")
+        return raw
 
     def round(self):
         self.s["round"] += 1
@@ -806,8 +870,9 @@ def main():
     ap.add_argument("--reporter", default="agv-reporter")
     ap.add_argument("--caller", default="agv-keeper",
                     help="fee payer and simulation source; needs no role, any funded account works")
-    ap.add_argument("--refresh", type=int, default=6 * 3600,
-                    help="re-push an unchanged price after this many seconds")
+    ap.add_argument("--refresh", type=int, default=3600,
+                    help="re-push an unchanged price after this many seconds (well under the vault's "
+                         "trade_max_age, 6 h, past which deposits and instant exits stop)")
     ap.add_argument("--interval", type=int, default=300)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="simulate only, send no transaction")
