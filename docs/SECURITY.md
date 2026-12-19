@@ -468,3 +468,39 @@ the existing suites run with `OPEN_LIMITS` and confirm rises through `agama_orac
 Open: the Etherfuse bond feed needs its own confirmation path before that adapter gets capital; the Certora vault
 rules predate the fee and budgets and must be rerun.
 
+
+## Sixteenth pass (trusted feeds, mainnet preparation, 2026-12-19)
+
+Scope: the per-feed `confirm` flag (PR #46), the mainnet code paths, and the final testnet drill on that code (PR #47).
+
+- **Certora, rerun on the NAV-protection code.** Engine: all rules pass
+  ([c0186dd9](https://app.certora.com/orgs/l9g9lv2372/jobs/c0186dd9-832e-414b-b58c-719bc3a2191f/report)).
+  Vault ([39d90abb](https://app.certora.com/orgs/l9g9lv2372/jobs/39d90abb-4ad2-4fd2-861a-aff80c01987c/report)) and
+  adapter ([397f7ce8](https://app.certora.com/orgs/l9g9lv2372/jobs/397f7ce8-fbe2-46c9-830a-230751753d04/report)) give
+  the same results as the twelfth pass: F-F (`deposit_never_impairs`), the vacuity guards unsat and the inconclusive
+  `value_of_monotonic_*`; no new violation from the fee or the budgets. Oracle
+  ([bc2f2f30](https://app.certora.com/orgs/l9g9lv2372/jobs/bc2f2f30-2c34-4341-955a-d494f5503c30/report), on the
+  `confirm` code; same outcome before it): 6 rules pass, 7 end UNKNOWN and 2 TIMEOUT
+  (`unlock_between_base_and_target`, `within_bound_means_relative_move`). No violation, but the oracle's
+  contract-level rules no longer conclude since the v2 write path (pending rise, floor). They were vacuous before (see
+  certora/README.md); the oracle is covered by its 57 unit tests and the drill below. Open: split the rules per path, or
+  summarise `write`, before the external audit.
+- **Trusted feed.** `confirm: false` skips only the pending rise and the entry floor. The window bound and the halt,
+  the source-age and interval rules, and the vault's freshness gates still apply (tests
+  `a_trusted_feed_keeps_the_bound_and_the_source_rules`, `feeds_are_guarded_independently`). Only the owner sets it.
+  A compromised reporter on a trusted feed moves the price up to the bound once per interval. Accepted for Etherfuse
+  (its own price, the 300 bps bound, cap 0% today); never for FSHARE.
+- **Drill on testnet (final system).**
+  - Live cycle: 600 USDC subscribed, then reconciled.
+  - Mainnet-mode cycle: Agama posted alone, the partner matched separately, and the fill was found in the logs.
+  - Freeze: the guardian halted the feed and paused the engine and the vault. A deposit was refused (#1000) and the
+    guardian could not resume. The multisig resumed at the NAV read on Ethereum.
+  - App e2e: 94/94.
+- **Observations (no fix needed for launch).**
+  - `instant_left` returns negative values once the budget is overspent (an exit made under open limits counts too).
+    `max_withdraw` and `max_redeem` clamp, and the app does not read it. Clamp it in the next vault version.
+  - The flows spent while the owner opens the limits still count after they are restored. A wind-down under open
+    limits sends the next day's exits to the queue, and the e2e cannot be rerun the same day: it checks the refusal
+    and skips the sized exits.
+  - Allocation by the curator is not blocked by a halted feed, only by the engine pause; harmless, since it moves
+    USDC, which needs no price.

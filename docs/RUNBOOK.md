@@ -93,7 +93,7 @@ the agUSD/USDC Soroswap pool (which keeps trading at the old price).
    stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT -- pause --caller $OWNER | msig
    ```
 3. Book any write-off that belongs to the same event (scenario 4) while paused.
-4. Resume the feed. `timestamp` must be later than the last record (`StaleTimestamp` 4003) and not in the
+4. Resume the feed (`lastprice` reads `null` while halted: take the price from Ethereum, never from the oracle). `timestamp` must be later than the last record (`StaleTimestamp` 4003) and not in the
    future (`FutureTimestamp` 4004):
    - **A fall** (real loss): force the new price; falls apply at once.
      ```sh
