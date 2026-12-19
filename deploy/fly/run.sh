@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The keeper loop on Fly.io (testnet). Each round, in order, as in the GitHub workflow:
+# The keeper loop on Fly.io (testnet, or mainnet with DEP=deployments/mainnet.json: docs/MAINNET.md). Each round, in order, as in the GitHub workflow:
 #   1. keeper round: reconcile Safe/adapter (alerts; the separate guardian watchdog freezes), price relay
 #      (re-pushed at least hourly: the watchdog reads that as the keeper being alive), queue, sweep, health, TTL
 #   2. CCTP relay: completes the adapter's burns on Ethereum (to the treasury Safe)
@@ -10,7 +10,8 @@ set -uo pipefail
 
 : "${INTERVAL:=900}"
 DATA=${DATA:-/data}
-DEP=deployments/testnet-app.json
+DEP=${DEP:-deployments/testnet-app.json}
+NET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["network"])' "$DEP")
 ID="$HOME/.config/stellar/identity"
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
 export ALERT_STATE="$DATA/alert-state.json"
@@ -29,22 +30,41 @@ for role in reporter keeper curator operator; do
     chmod 600 "$ID/agv-$role.toml"
   fi
 done
-for role in reporter keeper curator operator; do
+# reporter (price relay) and keeper (fee payer) always; curator + operator (sweep, booking the partner's fills)
+# are required on testnet and optional on mainnet, where without them a person allocates and books.
+need="reporter keeper"
+[ "$NET" = testnet ] && need="$need curator operator"
+for role in $need; do
   [ -f "$ID/agv-$role.toml" ] || die "missing secret AGV_$(echo $role | tr a-z A-Z)_TOML"
-  echo "agv-$role $(stellar keys address agv-$role)"
 done
-for k in RELAYER_KEY PARTNER_OPERATOR_KEY TREASURY_BOT_KEY; do
+for role in reporter keeper curator operator; do
+  [ -f "$ID/agv-$role.toml" ] && echo "agv-$role $(stellar keys address agv-$role)"
+done
+SWEEP=()
+if [ -f "$ID/agv-curator.toml" ] && [ -f "$ID/agv-operator.toml" ]; then
+  # a CCTP transfer costs a mint on Ethereum: on mainnet only sweep 1,000 USDC or more
+  SWEEP=(--curator agv-curator --operator agv-operator --sweep-min "$([ "$NET" = mainnet ] && echo 1000 || echo 1)")
+fi
+# testnet: the partner's Sepolia set publishes no weekly NAV, its price is relayed anyway; never on mainnet
+STALE=()
+[ "$NET" = testnet ] && STALE=(--allow-stale-nav)
+for k in RELAYER_KEY TREASURY_BOT_KEY; do
   [ -n "${!k:-}" ] || die "missing secret $k"
 done
+# PARTNER_OPERATOR_KEY plays the partner's side (NAV, window, matching) on the testnet dedicated set only
+if [ "$NET" = testnet ]; then
+  [ -n "${PARTNER_OPERATOR_KEY:-}" ] || die "missing secret PARTNER_OPERATOR_KEY"
+elif [ -n "${PARTNER_OPERATOR_KEY:-}" ]; then
+  die "PARTNER_OPERATOR_KEY must not be set on mainnet"
+fi
 
 # Telegram (ALERT_TELEGRAM_TOKEN + ALERT_TELEGRAM_CHAT secrets): every ALERT line of every
 # step goes through alert.py, which sends it (deduplicated, transient RPC errors only when
 # they repeat). Without the secrets alert.py only echoes.
 notify() { python3 -u scripts/alert.py tee; }
 keeper() {
-  python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" --allow-stale-nav \
-    --curator agv-curator --operator agv-operator --sweep-min 1 --refresh 3600 \
-    --cycle-state "$DATA/cycle-state.json"
+  python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" "${STALE[@]}" \
+    "${SWEEP[@]}" --refresh 3600 --cycle-state "$DATA/cycle-state.json"
 }
 python3 scripts/alert.py send "keeper started (machine ${FLY_MACHINE_ID:-local}, every ${INTERVAL} s)"
 
@@ -56,8 +76,12 @@ while true; do
   { python3 -u scripts/cctp_relay.py --deployment "$DEP" --state "$DATA/relay-state.json" \
     || echo "ALERT cctp relay exited $?"; } 2>&1 | notify
   stopping
-  { python3 -u scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" \
-    || echo "ALERT partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify
+  : > /tmp/cycle.log
+  if [ -f "$ID/agv-operator.toml" ]; then
+    # the cycle books fills on Stellar with the operator key; without it (mainnet, by choice) a person does
+    { python3 -u scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" \
+      || echo "ALERT partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify
+  fi
   stopping
   if grep -q "partner: redemption received" /tmp/cycle.log; then
     { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify

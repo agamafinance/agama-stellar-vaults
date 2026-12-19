@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The guardian watchdog on Fly.io (testnet), a separate app from the keeper (agama-guardian-testnet). It holds
+# The guardian watchdog on Fly.io (testnet, or mainnet with DEP=deployments/mainnet.json), a separate app from the keeper (agama-guardian-testnet). It holds
 # only the guardian key, which can freeze and never move or price anything, so a compromised keeper machine
 # cannot both cause a Safe/adapter gap and suppress the freeze. Every INTERVAL seconds:
 #   - reconciliation: Safe fund shares (Ethereum RPC quorum) against the adapter's units; a gap above 2% for
@@ -17,10 +17,11 @@ set -uo pipefail
 : "${RECON_ROUNDS:=24}"   # 24 rounds of 5 min: 2 h
 : "${SILENT_AFTER:=10800}"
 DATA=${DATA:-/tmp/watch}
-DEP=deployments/testnet-app.json
+DEP=${DEP:-deployments/testnet-app.json}
+NET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["network"])' "$DEP")
 ID="$HOME/.config/stellar/identity"
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
-export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama testnet guardian}"
+export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama $NET guardian}"
 
 if [ -z "${AGV_GUARDIAN_TOML:-}" ]; then
   echo "ALERT missing secret AGV_GUARDIAN_TOML"
