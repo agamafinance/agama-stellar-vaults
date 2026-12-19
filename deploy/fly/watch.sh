@@ -5,14 +5,16 @@
 #   - reconciliation: Safe fund shares (Ethereum RPC quorum) against the adapter's units; a gap above 2% for
 #     RECON_ROUNDS rounds in a row (2 h: longer than any normal redemption in flight, which this machine cannot
 #     see) makes the guardian halt the feed and pause the engine and the vault;
+#   - NAV check: the Stellar price against the fund's NAV read on Ethereum (WATCH_RPCS: the watchdog's own
+#     providers); above the NAV for 45 min, or 50 bps either way, freezes at once;
 #   - keeper liveness: the keeper re-pushes the fund share price every hour, so a price older than 3 h means the
 #     keeper is down, whatever the reason.
 # ALERT lines go to Telegram; HEALTHCHECK_URL (optional) is pinged after every round, so this machine dying
 # alerts too.
 set -uo pipefail
 
-: "${INTERVAL:=900}"
-: "${RECON_ROUNDS:=8}"
+: "${INTERVAL:=300}"
+: "${RECON_ROUNDS:=24}"   # 24 rounds of 5 min: 2 h
 : "${SILENT_AFTER:=10800}"
 DATA=${DATA:-/tmp/watch}
 DEP=deployments/testnet-app.json
@@ -35,7 +37,7 @@ while [ "$stop" = 0 ]; do
   echo "=== watch $(date -u +%FT%TZ)"
   { python3 -u scripts/keeper.py --deployment "$DEP" --once --watch --caller agv-guardian --guardian agv-guardian \
       --state "$DATA/watch-state.json" --cycle-state /nonexistent --recon-rounds "$RECON_ROUNDS" \
-      --silent-after "$SILENT_AFTER" || echo "ALERT watch round exited $?"; } 2>&1 | python3 -u scripts/alert.py tee
+      --silent-after "$SILENT_AFTER" ${WATCH_RPCS:+--rpcs "$WATCH_RPCS"} || echo "ALERT watch round exited $?"; } 2>&1 | python3 -u scripts/alert.py tee
   [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
     "$HEALTHCHECK_URL" >/dev/null 2>&1
   [ "$stop" = 1 ] && break
