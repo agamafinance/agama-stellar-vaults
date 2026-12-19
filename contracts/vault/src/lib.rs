@@ -57,6 +57,7 @@ use stellar_tokens::{
 
 pub use accounting::AgamaVault;
 pub use queue::RedeemRequest;
+pub use storage::{Limits, DEFAULT_LIMITS, OPEN_LIMITS};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -83,6 +84,19 @@ pub enum VaultError {
     DepositsClosed = 3012,
     /// The caller is not the guardian.
     NotGuardian = 3013,
+    /// A limit outside its bounds (`set_limits`).
+    InvalidLimits = 3014,
+}
+
+/// Bounds on `set_limits`: prices at most 15 days old (the adapters' own
+/// ceiling), a fee of at most 1%.
+pub const MAX_LIMIT_AGE: u64 = 15 * 86_400;
+pub const MAX_FEE_BPS: u32 = 100;
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LimitsSet {
+    pub limits: Limits,
 }
 
 #[contractevent]
@@ -201,6 +215,40 @@ impl AgamaVaultContract {
 
     pub fn cancel_delay(e: &Env) -> u32 {
         storage::cancel_delay(e)
+    }
+
+    /// NAV protection (docs/NAV_PROTECTION.md): how old a price deposits,
+    /// instant exits and queue processing accept, and the instant-exit
+    /// budget and fee.
+    #[only_owner]
+    pub fn set_limits(e: &Env, limits: Limits) {
+        if limits.trade_max_age == 0
+            || limits.queue_max_age == 0
+            || limits.trade_max_age > MAX_LIMIT_AGE
+            || limits.queue_max_age > MAX_LIMIT_AGE
+            || limits.global_bps > 10_000
+            || limits.user_bps > limits.global_bps
+            || limits.fee_bps > MAX_FEE_BPS
+        {
+            soroban_sdk::panic_with_error!(e, VaultError::InvalidLimits);
+        }
+        storage::set_limits(e, &limits);
+        LimitsSet { limits }.publish(e);
+    }
+
+    pub fn limits(e: &Env) -> Limits {
+        storage::limits(e)
+    }
+
+    /// Instant-exit budget left now: (vault-wide, for `owner`), in USDC.
+    /// `None` when the vault cannot be valued for a trade (stale price).
+    pub fn instant_left(e: &Env, owner: Address) -> Option<(i128, i128)> {
+        accounting::Snapshot::try_take_side(
+            e,
+            agama_interfaces::Side::Exit,
+            storage::limits(e).trade_max_age,
+        )
+        .map(|s| accounting::flow_left(e, &s, &owner))
     }
 
     #[only_owner]

@@ -7,7 +7,7 @@
 //! `total_assets` as the vault's own balance, and Agama's assets include the
 //! capital deployed through the Allocation Engine.
 
-use agama_interfaces::AllocationEngineViewClient;
+use agama_interfaces::{AllocationEngineViewClient, Side, BPS};
 use soroban_sdk::{panic_with_error, token, Address, Env};
 use stellar_contract_utils::{
     math::{i128_fixed_point::mul_div_with_rounding, Rounding},
@@ -130,14 +130,28 @@ impl Snapshot {
         Self::with_deployed(e, deployed_assets(e))
     }
 
-    /// For the `max_*` views, which must not revert (SEP-56): `None` when the
-    /// engine cannot value (stale or halted price).
-    pub fn try_take(e: &Env) -> Option<Self> {
+    /// Valued for a trade on `side`, refusing prices older than `max_age`
+    /// (docs/NAV_PROTECTION.md): deposits on the entry side, exits on the
+    /// exit side, so a wrong price cannot favour either at the expense of the
+    /// holders who stay.
+    pub fn take_side(e: &Env, side: Side, max_age: u64) -> Self {
         let deployed = match storage::engine(e) {
-            Some(engine) => match AllocationEngineViewClient::new(e, &engine).try_total_value() {
-                Ok(Ok(v)) => v,
-                _ => return None,
-            },
+            Some(engine) => AllocationEngineViewClient::new(e, &engine).value_for(&side, &max_age),
+            None => 0,
+        };
+        Self::with_deployed(e, deployed)
+    }
+
+    /// Same for the `max_*` views, which must not revert: `None` when the
+    /// engine cannot value (stale for `max_age`, halted).
+    pub fn try_take_side(e: &Env, side: Side, max_age: u64) -> Option<Self> {
+        let deployed = match storage::engine(e) {
+            Some(engine) => {
+                match AllocationEngineViewClient::new(e, &engine).try_value_for(&side, &max_age) {
+                    Ok(Ok(v)) => v,
+                    _ => return None,
+                }
+            }
             None => 0,
         };
         Some(Self::with_deployed(e, deployed))
@@ -273,7 +287,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn preview_deposit(e: &Env, assets: i128) -> i128 {
-        to_shares(e, assets, Rounding::Floor)
+        entry(e).to_shares(e, assets, Rounding::Floor)
     }
 
     fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
@@ -283,7 +297,7 @@ impl VaultOverrides for AgamaVault {
             panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
         }
         storage::bump_instance(e);
-        let snap = Snapshot::take(e);
+        let snap = entry(e);
         check_deposit(e, &snap);
         pin_held_surplus(e, &snap);
         let shares = snap.to_shares(e, assets, Rounding::Floor);
@@ -302,7 +316,7 @@ impl VaultOverrides for AgamaVault {
     }
 
     fn preview_mint(e: &Env, shares: i128) -> i128 {
-        to_assets(e, shares, Rounding::Ceil)
+        entry(e).to_assets(e, shares, Rounding::Ceil)
     }
 
     fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
@@ -312,7 +326,7 @@ impl VaultOverrides for AgamaVault {
             panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
         }
         storage::bump_instance(e);
-        let snap = Snapshot::take(e);
+        let snap = entry(e);
         check_deposit(e, &snap);
         pin_held_surplus(e, &snap);
         let assets = snap.to_assets(e, shares, Rounding::Ceil);
@@ -327,11 +341,11 @@ impl VaultOverrides for AgamaVault {
         if pausable::paused(e) {
             return 0;
         }
-        Snapshot::try_take(e).map_or(0, |s| max_withdraw_at(e, &s, &owner))
+        try_exit(e).map_or(0, |s| max_withdraw_at(e, &s, &owner))
     }
 
     fn preview_withdraw(e: &Env, assets: i128) -> i128 {
-        to_shares(e, assets, Rounding::Ceil)
+        exit(e).to_shares(e, gross_of(e, assets), Rounding::Ceil)
     }
 
     fn withdraw(
@@ -346,11 +360,14 @@ impl VaultOverrides for AgamaVault {
             panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
         }
         storage::bump_instance(e);
-        let snap = Snapshot::take(e);
+        let snap = exit(e);
         if pausable::paused(e) || assets > max_withdraw_at(e, &snap, &owner) {
             panic_with_error!(e, VaultTokenError::VaultExceededMaxWithdraw);
         }
-        let shares = snap.to_shares(e, assets, Rounding::Ceil);
+        // `assets` reach the receiver; the fee on top stays in the vault
+        let gross = gross_of(e, assets);
+        spend_flow(e, &snap, &owner, gross);
+        let shares = snap.to_shares(e, gross, Rounding::Ceil);
         Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
         emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
         emit_burn(e, &owner, shares);
@@ -361,11 +378,11 @@ impl VaultOverrides for AgamaVault {
         if pausable::paused(e) {
             return 0;
         }
-        Snapshot::try_take(e).map_or(0, |s| max_redeem_at(e, &s, &owner))
+        try_exit(e).map_or(0, |s| max_redeem_at(e, &s, &owner))
     }
 
     fn preview_redeem(e: &Env, shares: i128) -> i128 {
-        to_assets(e, shares, Rounding::Floor)
+        net_of(e, exit(e).to_assets(e, shares, Rounding::Floor))
     }
 
     fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
@@ -374,11 +391,14 @@ impl VaultOverrides for AgamaVault {
             panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
         }
         storage::bump_instance(e);
-        let snap = Snapshot::take(e);
+        let snap = exit(e);
         if pausable::paused(e) || shares > max_redeem_at(e, &snap, &owner) {
             panic_with_error!(e, VaultTokenError::VaultExceededMaxRedeem);
         }
-        let assets = snap.to_assets(e, shares, Rounding::Floor);
+        let gross = snap.to_assets(e, shares, Rounding::Floor);
+        spend_flow(e, &snap, &owner, gross);
+        // the fee stays in the vault: the holders who stay keep it
+        let assets = net_of(e, gross);
         if assets == 0 {
             panic_with_error!(e, VaultTokenError::VaultZeroAssets);
         }
@@ -389,27 +409,141 @@ impl VaultOverrides for AgamaVault {
     }
 }
 
-fn max_withdraw_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
+/// Gross value an owner can take out instantly: their shares' value, the
+/// free liquidity and both rolling budgets, whichever is lowest.
+fn instant_gross(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
     let owned = s.to_assets(e, Vault::balance(e, owner), Rounding::Floor);
-    owned.min(s.free(e))
+    owned.min(instant_room(e, s, owner))
+}
+
+/// Free liquidity and both rolling budgets, whichever is lowest.
+fn instant_room(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
+    let (global, user) = flow_left(e, s, owner);
+    s.free(e).min(global).min(user).max(0)
+}
+
+fn max_withdraw_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
+    net_of(e, instant_gross(e, s, owner))
 }
 
 fn max_redeem_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
     let balance = Vault::balance(e, owner);
-    let liquid_shares = s.to_shares(e, s.free(e), Rounding::Floor);
+    let liquid_shares = s.to_shares(e, instant_room(e, s, owner), Rounding::Floor);
     let shares = balance.min(liquid_shares);
-    if s.to_assets(e, shares, Rounding::Floor) == 0 {
+    if net_of(e, s.to_assets(e, shares, Rounding::Floor)) == 0 {
         return 0;
     }
     shares
 }
 
-/// 0 while paused, impaired, or when the vault cannot be valued; never reverts.
+// ------------------------------------------------ NAV protection (docs/NAV_PROTECTION.md)
+
+/// Deposits: the entry valuation, prices at most `trade_max_age` old.
+fn entry(e: &Env) -> Snapshot {
+    Snapshot::take_side(e, Side::Entry, storage::limits(e).trade_max_age)
+}
+
+/// Instant exits: the exit valuation, prices at most `trade_max_age` old.
+fn exit(e: &Env) -> Snapshot {
+    Snapshot::take_side(e, Side::Exit, storage::limits(e).trade_max_age)
+}
+
+fn try_exit(e: &Env) -> Option<Snapshot> {
+    Snapshot::try_take_side(e, Side::Exit, storage::limits(e).trade_max_age)
+}
+
+/// Queue processing: the exit valuation, prices at most `queue_max_age` old.
+pub fn queue_snapshot(e: &Env) -> Snapshot {
+    Snapshot::take_side(e, Side::Exit, storage::limits(e).queue_max_age)
+}
+
+/// What the owner receives for `gross` of value: the fee, rounded up, stays.
+pub fn net_of(e: &Env, gross: i128) -> i128 {
+    let fee = storage::limits(e).fee_bps as i128;
+    if gross <= 0 || fee == 0 {
+        return gross.max(0);
+    }
+    gross - mul_div_with_rounding(e, gross, fee, BPS, Rounding::Ceil)
+}
+
+/// Value that must leave for `net` to reach the owner after the fee.
+pub fn gross_of(e: &Env, net: i128) -> i128 {
+    let fee = storage::limits(e).fee_bps as i128;
+    if net <= 0 || fee == 0 {
+        return net.max(0);
+    }
+    let mut gross = mul_div_with_rounding(e, net, BPS, BPS - fee, Rounding::Ceil);
+    while net_of(e, gross) < net {
+        gross += 1;
+    }
+    gross
+}
+
+/// Budget left in a rolling day: `cap` refills linearly over 24 h.
+fn left(cap: i128, flow: (i128, u64), now: u64) -> i128 {
+    cap - used_now(cap, flow, now)
+}
+
+/// What still counts of past exits: it decays at `cap` a day, or faster when
+/// more was used than the cap is now (the vault shrank), so a full day
+/// always clears it.
+fn used_now(cap: i128, flow: (i128, u64), now: u64) -> i128 {
+    let rate = cap.max(flow.0);
+    let refill = rate.saturating_mul(now.saturating_sub(flow.1).min(DAY) as i128) / DAY as i128;
+    (flow.0 - refill).max(0)
+}
+
+const DAY: u64 = 86_400;
+
+/// (vault-wide, per-owner) caps for the rolling day, in USDC. Measured on
+/// the vault before today's instant exits (`total + used`), so a large exit
+/// does not shrink the budget of the ones after it.
+fn caps(e: &Env, s: &Snapshot, l: &storage::Limits, now: u64) -> (i128, i128) {
+    // fixed point: the cap depends on the base, which includes what is used
+    // under the previous cap; one step from the stored flow is enough since
+    // refill only lowers `used`
+    let (used, at) = storage::global_flow(e);
+    let base0 = s.total().saturating_add(used);
+    let g0 = base0.saturating_mul(l.global_bps as i128) / BPS;
+    let base = s.total().saturating_add(used_now(g0, (used, at), now));
+    (
+        base.saturating_mul(l.global_bps as i128) / BPS,
+        base.saturating_mul(l.user_bps as i128) / BPS,
+    )
+}
+
+/// (vault-wide, per-owner) instant-exit budget left now.
+pub fn flow_left(e: &Env, s: &Snapshot, owner: &Address) -> (i128, i128) {
+    let l = storage::limits(e);
+    let now = e.ledger().timestamp();
+    let (g, u) = caps(e, s, &l, now);
+    (
+        left(g, storage::global_flow(e), now),
+        left(u, storage::user_flow(e, owner), now),
+    )
+}
+
+/// Records an instant exit of `gross` against both budgets (checked by the
+/// caller through `max_*_at`).
+fn spend_flow(e: &Env, s: &Snapshot, owner: &Address, gross: i128) {
+    let l = storage::limits(e);
+    let now = e.ledger().timestamp();
+    let (g, u) = caps(e, s, &l, now);
+    storage::set_global_flow(e, (used_now(g, storage::global_flow(e), now) + gross, now));
+    storage::set_user_flow(
+        e,
+        owner,
+        (used_now(u, storage::user_flow(e, owner), now) + gross, now),
+    );
+}
+
+/// 0 while paused, impaired, or when the vault cannot be valued for a deposit
+/// (the entry price is stale for `trade_max_age`); never reverts.
 fn deposit_limit(e: &Env) -> i128 {
     if pausable::paused(e) || storage::deposits_closed(e) {
         return 0;
     }
-    match Snapshot::try_take(e) {
+    match Snapshot::try_take_side(e, Side::Entry, storage::limits(e).trade_max_age) {
         Some(s) if !s.impaired() => i128::MAX,
         _ => 0,
     }
