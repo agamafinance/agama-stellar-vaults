@@ -33,6 +33,7 @@ pub fn open_guard(e: &Env, oracle: &AgamaOracleClient, asset: &Asset) {
             max_source_age: MAX_SOURCE_AGE,
             min_interval: 0,
             floor_secs: DEFAULT_FLOOR_SECS,
+            confirm: true,
         },
     );
 }

@@ -48,6 +48,7 @@ fn open_guard(e: &Env, c: &AgamaOracleClient, asset: &Asset) {
             max_source_age: crate::MAX_SOURCE_AGE,
             min_interval: 0,
             floor_secs: crate::DEFAULT_FLOOR_SECS,
+            confirm: true,
         },
     );
 }
