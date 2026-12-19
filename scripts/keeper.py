@@ -762,6 +762,7 @@ class Keeper:
         jumped = prev and abs(nav - prev) * BPS > NAV_JUMP_BPS * prev
         if not jumped:
             raw = self.confirm(nav, raw)
+            gap = (raw - nav) * BPS / nav  # after a confirmed rise, against the price now in force
         now = int(time.time())
         what = f"Stellar {raw / ONE:.7f} vs fund NAV {nav / ONE:.7f} ({gap:+.1f} bps)"
         if gap > NAV_ABOVE_BPS:
