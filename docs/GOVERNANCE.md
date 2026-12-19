@@ -98,7 +98,10 @@ The guardian key does not live on the keeper machine. A separate Fly app, `agama
 keeper is in Frankfurt), holds only that key and runs [`deploy/fly/watch.sh`](../deploy/fly/watch.sh) every 15
 minutes: the same reconciliation, freezing after 8 breaching rounds (2 h: it cannot see a redemption in flight, which
 normally lasts minutes), and a liveness check: the keeper re-pushes the fund share price at least hourly, so a price
-older than 3 h raises "the keeper looks down". The keeper itself still reconciles every round and alerts on a gap
+older than 3 h raises "the keeper looks down". Every 5 minutes it also compares the Stellar price with the fund's
+NAV read on Ethereum through its own providers (`WATCH_RPCS`): the keeper relays the NAV within 1 bp and only
+smooths rises below it, so a Stellar price above the NAV (a forged rise, or a fall not relayed) freezes after
+45 minutes, and a gap of 50 bps either way freezes at once; a price 25 bps below for 45 minutes alerts. The keeper itself still reconciles every round and alerts on a gap
 (above 0.2% a notice, above 2% a breach), without the power to freeze. A compromised keeper machine can no longer
 both cause a gap and suppress the freeze.
 
