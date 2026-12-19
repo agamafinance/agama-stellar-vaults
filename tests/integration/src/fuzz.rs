@@ -47,6 +47,7 @@ extern crate std;
 
 use agama_allocation_engine::{AllocationEngine, AllocationEngineClient};
 use agama_interfaces::Asset;
+use agama_oracle::testutils::{open_guard, Push};
 use agama_oracle::{AgamaOracle, AgamaOracleClient, Unlock};
 use agama_private_credit_adapter::{
     Config as PcConfig, PrivateCreditAdapter, PrivateCreditAdapterClient,
@@ -500,6 +501,7 @@ impl<'a> W<'a> {
         oracle.set_reporter(&reporter, &true);
         let unlock = [0u64, 3_600, DAY, 7 * DAY][(s.unlock_secs % 4) as usize];
         oracle.add_feed(&fshare(), &(DEV_BPS as u32), &unlock);
+        open_guard(&e, &oracle, &fshare());
         oracle.force_price(
             &fshare(),
             &(ONE * (9_000 + s.price0 as i128) / 10_000),
@@ -522,6 +524,7 @@ impl<'a> W<'a> {
             ),
         );
         let vault = AgamaVaultContractClient::new(&e, &vault_id);
+        vault.set_limits(&agama_vault::OPEN_LIMITS);
         vault.set_engine(&engine_id);
         let engine = AllocationEngineClient::new(&e, &engine_id);
         engine.register_adapter(
@@ -2248,7 +2251,7 @@ fn regression_f1_redemption_fill_during_unlock_is_deferred() {
     w.e.ledger().set_timestamp(t);
     // weekly NAV step +0.4%, visible on Ethereum first
     w.oracle
-        .set_price(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
+        .push(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
     // Mallory deposits just before the operator books a redemption of all units
     let d = 1_000_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
@@ -2292,11 +2295,11 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
         let t = w.now() + 7 * DAY;
         w.e.ledger().set_timestamp(t);
         p = p * 1004 / 1000;
-        w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
+        w.oracle.push(&w.reporter, &fshare(), &p, &t);
     }
     let t = w.now() + 7 * DAY;
     w.e.ledger().set_timestamp(t);
-    w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
+    w.oracle.push(&w.reporter, &fshare(), &p, &t);
     // the operator brings 1.1M of units back
     let units = 1_100_000 * 1_000_000;
     let usdc = val(units, p);
@@ -2347,7 +2350,7 @@ fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     w.e.ledger().set_timestamp(t);
     // +0.4% NAV step, being released over 7 days
     w.oracle
-        .set_price(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
+        .push(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
     let d = 1_000_000 * USDC;
     w.vault.deposit(&d, &mallory, &mallory, &mallory);
     let ta0 = w.vault.total_assets();
@@ -2383,7 +2386,7 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     let raw = ONE * 1004 / 1000;
-    w.oracle.set_price(&w.reporter, &fshare(), &raw, &t);
+    w.oracle.push(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
     w.partner.confirm_subscription(&val(units, raw), &units);
     let deferred0 = w.partner.deferred();
@@ -2391,7 +2394,7 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
     let low = ONE * 994 / 1000;
-    w.oracle.set_price(&w.reporter, &fshare(), &low, &t);
+    w.oracle.push(&w.reporter, &fshare(), &low, &t);
     let market = w.partner.available() + w.partner.in_transit() + val(w.partner.units(), low);
     let booked = w.partner.total_value();
     let excess = booked - market;
@@ -2399,7 +2402,7 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     // six days on, with no further move, the deferral has run off
     let t = w.now() + 6 * DAY;
     w.e.ledger().set_timestamp(t);
-    w.oracle.set_price(&w.reporter, &fshare(), &low, &t);
+    w.oracle.push(&w.reporter, &fshare(), &low, &t);
     let bob_later = w.vault.preview_redeem(&w.vault.balance(&bob));
     std::println!(
         "F-B: deferred at the fill {deferred0}; after the fall the adapter is valued {booked} vs units x price {market} \
@@ -2431,14 +2434,14 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     let raw = ONE * 1004 / 1000;
-    w.oracle.set_price(&w.reporter, &fshare(), &raw, &t);
+    w.oracle.push(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
     w.partner.confirm_subscription(&val(units, raw), &units);
     // a day later the NAV falls 1%: the value is capped at units x raw
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
     w.oracle
-        .set_price(&w.reporter, &fshare(), &(ONE * 994 / 1000), &t);
+        .push(&w.reporter, &fshare(), &(ONE * 994 / 1000), &t);
     // a day later the NAV recovers 0.5%; Mallory deposits just before
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
@@ -2448,7 +2451,7 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let deferred = w.partner.deferred();
     assert_eq!(deferred, 0, "the fall voided the subscription's deferral");
     w.oracle
-        .set_price(&w.reporter, &fshare(), &(ONE * 999 / 1000), &t);
+        .push(&w.reporter, &fshare(), &(ONE * 999 / 1000), &t);
     let ta1 = w.vault.total_assets();
     let out = w.vault.max_withdraw(&mallory);
     w.vault.withdraw(&out, &mallory, &mallory, &mallory);
@@ -2486,11 +2489,11 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
         let t = w.now() + 7 * DAY;
         w.e.ledger().set_timestamp(t);
         p = p * 1004 / 1000;
-        w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
+        w.oracle.push(&w.reporter, &fshare(), &p, &t);
     }
     let t = w.now() + 7 * DAY;
     w.e.ledger().set_timestamp(t);
-    w.oracle.set_price(&w.reporter, &fshare(), &p, &t);
+    w.oracle.push(&w.reporter, &fshare(), &p, &t);
     // the operator brings back enough for her quote
     let quote = w.vault.redeem_request(&0).unwrap().assets;
     let units = quote * 1_000_000 / p + 1_000_000;
@@ -2559,7 +2562,7 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     let raw = ONE * 1004 / 1000;
-    w.oracle.set_price(&w.reporter, &fshare(), &raw, &t);
+    w.oracle.push(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
     w.partner.confirm_subscription(&val(units, raw), &units);
     // a day later the NAV is revised to +0.2%: lower, but above the
@@ -2568,7 +2571,7 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     w.e.ledger().set_timestamp(t);
     let fall0 = w.oracle.last_fall(&fshare());
     w.oracle
-        .set_price(&w.reporter, &fshare(), &(ONE * 1002 / 1000), &t);
+        .push(&w.reporter, &fshare(), &(ONE * 1002 / 1000), &t);
     assert!(
         w.oracle.last_fall(&fshare()) > fall0,
         "a target drop is dated"
@@ -2582,7 +2585,7 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     w.e.ledger().set_timestamp(t);
     let ta0b = w.vault.total_assets();
     w.oracle
-        .set_price(&w.reporter, &fshare(), &(ONE * 1005 / 1000), &t);
+        .push(&w.reporter, &fshare(), &(ONE * 1005 / 1000), &t);
     let ta1 = w.vault.total_assets();
     let out = w.vault.max_withdraw(&mallory);
     w.vault.withdraw(&out, &mallory, &mallory, &mallory);

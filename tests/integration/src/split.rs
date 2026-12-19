@@ -6,6 +6,7 @@ extern crate std;
 use agama_allocation_engine::{AllocationEngine, AllocationEngineClient};
 use agama_etherfuse_adapter::{Config as EfConfig, EtherfuseAdapter, EtherfuseAdapterClient};
 use agama_interfaces::Asset;
+use agama_oracle::testutils::{open_guard, Push};
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use agama_private_credit_adapter::{
     Config as PcConfig, PrivateCreditAdapter, PrivateCreditAdapterClient,
@@ -88,6 +89,8 @@ fn deploy<'a>() -> System<'a> {
     oracle.add_feed(&fshare(), &30, &0);
     oracle.force_price(&fshare(), &ONE, &(100 * DAY));
     oracle.add_feed(&Asset::Stellar(bond_id.clone()), &30, &0);
+    open_guard(&e, &oracle, &fshare());
+    open_guard(&e, &oracle, &Asset::Stellar(bond_id.clone()));
     oracle.force_price(&Asset::Stellar(bond_id.clone()), &ONE, &(100 * DAY));
 
     let partner_id = e.register(
@@ -124,6 +127,7 @@ fn deploy<'a>() -> System<'a> {
     );
 
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
+    vault.set_limits(&agama_vault::OPEN_LIMITS);
     vault.set_engine(&engine_id);
     let engine = AllocationEngineClient::new(&e, &engine_id);
     engine.register_adapter(
@@ -214,14 +218,14 @@ fn a_week_of_yield_passes_the_weekly_bound_a_jump_halts() {
     let t = 100 * DAY + WEEK;
     s.e.ledger().set_timestamp(t);
     let p1 = ONE * 10_023 / 10_000;
-    s.oracle.set_price(&s.reporter, &fshare(), &p1, &t);
+    s.oracle.push(&s.reporter, &fshare(), &p1, &t);
     assert!(!s.oracle.is_halted(&fshare()));
 
     // A stolen reporter key cannot walk the price inside the window: chained
     // small steps add up against the window's anchor and halt the feed.
     s.e.ledger().set_timestamp(t + DAY);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(p1 * 10_020 / 10_000), &(t + DAY));
+        .push(&s.reporter, &fshare(), &(p1 * 10_020 / 10_000), &(t + DAY));
     assert!(s.oracle.is_halted(&fshare()));
     assert!(s.vault.try_total_assets().is_err());
 }
