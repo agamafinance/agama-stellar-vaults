@@ -2,6 +2,7 @@ extern crate std;
 
 use agama_allocation_engine::{AllocationEngine, AllocationEngineClient};
 use agama_interfaces::Asset;
+use agama_oracle::testutils::{open_guard, Push};
 use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use agama_private_credit_adapter::{
     Config as PcConfig, PrivateCreditAdapter, PrivateCreditAdapterClient,
@@ -77,6 +78,7 @@ fn deploy<'a>() -> System<'a> {
     let oracle = AgamaOracleClient::new(&e, &oracle_id);
     oracle.set_reporter(&reporter, &true);
     oracle.add_feed(&fshare(), &500, &0);
+    open_guard(&e, &oracle, &fshare());
     // A feed's first price comes from the owner; reporters follow.
     oracle.force_price(&fshare(), &ONE, &(100 * DAY));
 
@@ -98,6 +100,7 @@ fn deploy<'a>() -> System<'a> {
     );
 
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
+    vault.set_limits(&agama_vault::OPEN_LIMITS);
     vault.set_engine(&engine_id);
     let engine = AllocationEngineClient::new(&e, &engine_id);
     engine.register_adapter(
@@ -158,7 +161,7 @@ fn deposit_allocate_earn_queue_and_exit() {
     // 4. A week passes: fund share +0.3%.
     s.at(107 * DAY);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(ONE * 1003 / 1000), &(107 * DAY));
+        .push(&s.reporter, &fshare(), &(ONE * 1003 / 1000), &(107 * DAY));
     let expected = 100 * USDC + 900 * USDC * 1003 / 1000;
     assert_eq!(s.vault.total_assets(), expected);
     let alice_value = s.vault.preview_redeem(&s.vault.balance(&alice));
@@ -212,8 +215,7 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
     assert_eq!(s.vault.max_withdraw(&alice), 0);
     assert_eq!(s.vault.max_redeem(&alice), 0);
 
-    s.oracle
-        .set_price(&s.reporter, &fshare(), &ONE, &(115 * DAY));
+    s.oracle.push(&s.reporter, &fshare(), &ONE, &(115 * DAY));
     s.vault.deposit(&(10 * USDC), &bob, &bob, &bob);
     assert_eq!(s.vault.total_assets(), 110 * USDC);
 }
@@ -297,7 +299,7 @@ fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
         .confirm_subscription(&(1_900 * USDC), &(1_900 * TK));
     s.at(100 * DAY + 600);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(ONE * 8 / 10), &(100 * DAY + 600));
+        .push(&s.reporter, &fshare(), &(ONE * 8 / 10), &(100 * DAY + 600));
     assert!(s.oracle.is_halted(&fshare()));
     let carol = s.user(500 * USDC);
     assert!(
@@ -351,7 +353,7 @@ fn front_run(s: &System, d: i128, hold: u64) -> i128 {
     s.vault.deposit(&d, &mallory, &mallory, &mallory);
     s.at(T_PUSH);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
+        .push(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
     s.at(T_PUSH + hold);
     let out = s.vault.max_withdraw(&mallory);
     s.vault.withdraw(&out, &mallory, &mallory, &mallory);
@@ -385,14 +387,14 @@ fn after_unlock_secs_the_full_step_is_in_the_share_price() {
     let s = fully_invested(WEEK);
     s.at(T_PUSH);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
+        .push(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
     assert_eq!(s.vault.total_assets(), 1_000_000 * USDC);
     s.at(T_PUSH + WEEK / 2);
     assert_eq!(s.vault.total_assets(), 1_000_500 * USDC);
     s.at(T_PUSH + WEEK);
     assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
     // the keeper refreshing the same price meanwhile changes nothing
-    s.oracle.set_price(
+    s.oracle.push(
         &s.reporter,
         &fshare(),
         &(ONE * 1001 / 1000),
@@ -406,7 +408,7 @@ fn with_unlocking_a_fall_reaches_the_share_price_at_once() {
     let s = fully_invested(WEEK);
     s.at(T_PUSH);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(ONE * 999 / 1000), &T_PUSH);
+        .push(&s.reporter, &fshare(), &(ONE * 999 / 1000), &T_PUSH);
     assert_eq!(s.vault.total_assets(), 999_000 * USDC);
 }
 
@@ -435,7 +437,7 @@ fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
 /// +`bp_tenths`/10 % pushed at `t`, released over a week.
 fn rise_at(s: &System, bp_tenths: i128, t: u64) {
     s.at(t);
-    s.oracle.set_price(
+    s.oracle.push(
         &s.reporter,
         &fshare(),
         &(ONE * (1000 + bp_tenths) / 1000),
@@ -461,7 +463,7 @@ fn a_full_exit_during_an_unlock_keeps_the_adapter_value_non_negative() {
     assert!(s.partner.available() == 0);
     // released on schedule, it can then come home
     s.at(T_PUSH + WEEK + 1);
-    s.oracle.set_price(
+    s.oracle.push(
         &s.reporter,
         &fshare(),
         &(ONE * 1004 / 1000),
@@ -487,8 +489,7 @@ fn a_fall_after_a_subscription_reaches_the_value_at_once() {
     let units = 1_000_000 * TK * 1000 / 1004;
     s.partner.confirm_subscription(&(1_000_000 * USDC), &units);
     s.at(T_PUSH + DAY);
-    s.oracle
-        .set_price(&s.reporter, &fshare(), &ONE, &(T_PUSH + DAY));
+    s.oracle.push(&s.reporter, &fshare(), &ONE, &(T_PUSH + DAY));
     let fair = s.partner.units() * USDC / TK; // units × 1.000
     assert!(s.partner.total_value() <= fair + s.partner.available() + 1);
 }
@@ -508,7 +509,7 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     s.partner.confirm_subscription(&(2_000_000 * USDC), &units);
     s.at(T_PUSH + DAY);
     s.oracle
-        .set_price(&s.reporter, &fshare(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
+        .push(&s.reporter, &fshare(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
     assert_eq!(
         s.partner.deferred(),
         0,
@@ -516,7 +517,7 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     );
     let before = s.vault.total_assets();
     s.at(T_PUSH + 2 * DAY);
-    s.oracle.set_price(
+    s.oracle.push(
         &s.reporter,
         &fshare(),
         &(ONE * 995 / 1000),
@@ -524,4 +525,60 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     );
     let after = s.vault.total_assets();
     assert!(after - before <= USDC, "{before} -> {after}");
+}
+
+/// docs/NAV_PROTECTION.md end to end: a fall the confirmer has not accepted
+/// reaches exits at once and deposits only once confirmed; a rise reaches
+/// nobody until confirmed; stale prices stop trades.
+#[test]
+fn an_unconfirmed_fall_is_paid_by_exits_not_by_deposits() {
+    let s = deploy();
+    s.vault.set_limits(&agama_vault::Limits {
+        fee_bps: 0,
+        ..agama_vault::DEFAULT_LIMITS
+    });
+    let alice = s.user(1_000 * USDC);
+    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.engine.allocate(&s.partner.address, &(900 * USDC));
+    s.partner.dispatch(&(900 * USDC));
+    s.partner.confirm_subscription(&(900 * USDC), &(900 * TK));
+
+    // the reporter pushes -1%: exits see it at once
+    s.at(100 * DAY + 600);
+    s.oracle.set_price(
+        &s.reporter,
+        &fshare(),
+        &(ONE * 99 / 100),
+        &(100 * DAY + 600),
+    );
+    let after_fall = 100 * USDC + 900 * USDC * 99 / 100;
+    assert_eq!(s.vault.total_assets(), after_fall);
+    assert_eq!(
+        s.vault.preview_redeem(&(100 * USDC)),
+        100 * USDC * after_fall / (1_000 * USDC)
+    );
+    // a deposit still pays the price before the fall: no cheap shares
+    assert_eq!(s.vault.preview_deposit(&(100 * USDC)), 100 * USDC);
+    // once the confirmer accepts the fall, deposits get it too
+    s.oracle
+        .confirm_price(&s.oracle.confirmer().unwrap(), &fshare(), &(ONE * 99 / 100));
+    assert_eq!(
+        s.vault.preview_deposit(&(100 * USDC)),
+        100 * USDC * 1_000 * USDC / after_fall
+    );
+
+    // a rise waits for the confirmer: nobody can exit at it
+    s.at(100 * DAY + 1_200);
+    s.oracle.set_price(
+        &s.reporter,
+        &fshare(),
+        &(ONE * 101 / 100),
+        &(100 * DAY + 1_200),
+    );
+    assert_eq!(s.vault.total_assets(), after_fall);
+
+    // six hours without a push: no instant exit, no deposit
+    s.at(100 * DAY + 600 + 6 * 3_600 + 1);
+    assert_eq!(s.vault.max_redeem(&alice), 0);
+    assert_eq!(s.vault.max_deposit(&alice), 0);
 }

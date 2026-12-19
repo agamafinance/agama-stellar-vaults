@@ -87,6 +87,7 @@ fn world<'a>() -> World<'a> {
     let eng = MockEngineClient::new(&e, &eng_id);
     eng.set_vault(&v_id);
     let v = AgamaVaultContractClient::new(&e, &v_id);
+    v.set_limits(&crate::OPEN_LIMITS);
     v.set_engine(&eng_id);
     let mint = StellarAssetClient::new(&e, &sac);
     let users: Vec<Address> = (0..USERS).map(|_| Address::generate(&e)).collect();

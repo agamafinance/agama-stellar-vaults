@@ -28,5 +28,5 @@ certora-vacuity = ["certora", "cvlr/vacuity"]
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils", "hazmat-address"] }
-agama-oracle = { path = "../../contracts/oracle" }
+agama-oracle = { path = "../../contracts/oracle", features = ["testutils"] }
 proptest = { workspace = true }

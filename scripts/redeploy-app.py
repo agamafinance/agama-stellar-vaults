@@ -6,7 +6,7 @@
 1. Deploys vault, engine, oracle (FSHARE feed), the private-credit adapter and the
    Etherfuse adapter with `deploy-testnet.sh`: 100% to the partner, Etherfuse
    registered at 0% (the owner raises it), reserve floor 0, the guardian set on
-   vault, engine and oracle, dispatch burns USDC through CCTP to the treasury
+   vault, engine and oracle and made the oracle's confirmer (docs/NAV_PROTECTION.md), dispatch burns USDC through CCTP to the treasury
    Safe on Ethereum Sepolia. The CCTP settings
    (messenger, domain, recipient, messageTransmitter) and the `partner` section
    come from the current deployment file.

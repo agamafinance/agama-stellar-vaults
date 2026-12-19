@@ -1,0 +1,162 @@
+# NAV protection
+
+How Agama keeps a wrong or forged fund share price from moving value between holders. The study behind it compared
+fifteen tokenized-fund and vault designs (Ondo, Midas, Superstate, OpenEden, Spiko, USYC, BUIDL, BENJI, Centrifuge,
+Maple, Lagoon, Veda BoringVault, Mellow, Morpho, Aave Horizon/CAPO) and the incidents of 2024-2026 (Ostium, Venus
+wUSDM, Lazy Summer, YieldBlox, Moonwell, Stream). This file applies it to Agama's contracts.
+
+## The threat, on Agama's path
+
+The vault pays and mints at its share price, `total_assets / supply`, and `total_assets` is mostly the private-credit
+adapter's `units × fund share price`, the price the keeper relays from Ethereum to the Stellar oracle with the
+reporter key. The partner's order book does not protect holders: a holder who exits is paid at Agama's price,
+whatever the Safe gets for the units it sells. So:
+
+| Wrong price | Who gains | Who pays | Channel |
+|---|---|---|---|
+| Too high | holders who exit (instant or queue) | holders who stay | `redeem`/`withdraw`, queue processing |
+| Too low | new depositors (cheap shares) | holders who stay | `deposit`/`mint` |
+| Too low | holders who stay | holders who exit | queue processing |
+| Stale | whoever knows the next NAV | the other side | everything |
+
+What already holds (before this work):
+
+- rises: bounded (30 bps per 2-day window, both windows), released linearly over 7 days, valuation =
+  `min(smoothed, raw)`: a forged rise reaches the share price slowly;
+- queue: paid at `min(quote at request, value at processing)`;
+- instant exits are small by construction (reserve floor 0, the keeper sweeps every 15 min);
+- a guardian on another machine halts and pauses without a timelock; fills are charged to a weekly loss budget.
+
+What did not: nothing compared the Stellar price with the fund's NAV; a fall applied at once to deposits too (a forged
+fall mints cheap shares in the same ledger); the price could be 14 days old; one hot key moved the price; instant
+exits had no cap or fee.
+
+## The five measures
+
+### 1. The watchdog compares the price with the NAV (off-chain, live)
+
+`keeper.py --watch` (`price_check`), every 5 minutes on the guardian machine, reads the fund's NAV on Ethereum at a
+pinned block through its own providers (`--rpcs`) and compares it with the oracle's raw price. The keeper relays the
+NAV within 1 bp and smooths rises below it, so the Stellar price is never above the NAV except for a forged rise or a
+fall not relayed yet.
+
+| Gap | Response |
+|---|---|
+| above the NAV by > 2 bps for 45 min | freeze (halt feed, pause engine and vault) |
+| either way by > 50 bps | freeze at once |
+| below the NAV by > 25 bps for 45 min | alert |
+| the fund's NAV moves > 50 bps between two reads | alert (check the source) |
+
+It detects; it cannot prevent a same-ledger deposit. Measures 2 and 4 prevent.
+
+### 2. Two prices: enter high, exit low
+
+The oracle keeps, next to the raw price, an **entry floor**: after a fall, the price before it. `entry_price =
+max(raw, floor)`. The floor clears when the confirmer (measure 4) accepts the fall, when the owner forces a price, or
+7 days after the fall (`floor_secs`), so a lost confirmer cannot close deposits for good.
+
+Adapters gain an entry valuation next to the exit one:
+
+- private credit: exit = `min(cash + units × unlocked − deferred, cash + units × raw)` (unchanged); entry =
+  `cash + units × entry_price` (raw, not smoothed: a depositor right after a NAV step pays the new NAV and does not
+  collect the week's release);
+- Etherfuse: exit = `cash + bonds × raw` (unchanged); entry = `cash + bonds × entry_price`.
+
+Entry ≥ exit always (`value_for(Entry)` is floored at the exit value). The vault mints at the entry value and pays at the exit value; the spread stays with the holders.
+Copied from Maple (exits net of unrealized losses), Mellow (suspicious reports wait for a second role), Midas
+(deposits at the next NAV).
+
+### 3. Freshness gates
+
+A valuation for a trade refuses a price older than the vault's gate:
+
+| Operation | Max price age |
+|---|---|
+| `deposit`, `mint`, instant `redeem`/`withdraw` | `trade_max_age`, 6 h |
+| queue processing | `queue_max_age`, 24 h |
+| `request_redeem` quote, views, `total_assets` | the adapter's `max_age` (14 days, unchanged) |
+
+The keeper re-pushes the price at least hourly (`--refresh 3600`, the default), so 6 h is five missed refreshes. A
+stale price stops trades (`max_deposit`/`max_redeem`/`max_withdraw` read 0, the calls revert); `request_redeem` still
+queues and processing pays once the price is under 24 h. The adapters keep their own `max_age` as an outer bound: a
+gate is `min(vault gate, adapter max_age)`. Copied from Lagoon (`updateTotalAssetsLifespan`), Ondo (25 h), Superstate (1 h on
+redemptions).
+
+### 4. A reporter that cannot move the price up alone
+
+`set_price` from the reporter:
+
+- refuses a source timestamp in the future, not after the last one, or older than `max_source_age` (1 h): the
+  Ostium lesson; refuses a push less than `min_interval` (5 min) after the last write;
+- a **rise** is not applied: it is stored as pending (`PriceProposed`) until the **confirmer** confirms the same price
+  (`confirm_price`); the confirmer is the guardian watchdog, which reads the NAV itself on its own providers and
+  confirms only a price within 2 bps of it. A stolen reporter key alone can no longer raise the price;
+- a **fall** applies at once (exits are priced low, which protects the holders who stay) but only to exits: the entry
+  floor holds deposits at the old price until the confirmer accepts the fall with `confirm_price`;
+- an unchanged price (the hourly refresh) applies at once, so freshness does not depend on the confirmer while the
+  price is flat. A rise the confirmer never confirms leaves the last confirmed price ageing: after 6 h trades stop,
+  after 24 h the queue waits. A watchdog down is therefore fail-closed for entries and instant exits, and visible
+  (healthchecks.io dead-man check on the watchdog, the keeper's "proposed" log lines).
+
+The window bound, the halt past it and the 7-day release are unchanged; a confirmed rise goes through them as before.
+The owner's `force_price`/`restore_price` clear the pending rise and the floor. Copied from Centrifuge
+(`CannotSetFuturePrice`/`CannotSetOlderPrice`), Midas (two co-signers), RedStone (signed source time), Mellow.
+
+### 5. Instant exits: rolling caps and a fee
+
+`redeem`/`withdraw` (not the queue) are limited by two rolling 24-hour budgets that refill linearly (Ondo's rate
+limiter): a global one, `global_bps`, and one per owner, `user_bps`, both of the vault's value before the day's instant
+exits (`total_assets + used`), so a large exit does not shrink the budget of the next one. Spent value decays at the
+cap's rate, or faster when more was spent than the cap now is, so a quiet day always restores the full budget. The
+view `instant_left(owner)` returns both budgets. A fee of `fee_bps` is kept by
+the vault (it raises the share price of those who stay, like Lagoon's burned haircut). `max_redeem`/`max_withdraw`
+include both and are net of the fee, so the app falls back to the queue on its own and taking the max never reverts.
+`withdraw(assets)` delivers exactly `assets` and burns the shares for `assets` plus the fee; `redeem(shares)`
+delivers the shares' exit value minus the fee. Defaults: 1% a day global, 0.25% per owner, 5 bps fee;
+hard ceilings: caps ≤ 100%, fee ≤ 1%.
+
+## Contract surface
+
+| Contract | Added |
+|---|---|
+| oracle | `set_confirmer`, `confirmer`, `confirm_price`, `set_guard`, `guard`, `pending_price`, `entry_floor`, `entry_price` (trait `EntryPrice`); errors 4015 `StaleSource`, 4016 `TooSoon`, 4017 `NotConfirmer`, 4018 `NothingToConfirm`, 4019 `InvalidGuard`; events `PriceProposed`, `FallAccepted`, `GuardSet`, `ConfirmerSet` |
+| adapters, engine | `value_for(side, max_age)` (`Side::Entry`/`Side::Exit`) |
+| vault | `set_limits`, `limits`, `instant_left`; error 3014 `InvalidLimits`; event `LimitsSet` |
+
+All of it needs new contracts (Soroban Wasm here is not upgradeable): a redeploy and a migration, docs/RUNBOOK.md.
+
+## Roles after this work
+
+| Key | Can | Cannot |
+|---|---|---|
+| reporter (keeper) | propose rises, apply falls (exits only) and refreshes | raise any price alone |
+| confirmer (guardian machine) | confirm the pending rise, accept a fall for entries; halt, pause | set a price of its own |
+| owner (2 of 3) | force/restore a price, set limits, unpause | — |
+
+## Parameters
+
+Suggested values, to recalibrate on the partner fund's NAV history (weekly steps of 15-23 bps today):
+
+| Parameter | Where | Value |
+|---|---|---|
+| `max_source_age` | oracle feed | 3,600 s |
+| `min_interval` | oracle feed | 300 s |
+| `floor_secs` | oracle feed | 604,800 s |
+| `trade_max_age` / `queue_max_age` | vault | 21,600 s / 86,400 s |
+| `global_bps` / `user_bps` / `fee_bps` | vault | 100 / 25 / 5 |
+| watchdog thresholds | `keeper.py` | 2 / 25 / 50 bps, 45 min |
+
+## Not covered yet
+
+- The Etherfuse bond feed: its price accrues daily, so every push is a rise and needs the confirmer. The watchdog
+  confirms only the fund share feed today; confirming the bond feed (against Etherfuse's own price) comes before the
+  owner raises that adapter's cap above 0.
+- Certora rules on the vault were written before the fee and the budgets; rerun the prover before mainnet.
+
+## What not to do
+
+- Never price from the agUSD/USDC Soroswap pool or another DEX (YieldBlox).
+- Never block falls: a real credit loss must reach exits at once.
+- Never put the guardian's freeze behind a timelock (Moonwell).
+- Never raise the reserve floor before measure 5 is live.
+- Do not let Stellar lenders value agUSD at a market price: publish the bounded price.

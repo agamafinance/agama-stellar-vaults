@@ -16,6 +16,28 @@ use crate::{
 const ONE: i128 = 10_000_000;
 const RES: u64 = 86_400;
 
+/// A reporter push as before the confirmer existed: a rise is confirmed at
+/// once (the confirmer's own checks are tested in `nav_guard`).
+fn rpush(c: &AgamaOracleClient, rep: &Address, asset: &Asset, price: &i128, ts: &u64) {
+    c.set_price(rep, asset, price, ts);
+    if c.pending_price(asset).is_some_and(|p| p.price == *price) {
+        c.confirm_price(&c.confirmer().unwrap(), asset, price);
+    }
+}
+
+/// Test oracles: a confirmer, sources up to a day old, no push interval.
+fn open_guard(e: &Env, c: &AgamaOracleClient, asset: &Asset) {
+    c.set_confirmer(&Some(Address::generate(e)));
+    c.set_guard(
+        asset,
+        &crate::Guard {
+            max_source_age: crate::MAX_SOURCE_AGE,
+            min_interval: 0,
+            floor_secs: crate::DEFAULT_FLOOR_SECS,
+        },
+    );
+}
+
 fn fshare() -> Asset {
     Asset::Other(symbol_short!("FSHARE"))
 }
@@ -34,6 +56,7 @@ fn setup<'a>(bps: u32, unlock_secs: u64) -> (Env, Address, AgamaOracleClient<'a>
     let reporter = Address::generate(&e);
     c.set_reporter(&reporter, &true);
     c.add_feed(&fshare(), &bps, &unlock_secs);
+    open_guard(&e, &c, &fshare());
     c.force_price(&fshare(), &ONE, &1_000_000);
     (e, reporter, c)
 }
@@ -88,7 +111,7 @@ proptest! {
                 continue;
             }
             let last = before.unwrap();
-            c.set_price(&rep, &fshare(), &price, &now);
+            rpush(&c, &rep, &fshare(), &price, &now);
             if c.is_halted(&fshare()) {
                 // not recorded: the raw record is still the previous one
                 let raw: Option<PriceData> = e.as_contract(&c.address, || crate::last(&e, &fshare()));
@@ -122,7 +145,7 @@ proptest! {
             let p = c.lastprice(&fshare()).unwrap().price;
             // greedy walker: always the largest upward step that stays in bound
             let step = p + p * bps as i128 / BPS;
-            c.set_price(&rep, &fshare(), &step, &now);
+            rpush(&c, &rep, &fshare(), &step, &now);
             if c.is_halted(&fshare()) { break; }
             let windows = ((now - t0) / RES) as u32 + 1;
             let mut cap = ONE as f64;
@@ -181,7 +204,7 @@ proptest! {
             if force {
                 c.force_price(&fshare(), &price, &now);
             } else {
-                c.set_price(&rep, &fshare(), &price, &now);
+                rpush(&c, &rep, &fshare(), &price, &now);
             }
             if c.is_halted(&fshare()) { break; }
             let after = c.unlocked_price(&fshare()).unwrap().price;
@@ -213,13 +236,13 @@ fn overflowing_push_halts_the_feed() {
     let (e, rep, c) = setup(200, 0);
     e.ledger().set_timestamp(1_000_100);
     let huge = i128::MAX / BPS + ONE + 1; // ~1.7e34
-    c.set_price(&rep, &fshare(), &huge, &1_000_100);
+    rpush(&c, &rep, &fshare(), &huge, &1_000_100);
     assert!(c.is_halted(&fshare()));
     let raw: Option<PriceData> = e.as_contract(&c.address, || crate::last(&e, &fshare()));
     assert_eq!(raw.unwrap().price, ONE);
     // i128::MAX itself
     let (e, rep, c) = setup(200, 0);
     e.ledger().set_timestamp(1_000_100);
-    c.set_price(&rep, &fshare(), &i128::MAX, &1_000_100);
+    rpush(&c, &rep, &fshare(), &i128::MAX, &1_000_100);
     assert!(c.is_halted(&fshare()));
 }

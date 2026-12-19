@@ -31,7 +31,9 @@ mod spec_props;
 #[cfg(test)]
 mod test;
 
-use agama_interfaces::{AllocationEngineView, StrategyAdapterClient, VaultLiquidityClient, BPS};
+use agama_interfaces::{
+    AllocationEngineView, Side, StrategyAdapterClient, VaultLiquidityClient, BPS,
+};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
     Address, Env, Map, Symbol, Vec,
@@ -502,6 +504,14 @@ impl AllocationEngineView for AllocationEngine {
         let mut sum = 0i128;
         for a in adapters(&e).iter() {
             sum += StrategyAdapterClient::new(&e, &a).total_value();
+        }
+        sum
+    }
+
+    fn value_for(e: Env, side: Side, max_age: u64) -> i128 {
+        let mut sum = 0i128;
+        for a in adapters(&e).iter() {
+            sum += StrategyAdapterClient::new(&e, &a).value_for(&side, &max_age);
         }
         sum
     }

@@ -1,7 +1,7 @@
 #![cfg(test)]
 extern crate std;
 
-use agama_interfaces::{AllocationEngineView, VaultLiquidityClient};
+use agama_interfaces::{AllocationEngineView, Side, VaultLiquidityClient};
 use soroban_sdk::{
     contract, contractimpl, contracttype,
     testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
@@ -19,6 +19,8 @@ const USDC: i128 = 10_000_000; // 7 decimals
 enum MockKey {
     Value,
     Vault,
+    PriceAge,
+    EntryExtra,
 }
 
 /// Stands in for the Allocation Engine: reports a value and pulls liquidity.
@@ -29,6 +31,12 @@ pub struct MockEngine;
 impl MockEngine {
     pub fn set_vault(e: Env, vault: Address) {
         e.storage().instance().set(&MockKey::Vault, &vault);
+    }
+    pub fn set_price_age(e: Env, age: u64) {
+        e.storage().instance().set(&MockKey::PriceAge, &age);
+    }
+    pub fn set_entry_extra(e: Env, extra: i128) {
+        e.storage().instance().set(&MockKey::EntryExtra, &extra);
     }
     pub fn set_value(e: Env, value: i128) {
         e.storage().instance().set(&MockKey::Value, &value);
@@ -46,6 +54,25 @@ impl MockEngine {
 impl AllocationEngineView for MockEngine {
     fn total_value(e: Env) -> i128 {
         e.storage().instance().get(&MockKey::Value).unwrap_or(0)
+    }
+    /// Entry adds `EntryExtra` (the entry floor's premium); a price older than
+    /// `max_age` (`PriceAge`) refuses to value, as the adapters do.
+    fn value_for(e: Env, side: Side, max_age: u64) -> i128 {
+        let age: u64 = e.storage().instance().get(&MockKey::PriceAge).unwrap_or(0);
+        if age > max_age {
+            panic!("stale price");
+        }
+        let v = Self::total_value(e.clone());
+        match side {
+            Side::Exit => v,
+            Side::Entry => {
+                v + e
+                    .storage()
+                    .instance()
+                    .get::<_, i128>(&MockKey::EntryExtra)
+                    .unwrap_or(0)
+            }
+        }
     }
 }
 
@@ -77,6 +104,7 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
+    vault.set_limits(&crate::OPEN_LIMITS);
     let engine_id = e.register(MockEngine, ());
     let engine = MockEngineClient::new(&e, &engine_id);
     engine.set_vault(&vault_id);
@@ -795,4 +823,181 @@ fn guardian_pause_needs_the_guardian_signature() {
     s.e.set_auths(&[]);
     assert!(s.vault.try_guardian_pause(&g).is_err());
     assert!(!s.vault.paused());
+}
+
+// ---------------------------------------------------------------- NAV protection (docs/NAV_PROTECTION.md)
+
+fn guarded<'a>() -> Setup<'a> {
+    let s = setup();
+    s.vault.set_limits(&crate::DEFAULT_LIMITS);
+    s
+}
+
+#[test]
+fn default_limits_and_bounds() {
+    let s = setup();
+    s.vault.set_limits(&crate::DEFAULT_LIMITS);
+    assert_eq!(s.vault.limits(), crate::DEFAULT_LIMITS);
+    let ok = crate::DEFAULT_LIMITS;
+    let bad = [
+        crate::Limits {
+            trade_max_age: 0,
+            ..ok.clone()
+        },
+        crate::Limits {
+            queue_max_age: 0,
+            ..ok.clone()
+        },
+        crate::Limits {
+            trade_max_age: crate::MAX_LIMIT_AGE + 1,
+            ..ok.clone()
+        },
+        crate::Limits {
+            queue_max_age: crate::MAX_LIMIT_AGE + 1,
+            ..ok.clone()
+        },
+        crate::Limits {
+            global_bps: 10_001,
+            ..ok.clone()
+        },
+        crate::Limits {
+            user_bps: ok.global_bps + 1,
+            ..ok.clone()
+        },
+        crate::Limits {
+            fee_bps: crate::MAX_FEE_BPS + 1,
+            ..ok.clone()
+        },
+    ];
+    for l in bad.iter() {
+        assert_eq!(
+            s.vault.try_set_limits(l).err(),
+            Some(Ok(crate::VaultError::InvalidLimits.into()))
+        );
+    }
+    s.e.set_auths(&[]);
+    assert!(s.vault.try_set_limits(&ok).is_err());
+}
+
+#[test]
+fn deposits_pay_the_entry_price_exits_get_the_exit_price() {
+    let s = setup();
+    let alice = s.user(1_000 * USDC);
+    s.deposit(&alice, 1_000 * USDC);
+    s.engine.pull(&(900 * USDC));
+    // the NAV fell 10 USDC, the entry side still holds the price before it
+    s.engine.set_value(&(890 * USDC));
+    s.engine.set_entry_extra(&(10 * USDC));
+    let bob = s.user(100 * USDC);
+    let shares = s.deposit(&bob, 99 * USDC);
+    // bob paid the pre-fall price: 99 USDC buy 99 shares, not 100
+    assert_eq!(shares, 99 * USDC);
+    assert_eq!(s.vault.preview_deposit(&(99 * USDC)), 99 * USDC);
+    // alice exits at the fallen price
+    assert_eq!(
+        s.vault.preview_redeem(&(10 * USDC)),
+        10 * USDC * 1_089 / 1_099
+    );
+}
+
+#[test]
+fn a_stale_price_stops_trades_but_not_the_queue_quote() {
+    let s = guarded();
+    let alice = s.user(1_000 * USDC);
+    s.deposit(&alice, 1_000 * USDC);
+    s.engine.pull(&(900 * USDC));
+    let l = s.vault.limits();
+    s.engine.set_price_age(&(l.trade_max_age + 1));
+    // the views say no instead of reverting
+    assert_eq!(s.vault.max_deposit(&alice), 0);
+    assert_eq!(s.vault.max_redeem(&alice), 0);
+    assert_eq!(s.vault.max_withdraw(&alice), 0);
+    assert!(s.vault.instant_left(&alice).is_none());
+    // the trades revert
+    let bob = s.user(10 * USDC);
+    assert!(s.vault.try_deposit(&(10 * USDC), &bob, &bob, &bob).is_err());
+    // a request still queues; it is paid once the price is fresh enough
+    let id = s.vault.request_redeem(&(50 * USDC), &alice);
+    s.engine.set_price_age(&(l.queue_max_age + 1));
+    assert!(s.vault.try_process_redeems(&10).is_err());
+    assert!(s.vault.redeem_request(&id).is_some());
+    s.engine.set_price_age(&l.queue_max_age);
+    s.vault.process_redeems(&10);
+    assert!(s.vault.claimable(&alice) > 0);
+}
+
+#[test]
+fn instant_exits_pay_a_fee_kept_by_the_vault() {
+    let s = setup();
+    s.vault.set_limits(&crate::Limits {
+        fee_bps: 5,
+        ..crate::OPEN_LIMITS
+    });
+    let alice = s.user(1_000 * USDC);
+    let bob = s.user(1_000 * USDC);
+    s.deposit(&alice, 1_000 * USDC);
+    s.deposit(&bob, 1_000 * USDC);
+    let out = s.vault.redeem(&(100 * USDC), &alice, &alice, &alice);
+    assert_eq!(out, 100 * USDC - 100 * USDC * 5 / 10_000);
+    // the fee raised the share price for those who stayed
+    assert!(s.vault.convert_to_assets(&(1_000 * USDC)) > 1_000 * USDC);
+    // withdraw: the receiver gets exactly `assets`, the fee comes on top
+    let before = s.usdc.balance(&bob);
+    let burnt = s.vault.withdraw(&(50 * USDC), &bob, &bob, &bob);
+    assert_eq!(s.usdc.balance(&bob) - before, 50 * USDC);
+    // more shares than the bare amount: the fee was burnt with them
+    assert!(burnt > s.vault.convert_to_shares(&(50 * USDC)));
+    assert!(s.vault.preview_withdraw(&(50 * USDC)) > s.vault.convert_to_shares(&(50 * USDC)));
+    // max_* already net of the fee: taking the max never reverts
+    let m = s.vault.max_withdraw(&bob);
+    s.vault.withdraw(&m, &bob, &bob, &bob);
+    let r = s.vault.max_redeem(&alice);
+    s.vault.redeem(&r, &alice, &alice, &alice);
+}
+
+#[test]
+fn instant_exits_are_capped_per_day_and_refill() {
+    let s = setup();
+    s.vault.set_limits(&crate::Limits {
+        global_bps: 100,
+        user_bps: 50,
+        fee_bps: 0,
+        ..crate::OPEN_LIMITS
+    });
+    let users: std::vec::Vec<Address> = (0..3).map(|_| s.user(1_000 * USDC)).collect();
+    for u in users.iter() {
+        s.deposit(u, 1_000 * USDC);
+    }
+    // 3,000 in the vault: 30 a day for all, 15 per owner
+    assert_eq!(
+        s.vault.instant_left(&users[0]),
+        Some((30 * USDC, 15 * USDC))
+    );
+    assert_eq!(s.vault.max_withdraw(&users[0]), 15 * USDC);
+    s.vault
+        .withdraw(&(15 * USDC), &users[0], &users[0], &users[0]);
+    assert_eq!(s.vault.max_withdraw(&users[0]), 0);
+    // the large exit does not shrink the others' budget
+    assert_eq!(s.vault.max_withdraw(&users[1]), 15 * USDC);
+    s.vault
+        .withdraw(&(15 * USDC), &users[1], &users[1], &users[1]);
+    // the vault-wide budget is spent: the third owner goes to the queue
+    assert_eq!(s.vault.max_withdraw(&users[2]), 0);
+    assert_eq!(s.vault.max_redeem(&users[2]), 0);
+    assert!(s
+        .vault
+        .try_withdraw(&USDC, &users[2], &users[2], &users[2])
+        .is_err());
+    s.vault.request_redeem(&(10 * USDC), &users[2]);
+    // half a day later, about half the vault-wide budget is back (the base
+    // moved with the exits)
+    s.e.ledger()
+        .set_timestamp(s.e.ledger().timestamp() + 43_200);
+    let half = s.vault.max_withdraw(&users[2]);
+    assert!(half > 14 * USDC && half <= 15 * USDC, "{half}");
+    // a full day later, all of it
+    s.e.ledger()
+        .set_timestamp(s.e.ledger().timestamp() + 43_200);
+    let cap = s.vault.total_assets() * 50 / 10_000;
+    assert_eq!(s.vault.instant_left(&users[0]).unwrap().1, cap);
 }

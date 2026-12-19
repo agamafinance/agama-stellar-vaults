@@ -28,6 +28,85 @@ pub enum DataKey {
     Claimable(Address),
     /// May pause the vault, never unpause it.
     Guardian,
+    /// [`Limits`]: freshness gates and the instant-exit budget.
+    Limits,
+    /// Instant exits in the rolling day, vault-wide: (used, ledger time).
+    GlobalFlow,
+    /// Same, per owner (persistent).
+    UserFlow(Address),
+}
+
+/// The vault's NAV protection settings (docs/NAV_PROTECTION.md, measures 3
+/// and 5). Owner-set, bounded.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// Oldest price a deposit or an instant exit may be valued at, seconds.
+    pub trade_max_age: u64,
+    /// Oldest price queue processing may pay at, seconds.
+    pub queue_max_age: u64,
+    /// Instant exits per rolling day, all owners, in bps of total assets.
+    pub global_bps: u32,
+    /// Instant exits per rolling day per owner, in bps of total assets.
+    pub user_bps: u32,
+    /// Fee on instant exits, kept by the vault (the holders who stay).
+    pub fee_bps: u32,
+}
+
+pub const DEFAULT_LIMITS: Limits = Limits {
+    trade_max_age: 6 * 3_600,
+    queue_max_age: 24 * 3_600,
+    global_bps: 100,
+    user_bps: 25,
+    fee_bps: 5,
+};
+
+/// No gate and no budget beyond the adapters' own: for tests written before
+/// NAV protection, and the widest a deployment may set.
+pub const OPEN_LIMITS: Limits = Limits {
+    trade_max_age: 15 * 86_400,
+    queue_max_age: 15 * 86_400,
+    global_bps: 10_000,
+    user_bps: 10_000,
+    fee_bps: 0,
+};
+
+pub fn limits(e: &Env) -> Limits {
+    e.storage()
+        .instance()
+        .get(&DataKey::Limits)
+        .unwrap_or(DEFAULT_LIMITS)
+}
+
+pub fn set_limits(e: &Env, l: &Limits) {
+    e.storage().instance().set(&DataKey::Limits, l);
+    bump_instance(e);
+}
+
+pub fn global_flow(e: &Env) -> (i128, u64) {
+    e.storage()
+        .instance()
+        .get(&DataKey::GlobalFlow)
+        .unwrap_or((0, 0))
+}
+
+pub fn set_global_flow(e: &Env, v: (i128, u64)) {
+    e.storage().instance().set(&DataKey::GlobalFlow, &v);
+}
+
+pub fn user_flow(e: &Env, owner: &Address) -> (i128, u64) {
+    e.storage()
+        .persistent()
+        .get(&DataKey::UserFlow(owner.clone()))
+        .unwrap_or((0, 0))
+}
+
+pub fn set_user_flow(e: &Env, owner: &Address, v: (i128, u64)) {
+    let key = DataKey::UserFlow(owner.clone());
+    e.storage().persistent().set(&key, &v);
+    e.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
 pub fn bump_instance(e: &Env) {

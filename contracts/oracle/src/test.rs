@@ -26,7 +26,30 @@ fn setup<'a>() -> (Env, Address, Address, AgamaOracleClient<'a>) {
     let reporter = Address::generate(&e);
     c.set_reporter(&reporter, &true);
     c.add_feed(&fshare(), &200, &0); // 2%, no smoothing
+    open_guard(&e, &c, &fshare());
     (e, owner, reporter, c)
+}
+
+/// A reporter push as before the confirmer existed: a rise is confirmed at
+/// once (the confirmer's own checks are tested in `nav_guard`).
+fn rpush(c: &AgamaOracleClient, rep: &Address, asset: &Asset, price: &i128, ts: &u64) {
+    c.set_price(rep, asset, price, ts);
+    if c.pending_price(asset).is_some_and(|p| p.price == *price) {
+        c.confirm_price(&c.confirmer().unwrap(), asset, price);
+    }
+}
+
+/// Test oracles: a confirmer, sources up to a day old, no push interval.
+fn open_guard(e: &Env, c: &AgamaOracleClient, asset: &Asset) {
+    c.set_confirmer(&Some(Address::generate(e)));
+    c.set_guard(
+        asset,
+        &crate::Guard {
+            max_source_age: crate::MAX_SOURCE_AGE,
+            min_interval: 0,
+            floor_secs: crate::DEFAULT_FLOOR_SECS,
+        },
+    );
 }
 
 fn fshare() -> Asset {
@@ -47,7 +70,7 @@ fn sep40_metadata() {
 fn reporter_pushes_and_sep40_reads() {
     let (e, _, rep, c) = setup();
     c.force_price(&fshare(), &ONE, &999_000);
-    c.set_price(&rep, &fshare(), &(ONE + ONE / 100), &999_500);
+    rpush(&c, &rep, &fshare(), &(ONE + ONE / 100), &999_500);
     let r = Sep40OracleClient::new(&e, &c.address);
     assert_eq!(
         r.lastprice(&fshare()),
@@ -94,9 +117,10 @@ fn rejects_unknown_feeds_bad_prices_and_strangers() {
 #[test]
 fn history_is_a_bounded_ring() {
     let (e, _, rep, c) = setup();
+    e.ledger().set_timestamp(900_100); // sources are at most a day old
     c.force_price(&fshare(), &ONE, &900_000);
     for i in 1..(HISTORY as u64 + 5) {
-        c.set_price(&rep, &fshare(), &ONE, &(900_000 + i));
+        rpush(&c, &rep, &fshare(), &ONE, &(900_000 + i));
     }
     let r = Sep40OracleClient::new(&e, &c.address);
     assert_eq!(r.prices(&fshare(), &100).unwrap().len(), HISTORY);
@@ -124,12 +148,12 @@ fn a_reporter_cannot_open_a_feed() {
         .try_set_price(&rep, &fshare(), &(1_000 * ONE), &999_000)
         .is_err());
     c.force_price(&fshare(), &ONE, &999_000);
-    c.set_price(&rep, &fshare(), &(ONE * 101 / 100), &999_001);
+    rpush(&c, &rep, &fshare(), &(ONE * 101 / 100), &999_001);
 }
 
 /// Pushes `price` and says whether it halted the feed (a move past the bound).
 fn halts(c: &AgamaOracleClient, rep: &Address, price: i128, ts: u64) -> bool {
-    c.set_price(rep, &fshare(), &price, &ts);
+    rpush(c, rep, &fshare(), &price, &ts);
     c.is_halted(&fshare())
 }
 
@@ -168,7 +192,7 @@ fn chained_pushes_cannot_walk_past_the_bound_within_a_window() {
 fn crossing_a_window_boundary_does_not_reset_the_bound() {
     let (e, _, rep, c) = setup();
     c.force_price(&fshare(), &ONE, &999_000);
-    c.set_price(&rep, &fshare(), &(ONE * 1015 / 1000), &999_001);
+    rpush(&c, &rep, &fshare(), &(ONE * 1015 / 1000), &999_001);
     e.ledger().set_timestamp(1_000_000 + 86_400);
     assert!(halts(&c, &rep, ONE * 1030 / 1000, 1_000_100));
 }
@@ -177,14 +201,14 @@ fn crossing_a_window_boundary_does_not_reset_the_bound() {
 fn the_walk_continues_window_by_window() {
     let (e, _, rep, c) = setup();
     c.force_price(&fshare(), &ONE, &999_000);
-    c.set_price(&rep, &fshare(), &(ONE * 1015 / 1000), &999_001);
+    rpush(&c, &rep, &fshare(), &(ONE * 1015 / 1000), &999_001);
     e.ledger().set_timestamp(1_000_000 + 86_400);
-    assert!(!halts(&c, &rep, ONE * 1020 / 1000, 1_000_100));
+    assert!(!halts(&c, &rep, ONE * 1020 / 1000, 1_086_300));
     e.ledger().set_timestamp(1_000_000 + 2 * 86_400);
-    assert!(!halts(&c, &rep, ONE * 1030 / 1000, 1_000_150));
+    assert!(!halts(&c, &rep, ONE * 1030 / 1000, 1_172_700));
     // a forced price is the new reference
-    c.force_price(&fshare(), &(ONE * 90 / 100), &1_000_200);
-    assert!(!halts(&c, &rep, ONE * 91 / 100, 1_000_300));
+    c.force_price(&fshare(), &(ONE * 90 / 100), &1_172_750);
+    assert!(!halts(&c, &rep, ONE * 91 / 100, 1_172_790));
 }
 
 #[test]
@@ -193,9 +217,9 @@ fn a_move_across_a_window_boundary_is_bounded_once() {
     let (e, _, rep, c) = setup();
     let t0 = 1_000_000u64;
     c.force_price(&fshare(), &ONE, &(t0 - 10));
-    c.set_price(&rep, &fshare(), &ONE, &t0); // opens the window at t0
+    rpush(&c, &rep, &fshare(), &ONE, &t0); // opens the window at t0
     e.ledger().set_timestamp(t0 + 86_399);
-    c.set_price(&rep, &fshare(), &(ONE * 102 / 100), &(t0 + 86_399));
+    rpush(&c, &rep, &fshare(), &(ONE * 102 / 100), &(t0 + 86_399));
     e.ledger().set_timestamp(t0 + 86_401);
     assert!(halts(&c, &rep, ONE * 102 * 102 / 10_000, t0 + 86_401));
 }
@@ -238,7 +262,7 @@ fn unlocking<'a>() -> (Env, Address, AgamaOracleClient<'a>) {
 /// Pushes `price` at ledger time `t`.
 fn push(e: &Env, c: &AgamaOracleClient, rep: &Address, price: i128, t: u64) {
     e.ledger().set_timestamp(t);
-    c.set_price(rep, &fshare(), &price, &t);
+    rpush(c, rep, &fshare(), &price, &t);
 }
 
 fn unlocked_at(e: &Env, c: &AgamaOracleClient, t: u64) -> i128 {
@@ -381,7 +405,7 @@ fn chained_pushes_during_an_unlock_never_jump() {
             before >= prev,
             "the released price only rises between pushes"
         );
-        c.set_price(&rep, &fshare(), &price, &t);
+        rpush(&c, &rep, &fshare(), &price, &t);
         let after = c.unlocked_price(&fshare()).unwrap().price;
         if price >= before {
             assert_eq!(after, before, "push {i}: no jump at a rise");

@@ -25,7 +25,7 @@ use stellar_tokens::{
         total_supply::{decrease_total_supply, total_supply},
         Base,
     },
-    vault::{Vault, VaultOverrides},
+    vault::Vault,
 };
 
 use crate::{accounting, storage, AgamaVault, VaultError};
@@ -169,9 +169,13 @@ pub fn process(e: &Env, max: u32) -> u32 {
 
     // Valued once per call and carried forward: each entry is priced exactly
     // as `convert_to_assets_floor` would, without re-reading every adapter.
+    // Paid at the exit valuation, on a price at most `queue_max_age` old
+    // (docs/NAV_PROTECTION.md): a stale price stops processing, the requests
+    // keep their place.
+    let snap = accounting::queue_snapshot(e);
     let mut supply = total_supply(e);
-    let mut total = AgamaVault::total_assets(e);
-    let mut liquid = accounting::liquid_assets(e);
+    let mut total = snap.total();
+    let mut liquid = snap.liquid;
     // Nothing is paid while the vault is written off: queued shares would
     // burn for (almost) nothing and the remaining holders would take the
     // recovery. Deposits close on the same test.

@@ -23,6 +23,18 @@
 //! Freshness is the consumer's decision: every price carries its timestamp
 //! and each adapter enforces its own maximum age.
 //!
+//! NAV protection (docs/NAV_PROTECTION.md, measures 2 and 4):
+//!
+//! - A reporter's timestamp is the source's (the Ethereum block it read):
+//!   refused when older than the feed's `max_source_age`, and pushes closer
+//!   than `min_interval` (ledger time) are refused.
+//! - A reporter cannot raise a price alone: a rise is stored as pending until
+//!   the confirmer (the guardian watchdog, which reads the source itself)
+//!   confirms the same price. Falls and unchanged prices apply at once.
+//! - A fall lowers the price at once for valuations of exits, but deposits
+//!   read [`EntryPrice::entry_price`], held at the price before the fall until
+//!   the confirmer accepts it, the owner forces a price, or `floor_secs` pass.
+//!
 //! Profit unlocking: the fund share's NAV steps up once a week and the step is public
 //! on Ethereum before it is relayed here, so a valuation that took it at once
 //! could be front-run (deposit before the push, exit after). Each feed has an
@@ -34,11 +46,15 @@
 #[path = "../../../certora/specs/oracle.rs"]
 pub mod certora_spec;
 #[cfg(test)]
+mod nav_guard_test;
+#[cfg(test)]
 mod spec_props;
 #[cfg(test)]
 mod test;
+#[cfg(any(test, feature = "testutils"))]
+pub mod testutils;
 
-use agama_interfaces::{Asset, PriceData, Sep40Oracle, UnlockedPrice, BPS};
+use agama_interfaces::{Asset, EntryPrice, PriceData, Sep40Oracle, UnlockedPrice, BPS};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
     Env, Vec,
@@ -56,6 +72,16 @@ pub const HISTORY: u32 = 32;
 pub const MAX_FEEDS: u32 = 16;
 /// Longest unlock the owner can set: 30 days.
 pub const MAX_UNLOCK_SECS: u64 = 30 * 86_400;
+
+/// Default guard of a feed (owner-settable with `set_guard`).
+pub const DEFAULT_MAX_SOURCE_AGE: u64 = 3_600;
+pub const DEFAULT_MIN_INTERVAL: u64 = 300;
+pub const DEFAULT_FLOOR_SECS: u64 = 7 * 86_400;
+/// Ceilings on the guard: a source a day old, a push a day apart, a floor of
+/// 30 days at most.
+pub const MAX_SOURCE_AGE: u64 = 86_400;
+pub const MAX_MIN_INTERVAL: u64 = 86_400;
+pub const MAX_FLOOR_SECS: u64 = 30 * 86_400;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -86,6 +112,37 @@ pub enum OracleError {
     TooManyFeeds = 4012,
     /// `restore_price` needs the feed halted first.
     NotHalted = 4014,
+    /// The source timestamp is older than the feed's `max_source_age`.
+    StaleSource = 4015,
+    /// A push less than the feed's `min_interval` after the last one.
+    TooSoon = 4016,
+    /// The caller is not the confirmer.
+    NotConfirmer = 4017,
+    /// `confirm_price` matches neither the pending rise nor an open fall.
+    NothingToConfirm = 4018,
+    /// A guard value above its ceiling (or a zero `max_source_age`).
+    InvalidGuard = 4019,
+}
+
+/// A feed's protection against its reporter (docs/NAV_PROTECTION.md).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Guard {
+    /// Oldest source timestamp a reporter can push, in seconds before now.
+    pub max_source_age: u64,
+    /// Least ledger time between two reporter pushes, in seconds.
+    pub min_interval: u64,
+    /// How long the entry floor outlives a fall nobody confirmed, in seconds.
+    pub floor_secs: u64,
+}
+
+/// The price before a fall, held for deposits until the fall is confirmed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntryFloor {
+    pub price: i128,
+    /// Ledger time of the fall that set it.
+    pub since: u64,
 }
 
 #[contracttype]
@@ -157,6 +214,16 @@ enum DataKey {
     Unlock(Asset),
     /// Ledger time the feed's target last dropped.
     LastFall(Asset),
+    /// The feed's [`Guard`] (defaults when unset).
+    Guard(Asset),
+    /// A reporter's rise waiting for the confirmer: (price, source timestamp).
+    Pending(Asset),
+    /// [`EntryFloor`] after an unconfirmed fall.
+    Floor(Asset),
+    /// Ledger time of the last reporter push (applied or proposed).
+    LastPush(Asset),
+    /// Confirms reporters' rises and accepts falls; never sets a price.
+    Confirmer,
 }
 
 #[contractevent]
@@ -202,6 +269,41 @@ pub struct FeedHaltedByGuardian {
     #[topic]
     pub asset: Asset,
     pub guardian: Address,
+}
+
+/// A reporter's rise, waiting for the confirmer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceProposed {
+    #[topic]
+    pub asset: Asset,
+    pub price: i128,
+    pub timestamp: u64,
+}
+
+/// The confirmer accepted a fall: deposits now read the fallen price.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FallAccepted {
+    #[topic]
+    pub asset: Asset,
+    pub price: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardSet {
+    #[topic]
+    pub asset: Asset,
+    pub max_source_age: u64,
+    pub min_interval: u64,
+    pub floor_secs: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfirmerSet {
+    pub confirmer: Option<Address>,
 }
 
 #[contractevent]
@@ -438,6 +540,58 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
     set_unlock_state(e, asset, &next);
 }
 
+fn guard(e: &Env, asset: &Asset) -> Guard {
+    e.storage()
+        .persistent()
+        .get(&DataKey::Guard(asset.clone()))
+        .unwrap_or(Guard {
+            max_source_age: DEFAULT_MAX_SOURCE_AGE,
+            min_interval: DEFAULT_MIN_INTERVAL,
+            floor_secs: DEFAULT_FLOOR_SECS,
+        })
+}
+
+fn put<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(e: &Env, key: &DataKey, v: &V) {
+    let p = e.storage().persistent();
+    p.set(key, v);
+    p.extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn pending(e: &Env, asset: &Asset) -> Option<PriceData> {
+    e.storage()
+        .persistent()
+        .get(&DataKey::Pending(asset.clone()))
+}
+
+/// The entry floor, if one is in force (set, not expired).
+fn floor(e: &Env, asset: &Asset) -> Option<EntryFloor> {
+    let f: EntryFloor = e
+        .storage()
+        .persistent()
+        .get(&DataKey::Floor(asset.clone()))?;
+    if e.ledger().timestamp() >= f.since.saturating_add(guard(e, asset).floor_secs) {
+        return None;
+    }
+    Some(f)
+}
+
+/// A reporter's source timestamp: after the last recorded one and the
+/// pending one, not in the future, not older than `max_source_age`.
+fn check_source(e: &Env, asset: &Asset, timestamp: u64) {
+    let now = e.ledger().timestamp();
+    if timestamp > now {
+        panic_with_error!(e, OracleError::FutureTimestamp);
+    }
+    if now - timestamp > guard(e, asset).max_source_age {
+        panic_with_error!(e, OracleError::StaleSource);
+    }
+    let last_ts = last(e, asset).map_or(0, |p| p.timestamp);
+    let pend_ts = pending(e, asset).map_or(0, |p| p.timestamp);
+    if timestamp <= last_ts.max(pend_ts) {
+        panic_with_error!(e, OracleError::StaleTimestamp);
+    }
+}
+
 fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
     if price <= 0 {
         panic_with_error!(e, OracleError::InvalidPrice);
@@ -455,7 +609,7 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
     if previous.is_none() && !forced {
         panic_with_error!(e, OracleError::NoAnchor);
     }
-    if let Some(prev) = previous {
+    if let Some(prev) = previous.clone() {
         if timestamp <= prev.timestamp {
             panic_with_error!(e, OracleError::StaleTimestamp);
         }
@@ -490,9 +644,29 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
     if forced {
         set_anchor(e, asset, price);
         set_prev_anchor(e, asset, price);
-        e.storage()
-            .persistent()
-            .remove(&DataKey::Halted(asset.clone()));
+        let p = e.storage().persistent();
+        p.remove(&DataKey::Halted(asset.clone()));
+        // the owner's price is the reference for both sides
+        p.remove(&DataKey::Pending(asset.clone()));
+        p.remove(&DataKey::Floor(asset.clone()));
+    } else if let Some(prev) = &previous {
+        if price < prev.price {
+            // Exits read the fall at once; deposits keep the price before it
+            // (the highest one still in force) until the fall is confirmed.
+            let held = floor(e, asset).map_or(prev.price, |f| f.price.max(prev.price));
+            put(
+                e,
+                &DataKey::Floor(asset.clone()),
+                &EntryFloor {
+                    price: held,
+                    since: e.ledger().timestamp(),
+                },
+            );
+        } else if floor(e, asset).is_some_and(|f| price >= f.price) {
+            e.storage()
+                .persistent()
+                .remove(&DataKey::Floor(asset.clone()));
+        }
     }
     let n = count(e, asset);
     let rec_key = DataKey::Record(asset.clone(), n % HISTORY);
@@ -669,12 +843,139 @@ impl AgamaOracle {
 
     /// Pushes a price, bounded by the feed's deviation limit. A push past the
     /// bound halts the feed instead of being recorded.
+    ///
+    /// A rise is not applied: it waits for the confirmer (`confirm_price`).
+    /// A fall or an unchanged price applies at once (a fall reaches deposits
+    /// only once confirmed, see `entry_price`). A new push replaces a pending
+    /// rise; a fall or a refresh clears it.
     pub fn set_price(e: &Env, reporter: Address, asset: Asset, price: i128, timestamp: u64) {
         reporter.require_auth();
         if !e.storage().instance().has(&DataKey::Reporter(reporter)) {
             panic_with_error!(e, OracleError::NotReporter);
         }
+        if price <= 0 {
+            panic_with_error!(e, OracleError::InvalidPrice);
+        }
+        feed(e, &asset); // unknown feed: UnknownFeed
+        if halted(e, &asset) {
+            panic_with_error!(e, OracleError::FeedIsHalted);
+        }
+        let Some(prev) = last(e, &asset) else {
+            panic_with_error!(e, OracleError::NoAnchor);
+        };
+        check_source(e, &asset, timestamp);
+        let now = e.ledger().timestamp();
+        let push_key = DataKey::LastPush(asset.clone());
+        let last_push: u64 = e.storage().persistent().get(&push_key).unwrap_or(0);
+        if last_push > 0 && now < last_push.saturating_add(guard(e, &asset).min_interval) {
+            panic_with_error!(e, OracleError::TooSoon);
+        }
+        put(e, &push_key, &now);
+        if price > prev.price {
+            put(
+                e,
+                &DataKey::Pending(asset.clone()),
+                &PriceData { price, timestamp },
+            );
+            bump(e);
+            PriceProposed {
+                asset,
+                price,
+                timestamp,
+            }
+            .publish(e);
+            return;
+        }
+        e.storage()
+            .persistent()
+            .remove(&DataKey::Pending(asset.clone()));
         write(e, &asset, price, timestamp, false);
+    }
+
+    /// For the confirmer, which reads the source itself: applies the pending
+    /// rise when `price` is its price (through the usual bound), or accepts
+    /// an open fall for deposits when `price` is the last price. The pending
+    /// source time must still be within `max_source_age`.
+    pub fn confirm_price(e: &Env, confirmer: Address, asset: Asset, price: i128) {
+        confirmer.require_auth();
+        let c: Option<Address> = e.storage().instance().get(&DataKey::Confirmer);
+        if c != Some(confirmer) {
+            panic_with_error!(e, OracleError::NotConfirmer);
+        }
+        if halted(e, &asset) {
+            panic_with_error!(e, OracleError::FeedIsHalted);
+        }
+        if let Some(p) = pending(e, &asset) {
+            if p.price == price {
+                let now = e.ledger().timestamp();
+                if now.saturating_sub(p.timestamp) > guard(e, &asset).max_source_age {
+                    panic_with_error!(e, OracleError::StaleSource);
+                }
+                e.storage()
+                    .persistent()
+                    .remove(&DataKey::Pending(asset.clone()));
+                write(e, &asset, price, p.timestamp, false);
+                return;
+            }
+        }
+        if floor(e, &asset).is_some() && last(e, &asset).is_some_and(|l| l.price == price) {
+            e.storage()
+                .persistent()
+                .remove(&DataKey::Floor(asset.clone()));
+            bump(e);
+            FallAccepted { asset, price }.publish(e);
+            return;
+        }
+        panic_with_error!(e, OracleError::NothingToConfirm);
+    }
+
+    #[only_owner]
+    pub fn set_confirmer(e: &Env, confirmer: Option<Address>) {
+        match &confirmer {
+            Some(c) => e.storage().instance().set(&DataKey::Confirmer, c),
+            None => e.storage().instance().remove(&DataKey::Confirmer),
+        }
+        bump(e);
+        ConfirmerSet { confirmer }.publish(e);
+    }
+
+    pub fn confirmer(e: &Env) -> Option<Address> {
+        e.storage().instance().get(&DataKey::Confirmer)
+    }
+
+    #[only_owner]
+    pub fn set_guard(e: &Env, asset: Asset, guard: Guard) {
+        feed(e, &asset);
+        if guard.max_source_age == 0
+            || guard.max_source_age > MAX_SOURCE_AGE
+            || guard.min_interval > MAX_MIN_INTERVAL
+            || guard.floor_secs > MAX_FLOOR_SECS
+        {
+            panic_with_error!(e, OracleError::InvalidGuard);
+        }
+        put(e, &DataKey::Guard(asset.clone()), &guard);
+        bump(e);
+        GuardSet {
+            asset,
+            max_source_age: guard.max_source_age,
+            min_interval: guard.min_interval,
+            floor_secs: guard.floor_secs,
+        }
+        .publish(e);
+    }
+
+    pub fn guard(e: &Env, asset: Asset) -> Guard {
+        guard(e, &asset)
+    }
+
+    /// The reporter's rise waiting for the confirmer, if any.
+    pub fn pending_price(e: &Env, asset: Asset) -> Option<PriceData> {
+        pending(e, &asset)
+    }
+
+    /// The entry floor in force after an unconfirmed fall, if any.
+    pub fn entry_floor(e: &Env, asset: Asset) -> Option<EntryFloor> {
+        floor(e, &asset)
     }
 
     /// Owner override for a move beyond the deviation bound (write-down,
@@ -809,6 +1110,22 @@ impl UnlockedPrice for AgamaOracle {
             Some(u) if u.target > u.base => u.start.saturating_add(u.secs),
             _ => 0,
         }
+    }
+}
+
+#[contractimpl]
+impl EntryPrice for AgamaOracle {
+    /// `max(lastprice, entry floor)`, with `lastprice`'s timestamp.
+    fn entry_price(e: Env, asset: Asset) -> Option<PriceData> {
+        if halted(&e, &asset) {
+            return None;
+        }
+        let raw = last(&e, &asset)?;
+        let price = floor(&e, &asset).map_or(raw.price, |f| f.price.max(raw.price));
+        Some(PriceData {
+            price,
+            timestamp: raw.timestamp,
+        })
     }
 }
 

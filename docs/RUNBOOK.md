@@ -540,7 +540,10 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 1. Deploy and wire vault, engine, oracle and adapter as `scripts/deploy-testnet.sh` does (with the production
    network, multisig owner and dedicated role accounts): `set_reporter`, `add_feed` (30 bps, 604800 s; oracle `resolution` 172800),
    adapter config (`max_age` 1209600, `max_slippage_bps` 100), `set_bridge`, `set_transmitter`, `set_engine`,
-   `set_cancel_delay`, `register_adapter`, `set_reserve_floor`.
+   `set_cancel_delay`, `register_adapter`, `set_reserve_floor`, `set_guardian` on vault, engine and oracle, and
+   the oracle's `set_confirmer` (the guardian watchdog's address: without a confirmer no rise ever applies). The
+   oracle guard and the vault limits start at their defaults (docs/NAV_PROTECTION.md); `set_guard` / `set_limits`
+   only to change them.
 2. Owner opens the feed: `force_price` at `convertToAssets(1e6)` × 10 (a reporter cannot open a feed, `NoAnchor`
    4008).
 3. Owner seeds the vault with a first deposit that is never redeemed.
@@ -571,6 +574,13 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 | 3010 | RequestLocked | `cancel_redeem` before the request's `unlock_ledger` (the cancel delay when it was made, default 720) |
 | 3011 | InvalidCancelDelay | `set_cancel_delay` above 17,280 ledgers |
 | 3012 | DepositsClosed | `deposit` / `mint` while the owner has closed deposits |
+| 3013 | NotGuardian | `guardian_pause` from an address that is not the guardian |
+| 3014 | InvalidLimits | `set_limits` outside its bounds (ages 0 or above 15 days, `user_bps` > `global_bps`, fee above 1%) |
+
+A `deposit`, `redeem` or `withdraw` that reverts with the adapter's `StalePrice` (6004, 7xxx for Etherfuse) while
+`total_assets` still reads is the vault's freshness gate (docs/NAV_PROTECTION.md): the last confirmed price is older
+than `trade_max_age` (6 h). Check that the keeper pushes and that the watchdog confirms rises (`pending_price`).
+Instant exits above the day's budget revert with `VaultExceededMaxRedeem` / `VaultExceededMaxWithdraw`: use the queue.
 
 ### Oracle (`contracts/oracle`, 4xxx)
 
@@ -589,6 +599,16 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 | 4010 | InvalidResolution | constructor with `resolution` 0 |
 | 4011 | InvalidUnlock | `unlock_secs` above 30 days |
 | 4012 | TooManyFeeds | more than 16 feeds |
+| 4013 | NotGuardian | `halt` from an address that is not the guardian |
+| 4014 | NotHalted | `restore_price` on a feed that is not halted |
+| 4015 | StaleSource | reporter source timestamp older than the feed's `max_source_age` (1 h); also `confirm_price` of a rise proposed that long ago |
+| 4016 | TooSoon | reporter push less than `min_interval` (5 min) after the last |
+| 4017 | NotConfirmer | `confirm_price` from an address that is not the confirmer |
+| 4018 | NothingToConfirm | `confirm_price` with a price that is neither the pending rise nor the current price under an entry floor |
+| 4019 | InvalidGuard | `set_guard` above its ceilings, or `max_source_age` 0 |
+
+A reporter rise is not an error: it waits in `pending_price` until the confirmer (the guardian watchdog) confirms it
+against the fund's NAV; the keeper logs `proposed`, the watchdog `confirm: rise ... confirmed`.
 
 ### Allocation engine (`contracts/allocation-engine`, 5xxx)
 

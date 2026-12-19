@@ -1,7 +1,7 @@
 #![cfg(test)]
 extern crate std;
 
-use agama_interfaces::{StrategyAdapter, VaultLiquidity};
+use agama_interfaces::{Side, StrategyAdapter, VaultLiquidity};
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
     testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
@@ -75,6 +75,9 @@ impl StrategyAdapter for MockAdapter {
     fn total_value(e: Env) -> i128 {
         let extra: i128 = e.storage().instance().get(&K::Extra).unwrap_or(0);
         Self::available(e) + extra
+    }
+    fn value_for(e: Env, _side: Side, _max_age: u64) -> i128 {
+        Self::total_value(e)
     }
     fn available(e: Env) -> i128 {
         let asset: Address = e.storage().instance().get(&K::Asset).unwrap();

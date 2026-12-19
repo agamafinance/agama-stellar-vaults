@@ -50,8 +50,8 @@ pub mod certora_spec;
 mod test;
 
 use agama_interfaces::{
-    value_of, Asset, PriceData, Sep40OracleClient, StrategyAdapter, StrategyAdapterClient,
-    UnlockedPriceClient, BPS,
+    value_of, Asset, EntryPriceClient, PriceData, Sep40OracleClient, Side, StrategyAdapter,
+    StrategyAdapterClient, UnlockedPriceClient, BPS,
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
@@ -413,27 +413,37 @@ fn decimals(e: &Env, c: &Config, oracle: &Sep40OracleClient) -> (u32, u32) {
 
 /// Which oracle read prices `units`: the raw last price for fills (real trades
 /// happen at it), the unlocked one for the valuation.
+/// `Entry` (deposits) reads the oracle's entry price, held up after a fall
+/// until it is confirmed (docs/NAV_PROTECTION.md).
 #[derive(Clone, Copy, PartialEq)]
 enum Read {
     Raw,
     Unlocked,
+    Entry,
 }
 
 fn read_price(e: &Env, c: &Config, read: Read) -> Option<PriceData> {
     match read {
         Read::Raw => Sep40OracleClient::new(e, &c.oracle).lastprice(&c.feed),
         Read::Unlocked => UnlockedPriceClient::new(e, &c.oracle).unlocked_price(&c.feed),
+        Read::Entry => EntryPriceClient::new(e, &c.oracle).entry_price(&c.feed),
     }
 }
 
 /// Value of `units` at the oracle price, refusing a missing or stale price.
 fn units_value(e: &Env, c: &Config, units: i128, read: Read) -> i128 {
+    units_value_aged(e, c, units, read, c.max_age)
+}
+
+/// Same, refusing a price older than `max_age` (the vault's freshness gate
+/// when tighter than the adapter's own).
+fn units_value_aged(e: &Env, c: &Config, units: i128, read: Read, max_age: u64) -> i128 {
     if units == 0 {
         return 0;
     }
     let oracle = Sep40OracleClient::new(e, &c.oracle);
     let p = read_price(e, c, read).unwrap_or_else(|| panic_with_error!(e, AdapterError::NoPrice));
-    if e.ledger().timestamp().saturating_sub(p.timestamp) > c.max_age {
+    if e.ledger().timestamp().saturating_sub(p.timestamp) > max_age.min(c.max_age) {
         panic_with_error!(e, AdapterError::StalePrice);
     }
     let (asset_decimals, oracle_decimals) = decimals(e, c, &oracle);
@@ -455,10 +465,24 @@ fn units_value(e: &Env, c: &Config, units: i128, read: Read) -> i128 {
 /// a restarted release) it must not hold the value above what the units are
 /// worth now (tenth-pass review).
 fn value(e: &Env, c: &Config) -> i128 {
+    value_aged(e, c, c.max_age)
+}
+
+fn value_aged(e: &Env, c: &Config, max_age: u64) -> i128 {
     let units = get(e, &DataKey::Units);
     let cash = idle(e, c) + get(e, &DataKey::InTransit);
-    let smoothed = cash + units_value(e, c, units, Read::Unlocked) - deferred(e);
-    smoothed.min(cash + units_value(e, c, units, Read::Raw))
+    let smoothed = cash + units_value_aged(e, c, units, Read::Unlocked, max_age) - deferred(e);
+    smoothed.min(cash + units_value_aged(e, c, units, Read::Raw, max_age))
+}
+
+/// What a deposit is valued against: the units at the entry price (the raw
+/// price, or the price before an unconfirmed fall), not smoothed: a
+/// depositor right after a NAV step pays the new NAV and does not collect the
+/// week's release. Never below `value`.
+fn entry_value(e: &Env, c: &Config, max_age: u64) -> i128 {
+    let units = get(e, &DataKey::Units);
+    let cash = idle(e, c) + get(e, &DataKey::InTransit);
+    cash + units_value_aged(e, c, units, Read::Entry, max_age)
 }
 
 /// Idle USDC the engine can take back: a positive deferral is a gain still
@@ -1100,6 +1124,14 @@ impl StrategyAdapter for PrivateCreditAdapter {
 
     fn total_value(e: Env) -> i128 {
         value(&e, &config(&e))
+    }
+
+    fn value_for(e: Env, side: Side, max_age: u64) -> i128 {
+        let c = config(&e);
+        match side {
+            Side::Exit => value_aged(&e, &c, max_age),
+            Side::Entry => entry_value(&e, &c, max_age).max(value_aged(&e, &c, max_age)),
+        }
     }
 
     fn available(e: Env) -> i128 {

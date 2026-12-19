@@ -210,6 +210,7 @@ fn world<'a>() -> W<'a> {
     let engine = MockEngineClient::new(&e, &engine_id);
     engine.set_vault(&vault_id);
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
+    vault.set_limits(&crate::OPEN_LIMITS);
     vault.set_engine(&engine_id);
     vault.set_cancel_delay(&0);
     W {
