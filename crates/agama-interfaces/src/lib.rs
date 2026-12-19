@@ -8,6 +8,8 @@
 //! - [`Sep40Oracle`]: the SEP-40 price feed interface (the one Reflector
 //!   implements). The Agama oracle implements it and the adapters consume it.
 //! - [`UnlockedPrice`]: the Agama oracle's smoothed read, used for valuation.
+//! - [`EntryPrice`]: the Agama oracle's read for deposits (never below the
+//!   last price, held up after a fall until it is confirmed).
 //! - [`StrategyAdapter`]: the single interface every pool adapter exposes to
 //!   the Allocation Engine.
 //! - [`AllocationEngineView`]: what the vault reads from the engine.
@@ -58,6 +60,26 @@ pub trait UnlockedPrice {
     fn last_fall(e: Env, asset: Asset) -> u64;
 }
 
+/// Agama oracle extension for deposits: the price a deposit is valued at,
+/// `max(lastprice, entry floor)`. After a fall the floor keeps the price
+/// before it until the confirmer accepts the fall (or `floor_secs` pass), so
+/// a forged fall cannot mint cheap shares. Never below `lastprice`; `None`
+/// exactly when `lastprice` is.
+#[contractclient(name = "EntryPriceClient")]
+pub trait EntryPrice {
+    fn entry_price(e: Env, asset: Asset) -> Option<PriceData>;
+}
+
+/// Which side of the vault a valuation is for: deposits are valued high
+/// (`Entry`), exits low (`Exit`), so a wrong price cannot move value from the
+/// holders who stay to those who come or go.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Exit,
+    Entry,
+}
+
 // ---------------------------------------------------------------- Adapters
 
 /// The interface every pool adapter exposes. Amounts are in units of the
@@ -72,6 +94,10 @@ pub trait StrategyAdapter {
     /// Panics if the valuation is stale: an unpriceable position must stop
     /// the vault, not be valued at an arbitrary number.
     fn total_value(e: Env) -> i128;
+    /// Value for a trade on `side`, refusing a price older than `max_age`
+    /// seconds (the vault's freshness gate). `Exit` is `total_value` with the
+    /// tighter age; `Entry` is never below it.
+    fn value_for(e: Env, side: Side, max_age: u64) -> i128;
     /// Value that can be returned to the vault right now.
     fn available(e: Env) -> i128;
     /// Called by the engine after it transferred `amount` of the asset to the
@@ -89,6 +115,8 @@ pub trait StrategyAdapter {
 pub trait AllocationEngineView {
     /// Sum of `total_value()` over every registered adapter.
     fn total_value(e: Env) -> i128;
+    /// Sum of `value_for(side, max_age)` over every registered adapter.
+    fn value_for(e: Env, side: Side, max_age: u64) -> i128;
 }
 
 /// What the Allocation Engine is allowed to call on the vault.
