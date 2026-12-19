@@ -91,6 +91,13 @@ TRANSIT_STUCK = 20 * 3600
 IN_FLIGHT_MAX = 48 * 3600  # a redemption in flight longer than this is reported, not silently netted
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
+# Watchdog NAV check (price_check). The keeper relays the NAV within 1 bp and confirms a fall over two
+# rounds, so a Stellar price above the NAV for longer than that, or by more than any relay lag, is not normal.
+NAV_ABOVE_BPS = 2      # tolerance above the NAV: the keeper's 1 bp filter plus rounding
+NAV_BELOW_BPS = 25     # below the NAV beyond a weekly step (15-23 bps) not relayed yet: alert if it lasts
+NAV_FREEZE_BPS = 50    # either way: freeze at once (a rise past 30 bps cannot even be pushed)
+NAV_GAP_SECS = 45 * 60  # how long a gap may last (two keeper rounds of 15 min plus margin)
+NAV_JUMP_BPS = 50      # the fund's own NAV moving this much between two reads: alert (bad source?)
 TTL_LEDGERS = 1_036_800  # 60 days
 # the SEP-40 feed of the fund share, set from the deployment's partner.feedSymbol
 FSHARE = '{"Other":"FSHARE"}'
@@ -162,6 +169,8 @@ class Disagreement(Exception):
 class Keeper:
     def __init__(self, a):
         d = json.load(open(a.deployment))
+        if a.rpcs:  # the watchdog's own providers (mainnet: other keys, other companies than the keeper's)
+            d["partner"]["rpcs"] = [u.strip() for u in a.rpcs.split(",") if u.strip()]
         self.log = Alerts(a.webhook, os.path.basename(a.deployment))
         self.t = load_partner(d)
         global FSHARE
@@ -708,9 +717,64 @@ class Keeper:
         else:
             self.log("INFO", f"watch: last fund share price {age // 60} min old: keeper alive")
 
+    def price_check(self):
+        """Watchdog: the Stellar price against the fund's NAV read on Ethereum (Ondo OUSG's external
+        comparison, Morpho's oracle kill switch). The keeper relays the NAV within 1 bp, rises are only
+        smoothed below it, so a Stellar price above the NAV is a forged rise or a real fall the keeper has
+        not relayed yet: both pay exits too much. A price well below the NAV is a forged fall (deposits
+        would mint cheap shares). Freezes when the gap is large or lasts past the keeper's two-round
+        confirmation of falls."""
+        oracle = self.c["oracle"]
+        if self.view(oracle, "is_halted", "--asset", FSHARE):
+            return  # liveness reports it
+        last = self.view(oracle, "lastprice", "--asset", FSHARE)
+        if not last:
+            return
+        raw = int(last["price"])
+        try:
+            nav, _, _, number, _ = self.read_partner()
+        except Disagreement as e:
+            self.log("WARN", f"nav check: no consistent NAV read this round ({e})")
+            return
+        self.s["last_block"] = number
+        gap = (raw - nav) * BPS / nav  # + : Stellar above the fund's NAV
+        prev = self.s.get("last_nav")
+        if prev and abs(nav - prev) * BPS > NAV_JUMP_BPS * prev:
+            self.log("ALERT", f"nav check: the fund's NAV moved {(nav - prev) * BPS / prev:+.1f} bps between two "
+                              f"reads ({prev / ONE:.7f} -> {nav / ONE:.7f}): check the source")
+        self.s["last_nav"] = nav
+        now = int(time.time())
+        what = f"Stellar {raw / ONE:.7f} vs fund NAV {nav / ONE:.7f} ({gap:+.1f} bps)"
+        if gap > NAV_ABOVE_BPS:
+            since = self.s.get("nav_above_since") or now
+            self.s["nav_above_since"] = since
+            lasted = now - since
+            if gap > NAV_FREEZE_BPS or lasted >= NAV_GAP_SECS:
+                self.freeze(f"price above the fund's NAV: {what}" +
+                            (f" for {lasted // 60} min" if lasted else ""))
+            else:
+                self.log("ALERT", f"nav check: {what}: above the NAV for {lasted // 60} min "
+                                  f"(freeze at {NAV_FREEZE_BPS} bps or {NAV_GAP_SECS // 60} min)")
+            return
+        self.s["nav_above_since"] = None
+        if -gap > NAV_FREEZE_BPS:
+            self.freeze(f"price far below the fund's NAV: {what}")
+            return
+        if -gap > NAV_BELOW_BPS:
+            since = self.s.get("nav_below_since") or now
+            self.s["nav_below_since"] = since
+            if now - since >= NAV_GAP_SECS:
+                self.log("ALERT", f"nav check: {what}: below the NAV for {(now - since) // 60} min "
+                                  "(keeper not relaying, or a forged fall)")
+            else:
+                self.log("INFO", f"nav check: {what}: below the NAV (relay lag?)")
+            return
+        self.s["nav_below_since"] = None
+        self.log("INFO", f"nav check: {what}: ok")
+
     def round(self):
         self.s["round"] += 1
-        steps = (self.reconcile, self.liveness) if self.watch else (
+        steps = (self.reconcile, self.price_check, self.liveness) if self.watch else (
             self.reconcile, self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl)
         for step in steps:
             try:
@@ -768,6 +832,7 @@ def main():
     ap.add_argument("--watch", action="store_true",
                     help="watchdog mode (separate machine, guardian key only): reconciliation and keeper "
                          "liveness, nothing else")
+    ap.add_argument("--rpcs", help="comma-separated Ethereum RPCs replacing the deployment's (watchdog: its own set)")
     ap.add_argument("--silent-after", type=int, default=3 * 3600,
                     help="watch: alert when the fund share price is older than this (keeper down)")
     a = ap.parse_args()
