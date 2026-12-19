@@ -80,8 +80,14 @@ STELLAR_DOMAIN = 27
 SLIPPAGE_BPS = 10  # minimum swap output: 0.1% under 1:1
 REDEEM_MARGIN_BPS = 30  # extra units sold so swap and CCTP fees still cover the shortfall
 IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
-TOKEN_MESSENGER = {"testnet": "0x8FE6B999Dc680CCFDD5Bf7EB0974218be2542DAA"}
-USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"}
+TOKEN_MESSENGER = {"testnet": "0x8FE6B999Dc680CCFDD5Bf7EB0974218be2542DAA",
+                   "mainnet": "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"}  # CCTP V2 TokenMessengerV2
+USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+            "mainnet": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"}
+# How long a posted order stays valid: minutes when Agama matches it itself (testnet), past the partner's
+# weekly window when the partner does (mainnet).
+ORDER_TTL = {True: 3600, False: 8 * 86_400}
+LOG_CHUNK = 5_000  # blocks per eth_getLogs request (public RPCs cap the range)
 
 
 def get(url):
@@ -143,6 +149,10 @@ class Cycle:
         # Testnet only: the partner's side (fund NAV, matching window, matching) is played by Agama's account,
         # which holds those roles on the dedicated set. On mainnet the partner runs it.
         self.keys = {"partner": partner_key, "bot": bot_key}
+        # Without the partner key, the partner opens the window and matches (mainnet): Agama posts its order,
+        # then each run checks whether it was filled and finds the fill in the engine's logs.
+        self.partner_side = bool(partner_key)
+        self.ttl = ORDER_TTL[self.partner_side]
         self.addr = {k: run("cast", "wallet", "address", "--private-key", v) if v else None
                      for k, v in self.keys.items()}
         if self.addr["bot"] and self.addr["bot"].lower() != t["bot"].lower():
@@ -274,6 +284,35 @@ class Cycle:
             raise RuntimeError(f"swap gave {got}, under the minimum {min_out}")
         return got
 
+    def settle(self, side, o, signed):
+        """The fill of a posted order: matched here on testnet, or waited for (None) until the partner's
+        window fills it, then read from the engine's OrderFilled logs. Returns (assets, shares) or None."""
+        if self.partner_side:
+            return self.match(side, o, signed)
+        if self.status(o["hash"]) != FILLED:
+            left = (o["expiry"] - time.time()) / 3600
+            log("INFO", f"partner: order {o['hash'][:10]} posted, waiting for the partner's match ({left:.0f} h left)")
+            if left < 0:
+                log("ALERT", f"partner: order {o['hash'][:10]} expired unfilled: cancel it and clear it from the state")
+            return None
+        return self.find_fill(side, o)
+
+    def find_fill(self, side, o):
+        """OrderFilled for our order, searched from the block it was posted at."""
+        start = o.get("postBlock") or int(run("cast", "block-number", "--rpc-url", self.rpc)) - 60_000
+        head = int(run("cast", "block-number", "--rpc-url", self.rpc))
+        for a in range(start, head + 1, LOG_CHUNK):
+            b = min(a + LOG_CHUNK - 1, head)
+            logs = json.loads(run("cast", "logs", "--json", "--from-block", str(a), "--to-block", str(b),
+                                  "--address", self.p["matchingEngine"], ORDER_FILLED, "--rpc-url", self.rpc))
+            for lg in logs:
+                w = [lg["data"][2 + 64 * i: 2 + 64 * (i + 1)] for i in range(5)]
+                if "0x" + w[side] == o["hash"].lower():
+                    o["fillTx"] = lg["transactionHash"]
+                    self.save()
+                    return int(w[2], 16), int(w[3], 16)
+        raise RuntimeError(f"order {o['hash'][:10]} filled but no OrderFilled found since block {start}")
+
     def match(self, side, o, signed):
         """Fresh NAV, SETTLING, primary match of our order, PRE_WINDOW. Returns (assets, shares)."""
         self.publish_nav()
@@ -296,7 +335,12 @@ class Cycle:
         if st == 0:
             if o["expiry"] < time.time() + 300:
                 raise RuntimeError(f"order {o['hash'][:10]} never posted and about to expire: clear it from the state")
-            self.window(PRE_WINDOW)
+            if self.partner_side:
+                self.window(PRE_WINDOW)
+            elif int(self.call(p["matchingEngine"], "engineState()(uint8)")) != PRE_WINDOW:
+                log("INFO", "partner: the matching window is not open for orders; next round")
+                return None, signed
+            o["postBlock"] = int(run("cast", "block-number", "--rpc-url", self.rpc))
             self.send(token, "approve(address,uint256)", p["matchingEngine"], amount, via="treasury")
             self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true", via="treasury")
             st = POSTED
@@ -322,9 +366,10 @@ class Cycle:
             and self.call(self.roles, "target()(address)").lower() == me.lower(),
             "bot enabled on Roles": self.call(self.roles, "isModuleEnabled(address)(bool)", t["bot"]) == "true",
             "Safe threshold >= 2": int(self.call(me, "getThreshold()(uint256)")) >= 2,
-            "matching OPERATOR (partner side)": role(p["matchingEngine"], partner, "OPERATOR_ROLE"),
-            "matching STRATEGIC (partner side)": role(p["matchingEngine"], partner, "STRATEGIC_ROLE"),
-            "oracle OPERATOR (partner side)": role(p["oracle"], partner, "OPERATOR_ROLE"),
+            **({"matching OPERATOR (partner side)": role(p["matchingEngine"], partner, "OPERATOR_ROLE"),
+                "matching STRATEGIC (partner side)": role(p["matchingEngine"], partner, "STRATEGIC_ROLE"),
+                "oracle OPERATOR (partner side)": role(p["oracle"], partner, "OPERATOR_ROLE")}
+               if self.partner_side else {}),
             "AUSD accepted": self.call(p["matchingEngine"], "paymentTokensAccepted(address)(bool)",
                                        p["asset"]) == "true",
             "asset matches": self.call(p["masterVault"], "asset()(address)").lower() == p["asset"].lower(),
@@ -356,7 +401,7 @@ class Cycle:
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
                 return
-            o = {"usdc7": usdc * 10, "usdc": usdc, "ausd": None, "expiry": int(time.time()) + 3600,
+            o = {"usdc7": usdc * 10, "usdc": usdc, "ausd": None, "expiry": int(time.time()) + self.ttl,
                  "salt": "0x" + secrets.token_hex(32), "shares": None, "confirmed": False}
             st["order"] = o
             self.save()
@@ -366,13 +411,20 @@ class Cycle:
         if o["ausd"] is None:
             o["ausd"] = self.swap(self.usdc, p["asset"], o["usdc"], o)
             self.save()
-            o["expiry"] = int(time.time()) + 3600
+            o["expiry"] = int(time.time()) + self.ttl
             log("INFO", f"partner: swapped {o['usdc'] / 1e6:,.6f} USDC for {o['ausd'] / 1e6:,.6f} AUSD")
         status, signed = self.post(BID, o, p["asset"], o["ausd"])
         if status == FILLED and not o.get("shares") and o.get("fillTx"):
             o["shares"] = filled(self.receipt(o["fillTx"]), p["matchingEngine"], o["hash"], BID)[1]
+        elif status == FILLED and not o.get("shares") and not self.partner_side:
+            o["shares"] = self.find_fill(BID, o)[1]
+        if status is None:
+            return
         if status == POSTED:
-            _, o["shares"] = self.match(BID, o, signed)
+            res = self.settle(BID, o, signed)
+            if res is None:
+                return
+            _, o["shares"] = res
             status = FILLED
         self.save()
         if status != FILLED or not o.get("shares"):
@@ -406,7 +458,7 @@ class Cycle:
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
                 return
-            r = {"units": units, "expiry": int(time.time()) + 3600, "salt": "0x" + secrets.token_hex(32),
+            r = {"units": units, "expiry": int(time.time()) + self.ttl, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
             self.save()
@@ -426,7 +478,7 @@ class Cycle:
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
                 return
-            r = {"units": units, "expiry": int(time.time()) + 3600, "salt": "0x" + secrets.token_hex(32),
+            r = {"units": units, "expiry": int(time.time()) + self.ttl, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
             self.save()
@@ -435,10 +487,17 @@ class Cycle:
             return
         if r["ausd"] is None:
             status, signed = self.post(ASK, r, p["masterVault"], r["units"])
+            if status is None:
+                return
             if status == POSTED:
-                r["ausd"], _ = self.match(ASK, r, signed)
+                res = self.settle(ASK, r, signed)
+                if res is None:
+                    return
+                r["ausd"], _ = res
             elif status == FILLED and r.get("fillTx"):
                 r["ausd"] = filled(self.receipt(r["fillTx"]), p["matchingEngine"], r["hash"], ASK)[0]
+            elif status == FILLED and not self.partner_side:
+                r["ausd"] = self.find_fill(ASK, r)[0]
             elif status == FILLED:
                 raise RuntimeError(f"ask {r['hash'][:10]} filled but proceeds unknown: set them in the state")
             self.save()
@@ -502,16 +561,19 @@ def main():
                     help="wind-down: redeem every unit the adapter holds, subscribe nothing")
     a = ap.parse_args()
     d = json.load(open(a.deployment))
-    if d["network"] != "testnet" or not d["partner"].get("dedicatedSet"):
-        log("ALERT", "partner_cycle runs on the testnet dedicated set only")
+    # PARTNER_RPCS (comma-separated, a secret on mainnet: paid providers carry keys in their URLs)
+    if os.environ.get("PARTNER_RPCS"):
+        d["partner"]["rpcs"] = [u.strip() for u in os.environ["PARTNER_RPCS"].split(",") if u.strip()]
+    partner_key = os.environ.get("PARTNER_OPERATOR_KEY")
+    if partner_key and (d["network"] != "testnet" or not d["partner"].get("dedicatedSet")):
+        log("ALERT", "PARTNER_OPERATOR_KEY plays the partner: testnet dedicated set only")
         return 1
     if not d.get("treasury"):
         log("ALERT", "no treasury Safe in the deployment")
         return 1
-    partner_key = os.environ.get("PARTNER_OPERATOR_KEY")
     bot_key = os.environ.get("TREASURY_BOT_KEY")
-    if not partner_key or (not bot_key and not a.dry_run):
-        log("ALERT", "PARTNER_OPERATOR_KEY (partner side) and TREASURY_BOT_KEY (Roles member) are needed")
+    if not bot_key and not a.dry_run:
+        log("ALERT", "TREASURY_BOT_KEY (Roles member) is needed")
         return 1
     st = {}
     if a.state and os.path.exists(a.state):

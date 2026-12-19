@@ -1,0 +1,96 @@
+# Mainnet launch
+
+What is ready, what each party still has to give, and the order of operations. The testnet system runs the same
+code end to end (docs/GOVERNANCE.md, docs/NAV_PROTECTION.md); this file only lists what changes on mainnet.
+
+## Ready, checked on-chain (2026-12-19)
+
+| What | Where | Value |
+|---|---|---|
+| USDC (Stellar) | Circle's SAC | `CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75` (issuer `GA5ZSEJY…KZVN`) |
+| CCTP TokenMessengerMinter (Stellar, domain 27) | Circle | `CAE2G5Z77UP7GYPYGFOWFGW7C7J6I4YP2AFGSADRKQY62SYUFLPNFTXL` |
+| CCTP MessageTransmitter (Stellar) | Circle | `CACMENFFJPJMSDAJQLX4R7K3SFZIW2LJSE3R2UMLGSWHFHS353FVXAZV` |
+| CETES (Stellar) | Etherfuse, issuer home domain etherfuse.com | `CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV` |
+| USDC (Ethereum) | Circle | `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48` |
+| CCTP TokenMessengerV2 (Ethereum) | Circle | `0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d` (transmitter `0x81D40F21…4B64`) |
+| AUSD (Ethereum) | Agora, the fund's payment token | `0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a` |
+| AUSD/USDC pool | the partner's, Uniswap V3 fee 100 (0.01%) | `0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d` |
+| SwapRouter02 | Uniswap | `0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45` |
+| Safe v1.4.1 (L1 singleton), proxy factory, fallback handler, Zodiac module factory, Roles v2 mastercopy | Safe, Gnosis Guild | `evm/script/MainnetAddresses.sol` |
+
+The code paths for mainnet:
+
+- `scripts/deploy-testnet.sh` with `NET=mainnet I_MEAN_MAINNET=yes`: refuses without explicit roles, a guardian, the
+  partner section, the Safe as CCTP recipient and Circle's USDC; marks the Etherfuse feed trusted.
+- `evm/script/{DeployTreasury,UpdatePolicy,SetBurnTarget}.s.sol` on chain 1: the Safe is deployed with the
+  hardware-wallet owners; policy and burn-target changes are written to `evm/safe-tx/*.json` for the owners to import
+  in the Safe Transaction Builder (no owner key ever touches a script). Launch policy: 50,000 a day of swaps, burns
+  and orders, 10 bps loss per swap, CCTP fee up to 3 bps.
+- `scripts/partner_cycle.py` without `PARTNER_OPERATOR_KEY`: posts Agama's orders at NAV and waits for the partner's
+  window, finds the fill in the engine's logs, books it on Stellar. Orders live 8 days.
+- `scripts/cctp_relay.py`: Circle Iris and the Ethereum MessageTransmitterV2 for mainnet are built in.
+- `scripts/keeper.py`: refuses a non-chain-1 partner on mainnet; never `--allow-stale-nav` (run.sh adds it on
+  testnet only); relays the Etherfuse CETES price (median of Etherfuse's FX providers, trusted feed).
+- `deploy/fly/{fly,watch}.mainnet.toml`: apps `agama-keeper-mainnet` (fra) and `agama-guardian-mainnet` (lhr),
+  `DEP=deployments/mainnet.json`.
+- `PARTNER_RPCS` (keeper, relay, cycle) and `WATCH_RPCS` (watchdog) as Fly secrets: paid providers carry keys in
+  their URLs and never go in the repository.
+
+## Needed from the partner
+
+1. The production address book: Master Vault, matching engine, oracle, registry, KYC (into
+   `deployments/mainnet.json`, `partner`).
+2. KYC of the treasury Safe's address (orders are posted by the Safe) and AUSD accepted as payment.
+3. Their matching window and NAV calendar (the cycle waits for it; orders live 8 days).
+4. Their fee on subscriptions and redemptions, to size the adapter's `max_slippage_bps` and loss budget.
+
+## Needed from the team
+
+1. Three hardware wallets for the Stellar owner multisig (2 of 3) and three for the Safe (2 of 3), held by
+   different people; the bot, guardian, reporter, keeper, curator and operator keys are new hot keys, never testnet
+   ones.
+2. Paid Ethereum RPC accounts: at least three providers for the keeper (`PARTNER_RPCS`, `minRpcs` 3) and two or
+   three *other* companies for the watchdog (`WATCH_RPCS`), so one provider cannot feed both a wrong NAV.
+3. A Stellar RPC for mainnet in stellar-cli (`stellar network add mainnet --rpc-url …`; the public ones answer:
+   mainnet.sorobanrpc.com, rpc.lightsail.network).
+4. XLM for the Stellar accounts (deployer, multisig, reporter, keeper, guardian, curator, operator) and ETH for the
+   relayer and the bot; the seed deposit (100 USDC, never redeemed).
+5. Decisions:
+   - curator and operator keys on the mainnet keeper (automatic sweep and booking, bounded by the reserve floor,
+     caps, slippage and loss budget) or a person doing those steps;
+   - whether to create an agUSD/USDC Soroswap pool at launch;
+   - the Telegram chat and two new healthchecks.io checks for the mainnet apps.
+
+## Order of operations
+
+1. **Treasury.** `OWNERS=<3 hardware wallets> THRESHOLD=2 BOT=<bot> forge script script/DeployTreasury.s.sol
+   --rpc-url $MAINNET_RPC --broadcast --private-key <a deployer that only pays gas>`. Copy safe, roles, conditions
+   into `deployments/mainnet.json`. Burns stay closed (adapter 0).
+2. **Partner.** The partner KYCs the Safe.
+3. **Stellar.** Create and fund the role accounts and the multisig account (`scripts/stellar_ms.py setup`), then
+   `NET=mainnet I_MEAN_MAINNET=yes SOURCE=<deployer> USDC=CCW67… CURATOR=… OPERATOR=… REPORTER=… GUARDIAN=…
+   BOND=CAL6ER2… BOND_OPERATOR=… CCTP_MESSENGER=CAE2G5… CCTP_DOMAIN=0 CCTP_RECIPIENT=<Safe>
+   CCTP_TRANSMITTER=CACMENF… PARTNER_JSON="$(jq .partner deployments/mainnet.json)" OUT=deployments/mainnet.json
+   ./scripts/deploy-testnet.sh`. The guardian becomes the oracle's confirmer.
+4. **Open the feed and seed.** Owner `force_price` on FSHARE at `convertToAssets(1e6) × 10` read from three
+   providers; deployer deposits 100 USDC (never redeemed).
+5. **Hand over.** Every contract to the multisig (`transfer_ownership`, the multisig accepts); check `get_owner`.
+6. **Burn target.** `treasury.adapter32` = the new adapter; `forge script script/SetBurnTarget.s.sol --rpc-url
+   $MAINNET_RPC` writes `evm/safe-tx/set-burn-target.json`; two owners sign it in the Safe interface.
+7. **Machines.** `fly apps create agama-keeper-mainnet` and `agama-guardian-mainnet`, volume
+   `keeper_state_mainnet`, secrets (`AGV_*_TOML`, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
+   `ALERT_TELEGRAM_*`, `HEALTHCHECK_URL`), deploy both, watch the first rounds: reconcile ok, NAV check ok, price
+   pushed, watchdog alive.
+8. **First money.** A small deposit by the team, swept (curator `allocate`, operator `dispatch`: 1,000 USDC minimum
+   per CCTP transfer), bought at the partner's next window, booked; then a queued exit the other way. Reconcile
+   Safe = adapter after each leg.
+9. **Open.** App pointed at `deployments/mainnet.json`, Etherfuse at 0% (the multisig raises it later).
+
+## Go / no-go
+
+- [ ] `cargo test`, clippy, fmt, `forge test` green on the tagged commit; Certora rules rerun on it.
+- [ ] Testnet drill on the same commit: e2e 100%, a NAV rise confirmed by the watchdog, a freeze and an owner resume.
+- [ ] Every address in `deployments/mainnet.json` checked on-chain by a second person.
+- [ ] The multisigs: a 2-of-3 signature tried on a harmless call before money goes in.
+- [ ] Alerts reach the Telegram chat; healthchecks fire when a machine is stopped.
+- [ ] External audit findings closed (Audit Bank).

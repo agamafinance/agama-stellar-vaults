@@ -1,0 +1,22 @@
+# Agama MAINNET guardian watchdog: same image as the keeper, another app, another region, only the guardian key.
+#   fly deploy . --config deploy/fly/watch.mainnet.toml --dockerfile deploy/fly/Dockerfile --ha=false
+app = "agama-guardian-mainnet"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[experimental]
+  cmd = ["/app/watch.sh"]
+
+[env]
+  DEP = "deployments/mainnet.json"
+  INTERVAL = "300"
+  # WATCH_RPCS is a Fly secret on mainnet: paid providers (keys in the URLs), other companies than the
+  # keeper's (deployments/mainnet.json partner.rpcs). docs/MAINNET.md.
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

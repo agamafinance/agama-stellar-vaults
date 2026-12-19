@@ -6,7 +6,7 @@ solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 10_000
-fs_permissions = [{ access = "read", path = "../deployments" }]
+fs_permissions = [{ access = "read", path = "../deployments" }, { access = "write", path = "./safe-tx" }]
 
 [rpc_endpoints]
 sepolia = "${SEPOLIA_RPC_URL}"

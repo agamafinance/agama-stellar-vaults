@@ -85,6 +85,7 @@ fn defaults() {
             max_source_age: DEFAULT_MAX_SOURCE_AGE,
             min_interval: DEFAULT_MIN_INTERVAL,
             floor_secs: DEFAULT_FLOOR_SECS,
+            confirm: true
         }
     );
     assert_eq!(s.c.confirmer(), Some(s.conf.clone()));
@@ -257,21 +258,25 @@ fn guard_bounds_and_owner_only() {
             max_source_age: 0,
             min_interval: 0,
             floor_secs: 0,
+            confirm: true,
         },
         Guard {
             max_source_age: crate::MAX_SOURCE_AGE + 1,
             min_interval: 0,
             floor_secs: 0,
+            confirm: true,
         },
         Guard {
             max_source_age: 60,
             min_interval: crate::MAX_MIN_INTERVAL + 1,
             floor_secs: 0,
+            confirm: true,
         },
         Guard {
             max_source_age: 60,
             min_interval: 0,
             floor_secs: crate::MAX_FLOOR_SECS + 1,
+            confirm: true,
         },
     ];
     for g in bad.iter() {
@@ -289,7 +294,8 @@ fn guard_bounds_and_owner_only() {
             &Guard {
                 max_source_age: 60,
                 min_interval: 0,
-                floor_secs: 0
+                floor_secs: 0,
+                confirm: true
             }
         )
         .is_err());
@@ -312,4 +318,97 @@ fn a_halted_feed_takes_no_proposal_and_no_confirmation() {
     assert!(EntryPriceClient::new(&s.e, &s.c.address)
         .entry_price(&fshare())
         .is_none());
+}
+
+fn trusted(s: &S) {
+    s.c.set_guard(
+        &fshare(),
+        &Guard {
+            max_source_age: DEFAULT_MAX_SOURCE_AGE,
+            min_interval: DEFAULT_MIN_INTERVAL,
+            floor_secs: DEFAULT_FLOOR_SECS,
+            confirm: false,
+        },
+    );
+}
+
+#[test]
+fn a_trusted_feed_applies_rises_and_falls_at_once() {
+    let s = setup();
+    trusted(&s);
+    let up = ONE * 1_002 / 1_000;
+    s.c.set_price(&s.rep, &fshare(), &up, &(T0 - 5));
+    assert_eq!(s.raw(), up);
+    assert_eq!(s.entry(), up);
+    assert!(s.c.pending_price(&fshare()).is_none());
+    s.at(T0 + DEFAULT_MIN_INTERVAL);
+    let down = ONE * 999 / 1_000;
+    s.c.set_price(&s.rep, &fshare(), &down, &(T0 + 100));
+    assert_eq!(s.raw(), down);
+    assert_eq!(s.entry(), down); // no floor: deposits read the fall too
+    assert!(s.c.entry_floor(&fshare()).is_none());
+}
+
+#[test]
+fn a_trusted_feed_keeps_the_bound_and_the_source_rules() {
+    let s = setup();
+    trusted(&s);
+    // +5% against a 2% bound still halts
+    s.c.set_price(&s.rep, &fshare(), &(ONE * 105 / 100), &(T0 - 5));
+    assert!(s.c.is_halted(&fshare()));
+    let s = setup();
+    trusted(&s);
+    assert_eq!(
+        s.c.try_set_price(&s.rep, &fshare(), &ONE, &(T0 + 1)).err(),
+        Some(err(OracleError::FutureTimestamp))
+    );
+    s.c.set_price(&s.rep, &fshare(), &ONE, &(T0 - 5));
+    assert_eq!(
+        s.c.try_set_price(&s.rep, &fshare(), &ONE, &(T0 - 1)).err(),
+        Some(err(OracleError::TooSoon))
+    );
+}
+
+#[test]
+fn trusting_a_feed_clears_what_waited_for_the_confirmer() {
+    let s = setup();
+    s.c.set_price(&s.rep, &fshare(), &(ONE * 995 / 1_000), &(T0 - 5));
+    s.at(T0 + DEFAULT_MIN_INTERVAL);
+    s.c.set_price(&s.rep, &fshare(), &ONE, &(T0 + 100));
+    assert!(s.c.pending_price(&fshare()).is_some());
+    assert!(s.c.entry_floor(&fshare()).is_some());
+    trusted(&s);
+    assert!(s.c.pending_price(&fshare()).is_none());
+    assert!(s.c.entry_floor(&fshare()).is_none());
+    assert_eq!(s.entry(), ONE * 995 / 1_000);
+}
+
+#[test]
+fn feeds_are_guarded_independently() {
+    let s = setup();
+    let bond = Asset::Other(symbol_short!("BOND"));
+    s.c.add_feed(&bond, &200, &0);
+    s.c.force_price(&bond, &ONE, &(T0 - 10));
+    s.c.set_guard(
+        &bond,
+        &Guard {
+            max_source_age: DEFAULT_MAX_SOURCE_AGE,
+            min_interval: DEFAULT_MIN_INTERVAL,
+            floor_secs: DEFAULT_FLOOR_SECS,
+            confirm: false,
+        },
+    );
+    let up = ONE * 1_001 / 1_000;
+    s.c.set_price(&s.rep, &bond, &up, &(T0 - 5));
+    s.c.set_price(&s.rep, &fshare(), &up, &(T0 - 5));
+    // the bond is trusted, the fund share still waits
+    assert_eq!(
+        Sep40OracleClient::new(&s.e, &s.c.address)
+            .lastprice(&bond)
+            .unwrap()
+            .price,
+        up
+    );
+    assert_eq!(s.raw(), ONE);
+    assert!(s.c.pending_price(&fshare()).is_some());
 }

@@ -68,8 +68,9 @@ Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter ne
 **The Etherfuse cap stays at 0% for now.** The adapter has the private-credit protections (loss budget on every fill,
 no dispatch while paused or while the queue waits, `recognise_bonds` only while paused), its own operator key and a
 300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
-`set_max_transit`, 0 by default. What is missing before a cap above 0: a keeper relay for the bond price (a stale
-price stops the whole vault once the adapter holds bonds). Opening it, by the multisig: `force_price` on the bond feed,
+`set_max_transit`, 0 by default. Its price is trusted (no confirmer, docs/NAV_PROTECTION.md): the keeper relays
+Etherfuse's own price (`bond_relay`) once the feed is open, bounded and refused when stale; a stale bond price stops
+the whole vault once the adapter holds bonds. Opening it, by the multisig: `force_price` on the bond feed,
 `set_max_transit`, then `set_adapter_cap`.
 
 ## Price bound

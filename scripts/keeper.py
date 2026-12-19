@@ -99,6 +99,12 @@ NAV_FREEZE_BPS = 50    # either way: freeze at once (a rise past 30 bps cannot e
 NAV_GAP_SECS = 45 * 60  # how long a gap may last (two keeper rounds of 15 min plus margin)
 NAV_JUMP_BPS = 50      # the fund's own NAV moving this much between two reads: alert (bad source?)
 TTL_LEDGERS = 1_036_800  # 60 days
+# Etherfuse bond price (bond_relay): Etherfuse's public lookup, one price per FX provider. The bond feed is
+# trusted (oracle guard `confirm: false`): no confirmer, but still bounded by the window and refused when stale.
+ETHERFUSE_COST = "https://api.etherfuse.com/lookup/tokens/cost/{symbol}"
+BOND_SOURCES_MIN = 2      # FX providers that must agree
+BOND_SPREAD_BPS = 50      # each kept source within this of the median
+BOND_SOURCE_MAX_AGE = 1800  # newest provider update older than this: not pushed
 # the SEP-40 feed of the fund share, set from the deployment's partner.feedSymbol
 FSHARE = '{"Other":"FSHARE"}'
 EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -169,6 +175,9 @@ class Disagreement(Exception):
 class Keeper:
     def __init__(self, a):
         d = json.load(open(a.deployment))
+        if os.environ.get("PARTNER_RPCS") and not a.rpcs:
+            # a secret on mainnet: paid providers carry keys in their URLs
+            d["partner"]["rpcs"] = [u.strip() for u in os.environ["PARTNER_RPCS"].split(",") if u.strip()]
         if a.rpcs:  # the watchdog's own providers (mainnet: other keys, other companies than the keeper's)
             d["partner"]["rpcs"] = [u.strip() for u in a.rpcs.split(",") if u.strip()]
         self.log = Alerts(a.webhook, os.path.basename(a.deployment))
@@ -177,6 +186,7 @@ class Keeper:
         FSHARE = json.dumps({"Other": d["partner"].get("feedSymbol", "FSHARE")}, separators=(",", ":"))
         self.net = d["network"]
         self.c = d["contracts"]
+        self.d = d
         self.dry = a.dry_run
         self.watch = a.watch
         self.silent_after = a.silent_after
@@ -478,6 +488,76 @@ class Keeper:
             return
         n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20))
         self.log("INFO", f"queue: processed {n} requests")
+
+    def bond_relay(self):
+        """Relays the Etherfuse bond price (USD per token) to the bond feed. Etherfuse is trusted on its own price
+        (docs/NAV_PROTECTION.md): the median of its FX providers, pushed when it moves 1 bp or the refresh is due.
+        Skipped while the feed is not opened by the owner (the adapter holds nothing)."""
+        bond = self.d.get("bond")
+        if not bond:
+            return
+        feed = json.dumps({"Stellar": bond})
+        oracle = self.c["oracle"]
+        last = self.view(oracle, "lastprice", "--asset", feed)
+        if not last:
+            self.log("INFO", "bond: feed not opened (force_price by the owner before any capital)")
+            return
+        if self.view(oracle, "is_halted", "--asset", feed):
+            self.log("ALERT", "bond: feed halted, the vault is frozen; owner must reprice it")
+            return
+        symbol = self.d.get("bondSymbol", "CETES")
+        try:
+            req = urllib.request.Request(ETHERFUSE_COST.format(symbol=symbol), headers={"User-Agent": "agama-keeper"})
+            data = json.load(urllib.request.urlopen(req, timeout=15))
+        except Exception as e:
+            self.log("WARN", f"bond: Etherfuse lookup failed ({str(e)[:120]}); next round")
+            return
+        now = int(time.time())
+        srcs = [(float(v["token_cost_in_usd"]), int(v["updated_at"])) for v in (data.get("sources") or {}).values()
+                if float(v.get("token_cost_in_usd") or 0) > 0]
+        if not srcs:
+            self.log("WARN", "bond: Etherfuse returned no source price")
+            return
+        prices = sorted(p for p, _ in srcs)
+        mid = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
+        kept = [(p, t) for p, t in srcs if abs(p - mid) * BPS <= BOND_SPREAD_BPS * mid]
+        if len(kept) < BOND_SOURCES_MIN:
+            self.log("ALERT", f"bond: {len(kept)}/{len(srcs)} Etherfuse sources within {BOND_SPREAD_BPS} bps of the "
+                              f"median {mid}: not pushed")
+            return
+        newest = max(t for _, t in kept)
+        if now - newest > BOND_SOURCE_MAX_AGE:
+            self.log("ALERT", f"bond: newest Etherfuse source is {(now - newest) // 60} min old: not pushed")
+            return
+        price = round(mid * ONE)
+        ts = min(newest, now - 5)
+        lp, lt = int(last["price"]), int(last["timestamp"])
+        if ts <= lt:
+            self.log("INFO", f"bond: source time {ts} not after the last price's; nothing to push")
+            return
+        moved = abs(price - lp) * BPS >= lp
+        if not moved and now - lt < self.refresh:
+            self.log("INFO", f"bond: {price / ONE:.7f} vs on-chain {lp / ONE:.7f} (< 1 bp); nothing to push")
+            return
+        if self.dry:
+            self.log("INFO", f"bond: DRY-RUN would push {price / ONE:.7f} @ {ts}")
+            return
+        try:
+            self.call(self.reporter_key, oracle, "set_price", "--reporter", self.reporter, "--asset", feed,
+                      "--price", price, "--timestamp", ts)
+        except Exception as err:
+            if "#4016" in str(err):
+                self.log("INFO", "bond: last push too recent for the oracle's min_interval; next round")
+                return
+            raise
+        if self.view(oracle, "is_halted", "--asset", feed):
+            self.log("ALERT", f"bond: {price / ONE:.7f} moved past the bound; feed halted, vault frozen")
+            return
+        if self.view(oracle, "pending_price", "--asset", feed):
+            self.log("ALERT", "bond: the rise waits for a confirmer: the bond feed should be trusted "
+                              "(set_guard confirm false)")
+            return
+        self.log("INFO", f"bond: pushed {price / ONE:.7f} @ {ts} ({len(kept)} Etherfuse sources)")
 
     def unwind(self):
         """Exits first: while the queue waits, the curator brings the adapter's
@@ -840,7 +920,7 @@ class Keeper:
     def round(self):
         self.s["round"] += 1
         steps = (self.reconcile, self.price_check, self.liveness) if self.watch else (
-            self.reconcile, self.partner, self.unwind, self.queue, self.sweep, self.health, self.ttl)
+            self.reconcile, self.partner, self.bond_relay, self.unwind, self.queue, self.sweep, self.health, self.ttl)
         for step in steps:
             try:
                 step()

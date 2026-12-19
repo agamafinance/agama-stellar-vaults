@@ -1,0 +1,23 @@
+# Agama MAINNET keeper. Deploy from the repository root:
+#   fly deploy . --config deploy/fly/fly.mainnet.toml --dockerfile deploy/fly/Dockerfile
+app = "agama-keeper-mainnet"
+primary_region = "fra"
+# run.sh finishes the step in progress on SIGTERM (an Ethereum receipt, a Circle attestation): give it time
+kill_signal = "SIGTERM"
+kill_timeout = 300
+
+[env]
+  DEP = "deployments/mainnet.json"
+  INTERVAL = "900"
+  DATA = "/data"
+
+[mounts]
+  source = "keeper_state_mainnet"
+  destination = "/data"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

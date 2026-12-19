@@ -30,9 +30,23 @@
 # found again instead of deployed twice.
 set -euo pipefail
 
-NET=testnet
+NET=${NET:-testnet}
 : "${SOURCE:?set SOURCE to a stellar keys alias}"
-: "${USDC:?set USDC to the testnet USDC contract id}"
+: "${USDC:?set USDC to the USDC contract id}"
+if [ "$NET" = mainnet ]; then
+  # docs/MAINNET.md: the deployer hands ownership to the multisig right after; every role is its own
+  # account, the guardian (also the oracle's confirmer) included, and the partner section is explicit.
+  [ "${I_MEAN_MAINNET:-}" = yes ] || { echo "mainnet: set I_MEAN_MAINNET=yes" >&2; exit 1; }
+  : "${OUT:?mainnet: set OUT (deployments/mainnet.json)}"
+  : "${CURATOR:?mainnet: set CURATOR}" "${OPERATOR:?mainnet: set OPERATOR}" "${REPORTER:?mainnet: set REPORTER}"
+  : "${GUARDIAN:?mainnet: set GUARDIAN}" "${PARTNER_JSON:?mainnet: set PARTNER_JSON}"
+  : "${CCTP_RECIPIENT:?mainnet: set CCTP_RECIPIENT (the treasury Safe)}"
+  [ "$USDC" = CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75 ] \
+    || { echo "mainnet: USDC is not Circle's USDC contract" >&2; exit 1; }
+  echo "$PARTNER_JSON" | jq -e '.evmChainId == 1' >/dev/null || { echo "mainnet: partner.evmChainId must be 1" >&2; exit 1; }
+elif [ "$NET" != testnet ]; then
+  echo "NET must be testnet or mainnet" >&2; exit 1
+fi
 ME=$(stellar keys address "$SOURCE")
 CURATOR=${CURATOR:-$ME}
 OPERATOR=${OPERATOR:-$ME}
@@ -107,8 +121,8 @@ save() { # $1 = partial | complete
     --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson partner "$PARTNER_JSON" \
     --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$PARTNER" \
     --arg bonds "$BONDS" --arg bond "$BOND" --arg guardian "$GUARDIAN" --argjson res "$ORACLE_RESOLUTION" \
-    --arg bop "$BOND_OPERATOR" --arg status "$1" --arg seed "$SEED" '
-    {network: "testnet", usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
+    --arg bop "$BOND_OPERATOR" --arg status "$1" --arg seed "$SEED" --arg net "$NET" '
+    {network: $net, usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
      guardian: (if $guardian == "" then null else $guardian end), oracleResolution: $res,
      bond: (if $bond == "" then null else $bond end),
      bondOperator: (if $bond == "" then null else $bop end),
@@ -118,6 +132,10 @@ save() { # $1 = partial | complete
                  | with_entries(select(.value != ""))),
      partner: $partner}
     + (if $status == "partial" then {deployStatus: "partial", deploySeed: $seed} else {} end)' > "$OUT.tmp"
+  # keep what else the file holds (mainnet: treasury, bondSymbol, the bridge's transmitter): this script's keys win
+  if [ -f "$OUT" ]; then
+    jq -s '(.[0] | del(.deployStatus, .deploySeed)) * .[1]' "$OUT" "$OUT.tmp" > "$OUT.merged" && mv "$OUT.merged" "$OUT.tmp"
+  fi
   mv "$OUT.tmp" "$OUT"
 }
 
@@ -197,6 +215,11 @@ if [ -n "$BOND" ]; then
   BOND_FEED="{\"Stellar\":\"$BOND\"}"
   step "view $ORACLE feed_config --asset '$BOND_FEED'" \
     invoke "$ORACLE" add_feed --asset "$BOND_FEED" --max_deviation_bps "$BOND_MAX_DEV_BPS" --unlock_secs 0
+  # Etherfuse is trusted on its own price (docs/NAV_PROTECTION.md): no confirmer on this feed, moves apply at
+  # once, still bounded by the window and refused when the source is stale. The fund share feed keeps confirm.
+  step "[ \"\$(view $ORACLE guard --asset '$BOND_FEED' | jq -r .confirm)\" = false ]" \
+    invoke "$ORACLE" set_guard --asset "$BOND_FEED" \
+    --guard '{"max_source_age":3600,"min_interval":300,"floor_secs":604800,"confirm":false}'
   deploy BONDS agama_etherfuse_adapter --owner "$ME" --config "{
     \"engine\":\"$ENGINE\",\"asset\":\"$USDC\",\"bond\":\"$BOND\",\"operator\":\"$BOND_OPERATOR\",
     \"oracle\":\"$ORACLE\",\"feed\":$BOND_FEED,\"max_age\":$((3*DAY)),\"max_slippage_bps\":100}"

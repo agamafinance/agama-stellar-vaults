@@ -134,6 +134,12 @@ pub struct Guard {
     pub min_interval: u64,
     /// How long the entry floor outlives a fall nobody confirmed, in seconds.
     pub floor_secs: u64,
+    /// Whether the reporter's moves wait for the confirmer (rises) and hold
+    /// deposits at the old price (falls). `true` by default; `false` for a
+    /// feed the owner trusts as it comes (an issuer's own price on Stellar,
+    /// docs/NAV_PROTECTION.md): its moves apply at once to both sides, still
+    /// bounded by the window and released over `unlock_secs`.
+    pub confirm: bool,
 }
 
 /// The price before a fall, held for deposits until the fall is confirmed.
@@ -298,6 +304,7 @@ pub struct GuardSet {
     pub max_source_age: u64,
     pub min_interval: u64,
     pub floor_secs: u64,
+    pub confirm: bool,
 }
 
 #[contractevent]
@@ -548,6 +555,7 @@ fn guard(e: &Env, asset: &Asset) -> Guard {
             max_source_age: DEFAULT_MAX_SOURCE_AGE,
             min_interval: DEFAULT_MIN_INTERVAL,
             floor_secs: DEFAULT_FLOOR_SECS,
+            confirm: true,
         })
 }
 
@@ -650,7 +658,7 @@ fn write(e: &Env, asset: &Asset, price: i128, timestamp: u64, forced: bool) {
         p.remove(&DataKey::Pending(asset.clone()));
         p.remove(&DataKey::Floor(asset.clone()));
     } else if let Some(prev) = &previous {
-        if price < prev.price {
+        if price < prev.price && guard(e, asset).confirm {
             // Exits read the fall at once; deposits keep the price before it
             // (the highest one still in force) until the fall is confirmed.
             let held = floor(e, asset).map_or(prev.price, |f| f.price.max(prev.price));
@@ -871,7 +879,7 @@ impl AgamaOracle {
             panic_with_error!(e, OracleError::TooSoon);
         }
         put(e, &push_key, &now);
-        if price > prev.price {
+        if price > prev.price && guard(e, &asset).confirm {
             put(
                 e,
                 &DataKey::Pending(asset.clone()),
@@ -954,12 +962,19 @@ impl AgamaOracle {
             panic_with_error!(e, OracleError::InvalidGuard);
         }
         put(e, &DataKey::Guard(asset.clone()), &guard);
+        if !guard.confirm {
+            // a trusted feed has nothing to confirm: no rise waits, no floor holds
+            let p = e.storage().persistent();
+            p.remove(&DataKey::Pending(asset.clone()));
+            p.remove(&DataKey::Floor(asset.clone()));
+        }
         bump(e);
         GuardSet {
             asset,
             max_source_age: guard.max_source_age,
             min_interval: guard.min_interval,
             floor_secs: guard.floor_secs,
+            confirm: guard.confirm,
         }
         .publish(e);
     }

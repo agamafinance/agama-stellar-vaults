@@ -119,7 +119,7 @@ hard ceilings: caps ≤ 100%, fee ≤ 1%.
 
 | Contract | Added |
 |---|---|
-| oracle | `set_confirmer`, `confirmer`, `confirm_price`, `set_guard`, `guard`, `pending_price`, `entry_floor`, `entry_price` (trait `EntryPrice`); errors 4015 `StaleSource`, 4016 `TooSoon`, 4017 `NotConfirmer`, 4018 `NothingToConfirm`, 4019 `InvalidGuard`; events `PriceProposed`, `FallAccepted`, `GuardSet`, `ConfirmerSet` |
+| oracle | `set_confirmer`, `confirmer`, `confirm_price`, `set_guard` (with `confirm` per feed), `guard`, `pending_price`, `entry_floor`, `entry_price` (trait `EntryPrice`); errors 4015 `StaleSource`, 4016 `TooSoon`, 4017 `NotConfirmer`, 4018 `NothingToConfirm`, 4019 `InvalidGuard`; events `PriceProposed`, `FallAccepted`, `GuardSet`, `ConfirmerSet` |
 | adapters, engine | `value_for(side, max_age)` (`Side::Entry`/`Side::Exit`) |
 | vault | `set_limits`, `limits`, `instant_left`; error 3014 `InvalidLimits`; event `LimitsSet` |
 
@@ -146,12 +146,24 @@ Suggested values, to recalibrate on the partner fund's NAV history (weekly steps
 | `global_bps` / `user_bps` / `fee_bps` | vault | 100 / 25 / 5 |
 | watchdog thresholds | `keeper.py` | 2 / 25 / 50 bps, 45 min |
 
-## Not covered yet
+## Trusted feeds (Etherfuse)
 
-- The Etherfuse bond feed: its price accrues daily, so every push is a rise and needs the confirmer. The watchdog
-  confirms only the fund share feed today; confirming the bond feed (against Etherfuse's own price) comes before the
-  owner raises that adapter's cap above 0.
-- Certora rules on the vault were written before the fee and the budgets; rerun the prover before mainnet.
+The confirmer protects the fund share, whose price is relayed from another chain by Agama's own reporter. An
+issuer's price on Stellar is another case: Etherfuse publishes its Stablebond prices itself (REST lookup, one price
+per FX provider, and RedStone push feeds), and the team trusts it. A feed's guard has `confirm` (true by default):
+
+- `confirm: true` (FSHARE): rises wait for the confirmer, falls hold deposits at the old price;
+- `confirm: false` (the CETES feed, set by `deploy-testnet.sh`): rises and falls apply at once to both sides.
+
+Both keep the rest: the window bound (300 bps for the bond, which moves with the peso) and the halt past it, the
+source-age and interval rules, the freshness gates of the vault. Turning a feed trusted clears what waited for the
+confirmer. The keeper's `bond_relay` pushes the median of Etherfuse's FX providers (at least two within 50 bps of it,
+the newest under 30 minutes old), at a 1 bp move or the hourly refresh. Etherfuse stays at 0% of the capital until
+the multisig decides otherwise.
+
+## Open
+
+- Certora: the vault rules were rerun on this code (SECURITY.md, sixteenth pass).
 
 ## What not to do
 

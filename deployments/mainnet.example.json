@@ -1,0 +1,52 @@
+{
+  "_comment": "Template for deployments/mainnet.json (docs/MAINNET.md). Every TODO comes from the partner or the team; every other value was checked on-chain on 2026-12-19. deploy-testnet.sh (NET=mainnet) writes network, owner, roles and contracts; DeployTreasury writes nothing: copy its output into treasury.",
+  "network": "mainnet",
+  "usdc": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+  "usdcIssuer": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+  "bond": "CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV",
+  "bondSymbol": "CETES",
+  "partnerBridge": {
+    "cctpTokenMessenger": "CAE2G5Z77UP7GYPYGFOWFGW7C7J6I4YP2AFGSADRKQY62SYUFLPNFTXL",
+    "messageTransmitter": "CACMENFFJPJMSDAJQLX4R7K3SFZIW2LJSE3R2UMLGSWHFHS353FVXAZV",
+    "domain": 0,
+    "recipient": "TODO: treasury Safe address (DeployTreasury output)",
+    "minFinality": 2000,
+    "maxFeeBps": 0
+  },
+  "partner": {
+    "evmChainId": 1,
+    "rpcs": ["TODO: public or keyless fallbacks only; paid providers go in the PARTNER_RPCS secret"],
+    "minRpcs": 3,
+    "confirmations": 12,
+    "masterVault": "TODO: partner production Master Vault",
+    "oracle": "TODO: partner production oracle",
+    "feedSymbol": "FSHARE",
+    "matchingEngine": "TODO: partner production matching engine",
+    "registry": "TODO: partner production registry",
+    "kyc": "TODO: partner production KYC contract",
+    "asset": "0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a",
+    "swap": {
+      "pool": "0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d",
+      "router": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+      "fee": 100
+    }
+  },
+  "treasury": {
+    "safe": "TODO",
+    "owners": ["TODO hardware wallet 1", "TODO hardware wallet 2", "TODO hardware wallet 3"],
+    "threshold": 2,
+    "roles": "TODO",
+    "roleKey": "0x6167616d612d6379636c65000000000000000000000000000000000000000000",
+    "bot": "TODO: the cycle bot (holds nothing, acts through Roles)",
+    "swapCondition": "TODO",
+    "burnCondition": "TODO",
+    "policy": {
+      "swapMaxLossBps": 10,
+      "burnMaxFeeBps": 3,
+      "swapPerDay": 50000000000,
+      "burnPerDay": 50000000000,
+      "orderPerDay": 50000000000,
+      "approveMax": 50000000000
+    }
+  }
+}
