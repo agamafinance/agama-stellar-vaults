@@ -540,7 +540,10 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 1. Deploy and wire vault, engine, oracle and adapter as `scripts/deploy-testnet.sh` does (with the production
    network, multisig owner and dedicated role accounts): `set_reporter`, `add_feed` (30 bps, 604800 s; oracle `resolution` 172800),
    adapter config (`max_age` 1209600, `max_slippage_bps` 100), `set_bridge`, `set_transmitter`, `set_engine`,
-   `set_cancel_delay`, `register_adapter`, `set_reserve_floor`.
+   `set_cancel_delay`, `register_adapter`, `set_reserve_floor`, `set_guardian` on vault, engine and oracle, and
+   the oracle's `set_confirmer` (the guardian watchdog's address: without a confirmer no rise ever applies). The
+   oracle guard and the vault limits start at their defaults (docs/NAV_PROTECTION.md); `set_guard` / `set_limits`
+   only to change them.
 2. Owner opens the feed: `force_price` at `convertToAssets(1e6)` × 10 (a reporter cannot open a feed, `NoAnchor`
    4008).
 3. Owner seeds the vault with a first deposit that is never redeemed.
