@@ -80,6 +80,9 @@ def main():
     ap.add_argument("--lookback", type=int, default=50, help="operator transactions to scan")
     a = ap.parse_args()
     d = json.load(open(a.deployment))
+    # PARTNER_RPCS (comma-separated, a secret on mainnet: paid providers carry keys in their URLs)
+    if os.environ.get("PARTNER_RPCS"):
+        d["partner"]["rpcs"] = [u.strip() for u in os.environ["PARTNER_RPCS"].split(",") if u.strip()]
     net = d["network"]
     rpc = d["partner"]["rpcs"][0]
     recipient = d["partnerBridge"]["recipient"].lower()
