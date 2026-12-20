@@ -54,9 +54,15 @@ def log(level, msg):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
 
 
+# Zodiac Roles v2 Status
 ROLES_STATUS = {1: "delegatecall not allowed", 2: "target not allowed", 3: "function not allowed",
-                5: "no Or branch matched", 7: "parameter not allowed", 16: "custom condition refused",
-                17: "allowance exceeded"}
+                4: "sending ETH not allowed", 5: "no Or branch matched", 6: "a Nor branch matched",
+                7: "parameter not allowed", 8: "amount under the policy's minimum",
+                9: "amount above the policy's maximum", 10: "parameter not a match",
+                11: "not every array element passes", 12: "no array element passes",
+                13: "parameter not a subset of allowed", 14: "bitmask overflow", 15: "bitmask not allowed",
+                16: "custom condition refused", 17: "allowance exceeded", 18: "call allowance exceeded",
+                19: "ETH allowance exceeded"}
 
 
 def run(*args, timeout=300):
@@ -70,7 +76,7 @@ def run(*args, timeout=300):
         m = re.search(r"0x(?:0x)?d0a9bf58([0-9a-fA-F]{64})", err.replace("data: ", ""))
         if m:
             st = int(m.group(1), 16)
-            err = f"refused by the Roles policy ({ROLES_STATUS.get(st, f'status {st}')}): {err[-200:]}"
+            err = f"refused by the Roles policy: {ROLES_STATUS.get(st, f'status {st}')} (Roles status {st})"
         raise RuntimeError(err)
     return p.stdout.strip()
 
