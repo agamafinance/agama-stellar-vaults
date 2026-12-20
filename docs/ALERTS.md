@@ -64,7 +64,7 @@ jour = le keeper est arrêté** (healthchecks.io prévient aussi par mail quand 
 En plus des alertes, le keeper suit les événements du vault ([`scripts/activity.py`](../scripts/activity.py), à
 chaque tour, donc toutes les 15 min au plus) :
 
-- **tout de suite, avec son** : un dépôt ou une demande de rachat de 1 000 USDC ou plus (`ACTIVITY_BIG_USDC`) ;
+- **tout de suite, avec son** : un dépôt ou une demande de rachat de 1 000 USDC ou plus (`ACTIVITY_BIG_USDC`). Pour une demande de rachat, le message dit si elle est déjà payée (assez d'USDC en caisse, payée dans le même tour) ou si elle attend la caisse ;
 
 ```
 💰 Dépôt · Agama testnet
