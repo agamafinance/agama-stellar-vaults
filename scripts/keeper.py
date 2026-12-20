@@ -90,6 +90,7 @@ BLOCK_MAX_AGE = 600  # a pinned block older than this is refused
 TRANSIT_STUCK = 20 * 3600
 IN_FLIGHT_MAX = 48 * 3600  # a redemption in flight longer than this is reported, not silently netted
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
+RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one round can be a read race
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
 # Watchdog NAV check (price_check). The keeper relays the NAV within 1 bp and confirms a fall over two
 # rounds, so a Stellar price above the NAV for longer than that, or by more than any relay lag, is not normal.
@@ -181,6 +182,8 @@ class Keeper:
         if a.rpcs:  # the watchdog's own providers (mainnet: other keys, other companies than the keeper's)
             d["partner"]["rpcs"] = [u.strip() for u in a.rpcs.split(",") if u.strip()]
         self.log = Alerts(a.webhook, os.path.basename(a.deployment))
+        self.status_file = getattr(a, "status", None)
+        self.status = {}
         self.t = load_partner(d)
         global FSHARE
         FSHARE = json.dumps({"Other": d["partner"].get("feedSymbol", "FSHARE")}, separators=(",", ":"))
@@ -235,7 +238,18 @@ class Keeper:
     def view(self, contract, fn, *args):
         return self.call(self.caller, contract, fn, *args, send=False)
 
+    def alert(self, code, msg):
+        """An ALERT line with its code: scripts/alert.py turns the code into a readable message (docs/ALERTS.md)."""
+        self.log("ALERT", f"[{code}] {msg}")
+
     def save(self):
+        if self.status_file and self.status:
+            # what the daily report shows (scripts/alert.py summary); written every round
+            self.status["time"] = int(time.time())
+            tmp = self.status_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.status, f, indent=2)
+            os.replace(tmp, self.status_file)
         if not self.state_file:
             return
         tmp = self.state_file + ".tmp"
@@ -294,7 +308,7 @@ class Keeper:
             try:
                 cid = int(self.rpc(u, "eth_chainId", []), 16)
                 if cid != self.t["chain"]:
-                    self.log("ALERT", f"fund share: RPC {host(u)} reports chain {cid}, expected "
+                    self.alert("rpc.chain", f"fund share: RPC {host(u)} reports chain {cid}, expected "
                                       f"{self.t['chain']}; ignoring it")
                     continue
                 heads.append(int(self.rpc(u, "eth_blockNumber", []), 16))
@@ -337,7 +351,7 @@ class Keeper:
         self.log("INFO", f"partner: chain {self.t['chain']}, {len(urls)}/{len(self.t['rpcs'])} RPCs agree, "
                          f"Master Vault decimals {self.share_dec}, asset decimals {self.asset_dec}{note}")
         if self.reporter and not self.view(self.c["oracle"], "is_reporter", "--reporter", self.reporter):
-            self.log("ALERT", f"{self.reporter_key} is not an allowed reporter on the oracle")
+            self.alert("oracle.reporter", f"{self.reporter_key} is not an allowed reporter on the oracle")
 
     def read_partner(self):
         """One consistent read at a pinned block: (price 7 dp, log count, NAV
@@ -372,7 +386,7 @@ class Keeper:
             price, n, nav_ts, number, bts = self.read_partner()
         except Disagreement as e:
             self.s["pending"] = None  # consecutive confirmation broken
-            self.log("ALERT", f"fund share: not relaying: {e}")
+            self.alert("nav.read", f"fund share: not relaying: {e}")
             return
         self.s["last_block"] = number
         # The on-chain timestamp is the relay's, so max_age alone cannot see a
@@ -381,7 +395,7 @@ class Keeper:
         if nav_age is None or nav_age > NAV_MAX_AGE:
             msg = f"fund share: the partner's last fund NAV is {'missing' if nav_age is None else f'{nav_age // 86400} days old'}"
             if not self.allow_stale_nav:
-                self.log("ALERT", msg + "; not relaying (the vault freezes once the feed passes max_age)")
+                self.alert("nav.stale", msg + "; not relaying (the vault freezes once the feed passes max_age)")
                 return
             self.log("WARN", msg + "; relaying anyway (--allow-stale-nav)")
         ts = min(bts, int(time.time()) - 5)
@@ -390,12 +404,12 @@ class Keeper:
     def push(self, feed, name, price, ts, log_count, block):
         oracle = self.c["oracle"]
         if self.view(oracle, "is_halted", "--asset", feed):
-            self.log("ALERT", f"{name}: feed halted, vault frozen; owner must pause, book any write-off, "
+            self.alert("feed.halted", f"{name}: feed halted, vault frozen; owner must pause, book any write-off, "
                               "force_price, unpause")
             return
         last = self.view(oracle, "lastprice", "--asset", feed)
         if not last:
-            self.log("ALERT", f"{name}: feed has no price yet; the owner opens it with force_price")
+            self.alert("feed.empty", f"{name}: feed has no price yet; the owner opens it with force_price")
             return
         lp, lt = int(last["price"]), int(last["timestamp"])
         # a rise proposed earlier and not confirmed yet also dates the feed (oracle v2)
@@ -426,10 +440,10 @@ class Keeper:
                 else:
                     self.s["pending"]["round"] = self.s["round"]  # same block: wait for a newer one
                 kind = "fall" if price < floor else "large move"
-                self.log("ALERT", f"{name}: {kind} {lp / ONE:.7f} -> {price / ONE:.7f} ({dev:+.1f} bps, bound "
+                self.alert("price.held", f"{name}: {kind} {lp / ONE:.7f} -> {price / ONE:.7f} ({dev:+.1f} bps, bound "
                                   f"{max_dev}); held until the next round reads the same value at a newer block")
                 return
-            self.log("ALERT", f"{name}: {dev:+.1f} bps move to {price / ONE:.7f} confirmed on two rounds; pushing"
+            self.alert("price.move", f"{name}: {dev:+.1f} bps move to {price / ONE:.7f} confirmed on two rounds; pushing"
                               + (" (past the bound: the feed will halt)" if abs(dev) > max_dev else ""))
         self.s["pending"] = None
         why = "moved" if moved_bp else "new NAV" if new_log else "refresh"
@@ -442,14 +456,14 @@ class Keeper:
                       "--asset", feed, "--price", price, "--timestamp", ts)
         except Exception as err:
             if "#4009" in str(err):
-                self.log("ALERT", f"{name}: feed is halted; the vault is frozen until the owner "
+                self.alert("feed.halted", f"{name}: feed is halted; the vault is frozen until the owner "
                                   "confirms a price with force_price")
                 return
             if "#4016" in str(err):
                 self.log("INFO", f"{name}: last push too recent for the oracle's min_interval; next round")
                 return
             if "#4015" in str(err):
-                self.log("ALERT", f"{name}: source timestamp {ts} older than the oracle's max_source_age "
+                self.alert("price.source_old", f"{name}: source timestamp {ts} older than the oracle's max_source_age "
                                   "(pinned block too old?)")
                 return
             raise
@@ -458,7 +472,7 @@ class Keeper:
         # A move past the window bound halts the feed (the vault freezes) instead
         # of being refused, so the push succeeds either way: check.
         if self.view(oracle, "is_halted", "--asset", feed):
-            self.log("ALERT", f"{name}: {price / ONE:.7f} moved past the bound; feed halted, vault "
+            self.alert("feed.halted", f"{name}: {price / ONE:.7f} moved past the bound; feed halted, vault "
                               "frozen; owner must pause, book any write-off, force_price, unpause")
             return
         prop = self.view(oracle, "pending_price", "--asset", feed)
@@ -470,6 +484,7 @@ class Keeper:
 
     def queue(self):
         pending = int(self.view(self.c["vault"], "pending_shares"))
+        self.status["queue_shares"] = pending / ONE
         if pending == 0:
             self.s["stall"] = 0
             self.log("INFO", "queue: empty")
@@ -478,9 +493,12 @@ class Keeper:
         if n == 0:
             head, tail = self.view(self.c["vault"], "queue_bounds")
             self.s["stall"] += 1
-            level = "ALERT" if self.s["stall"] > self.stall_rounds else "INFO"
-            self.log(level, f"queue: {pending} shares pending in {tail - head} requests, waiting for "
-                            f"liquidity for {self.s['stall']} rounds")
+            msg = (f"queue: {pending} shares pending in {tail - head} requests, waiting for "
+                   f"liquidity for {self.s['stall']} rounds")
+            if self.s["stall"] > self.stall_rounds:
+                self.alert("queue.stalled", msg)
+            else:
+                self.log("INFO", msg)
             return
         self.s["stall"] = 0
         if self.dry:
@@ -503,7 +521,7 @@ class Keeper:
             self.log("INFO", "bond: feed not opened (force_price by the owner before any capital)")
             return
         if self.view(oracle, "is_halted", "--asset", feed):
-            self.log("ALERT", "bond: feed halted, the vault is frozen; owner must reprice it")
+            self.alert("bond.halted", "bond: feed halted, the vault is frozen; owner must reprice it")
             return
         symbol = self.d.get("bondSymbol", "CETES")
         try:
@@ -522,12 +540,12 @@ class Keeper:
         mid = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
         kept = [(p, t) for p, t in srcs if abs(p - mid) * BPS <= BOND_SPREAD_BPS * mid]
         if len(kept) < BOND_SOURCES_MIN:
-            self.log("ALERT", f"bond: {len(kept)}/{len(srcs)} Etherfuse sources within {BOND_SPREAD_BPS} bps of the "
+            self.alert("bond.sources", f"bond: {len(kept)}/{len(srcs)} Etherfuse sources within {BOND_SPREAD_BPS} bps of the "
                               f"median {mid}: not pushed")
             return
         newest = max(t for _, t in kept)
         if now - newest > BOND_SOURCE_MAX_AGE:
-            self.log("ALERT", f"bond: newest Etherfuse source is {(now - newest) // 60} min old: not pushed")
+            self.alert("bond.stale", f"bond: newest Etherfuse source is {(now - newest) // 60} min old: not pushed")
             return
         price = round(mid * ONE)
         ts = min(newest, now - 5)
@@ -551,10 +569,10 @@ class Keeper:
                 return
             raise
         if self.view(oracle, "is_halted", "--asset", feed):
-            self.log("ALERT", f"bond: {price / ONE:.7f} moved past the bound; feed halted, vault frozen")
+            self.alert("bond.halted", f"bond: {price / ONE:.7f} moved past the bound; feed halted, vault frozen")
             return
         if self.view(oracle, "pending_price", "--asset", feed):
-            self.log("ALERT", "bond: the rise waits for a confirmer: the bond feed should be trusted "
+            self.alert("bond.config", "bond: the rise waits for a confirmer: the bond feed should be trusted "
                               "(set_guard confirm false)")
             return
         self.log("INFO", f"bond: pushed {price / ONE:.7f} @ {ts} ({len(kept)} Etherfuse sources)")
@@ -625,28 +643,37 @@ class Keeper:
                 if "unrecognized subcommand" in str(e):
                     self.log("WARN", f"health/{name}: deployed contract lacks this view; check skipped")
                 else:
-                    self.log("ALERT", f"health/{name}: {msg}")
+                    self.alert("health.error", f"health/{name}: {msg}")
 
     def check_valuation(self):
         try:
             ta = int(self.view(self.c["vault"], "total_assets"))
             liquid = int(self.view(self.c["vault"], "liquid_assets"))
         except RuntimeError as e:
-            self.log("ALERT", f"vault valuation failing: {str(e).splitlines()[-1][:200]}")
+            self.alert("vault.valuation", f"vault valuation failing: {str(e).splitlines()[-1][:200]}")
             return
         self.log("INFO", f"vault: total {ta / ONE:,.2f} USDC, liquid {liquid / ONE:,.2f}")
+        self.status.update(total=ta / ONE, liquid=liquid / ONE)
+        try:
+            self.status["supply"] = int(self.view(self.c["vault"], "total_supply")) / ONE
+        except RuntimeError:
+            pass
 
     def check_feed(self):
         if self.view(self.c["oracle"], "is_halted", "--asset", FSHARE):
-            self.log("ALERT", "fund share feed is halted")
+            self.alert("feed.halted", "fund share feed is halted")
             return
         last = self.view(self.c["oracle"], "lastprice", "--asset", FSHARE)
         if not last:
-            self.log("ALERT", "fund share feed has no price")
+            self.alert("feed.empty", "fund share feed has no price")
             return
         age = int(time.time()) - int(last["timestamp"])
-        level = "ALERT" if age > 0.8 * self.max_age else "INFO"
-        self.log(level, f"fund share price age {age} s ({100 * age / self.max_age:.1f}% of max_age {self.max_age} s)")
+        self.status.update(price=int(last["price"]) / ONE, price_age=age)
+        msg = f"fund share price age {age} s ({100 * age / self.max_age:.1f}% of max_age {self.max_age} s)"
+        if age > 0.8 * self.max_age:
+            self.alert("price.age", msg)
+        else:
+            self.log("INFO", msg)
 
     def check_loss_budget(self, a):
         start, used = self.view(a, "loss_window")
@@ -654,14 +681,17 @@ class Keeper:
         bps = int(self.view(a, "loss_budget_bps"))
         budget = int(self.view(a, "total_value")) * bps // BPS
         share = used / budget if budget else (1.0 if used else 0.0)
-        level = "ALERT" if share > 0.8 else "INFO"
-        self.log(level, f"loss budget: {used / ONE:.4f} of {budget / ONE:.4f} USDC used ({100 * share:.0f}%) "
-                        f"in the window from {start}")
+        msg = (f"loss budget: {used / ONE:.4f} of {budget / ONE:.4f} USDC used ({100 * share:.0f}%) "
+               f"in the window from {start}")
+        if share > 0.8:
+            self.alert("loss.budget", msg)
+        else:
+            self.log("INFO", msg)
 
     def check_unbooked(self, a):
         u = int(self.view(a, "unbooked"))
         if u > 0:
-            self.log("ALERT", f"adapter holds {u / ONE:.2f} unbooked USDC (received, not booked)")
+            self.alert("adapter.unbooked", f"adapter holds {u / ONE:.2f} unbooked USDC (received, not booked)")
         else:
             self.log("INFO", "unbooked: 0")
 
@@ -673,7 +703,7 @@ class Keeper:
             self.s["transit"] = t = {"value": v, "since": now}
         stuck = now - t["since"]
         if v > 0 and stuck > TRANSIT_STUCK:
-            self.log("ALERT", f"in_transit {v / ONE:.2f} USDC unchanged for {stuck // 3600} h")
+            self.alert("transit.stuck", f"in_transit {v / ONE:.2f} USDC unchanged for {stuck // 3600} h")
         else:
             self.log("INFO", f"in_transit {v / ONE:.2f} USDC, unchanged for {stuck // 60} min")
 
@@ -681,8 +711,12 @@ class Keeper:
         out = sh(["stellar", "ledger", "entry", "fetch", "account", "--network", self.net,
                   "--account", self.reporter])
         bal = int(json.loads(out)["entries"][0]["val"]["account"]["balance"]) / ONE
-        level = "ALERT" if bal < self.min_xlm else "INFO"
-        self.log(level, f"reporter balance {bal:,.2f} XLM (threshold {self.min_xlm})")
+        self.status["reporter_xlm"] = bal
+        msg = f"reporter balance {bal:,.2f} XLM (threshold {self.min_xlm})"
+        if bal < self.min_xlm:
+            self.alert("xlm.low", msg)
+        else:
+            self.log("INFO", msg)
 
     # ------------------------------------------------------------ reconciliation
 
@@ -694,12 +728,12 @@ class Keeper:
         try:
             r = json.load(open(self.cycle_state)).get("redeem")
         except ValueError:
-            self.log("ALERT", "reconcile: cycle state unreadable; nothing counted in flight")
+            self.alert("recon.state", "reconcile: cycle state unreadable; nothing counted in flight")
             return 0
         if r and (r.get("posted") or r.get("ausd") is not None) and not r.get("received"):
             age = int(time.time()) - int(r.get("since") or time.time())
             if age > IN_FLIGHT_MAX:
-                self.log("ALERT", f"reconcile: a redemption of {int(r['units']) / 10 ** self.share_dec:,.6f} units "
+                self.alert("recon.flight", f"reconcile: a redemption of {int(r['units']) / 10 ** self.share_dec:,.6f} units "
                                   f"has been in flight for {age // 3600} h: check the cycle state")
             return int(r["units"])
         return 0
@@ -708,6 +742,9 @@ class Keeper:
         if not self.treasury:
             return
         safe = self.treasury["safe"]
+        # Stellar first, then Ethereum: a subscription is filled on Ethereum before it is booked on Stellar, so
+        # in this order a fill landing between the two reads shows as a surplus on the Safe, never as a gap.
+        units = int(self.view(self.c["privateCreditAdapter"], "units"))
         number, bts, _, urls, _ = self.pin_block()
         age = int(time.time()) - bts
         if age > BLOCK_MAX_AGE or number < self.s["last_block"]:
@@ -717,10 +754,11 @@ class Keeper:
             return
         data = "0x" + SEL_BALANCE_OF + safe[2:].lower().rjust(64, "0")
         shares = int(self.eth_call(self.t["master_vault"], data, hex(number), urls), 16)
-        units = int(self.view(self.c["privateCreditAdapter"], "units"))
         flight = self.in_flight_units()
         expected = units - flight
         gap = expected - shares
+        self.status.update(safe_shares=shares / 10 ** self.share_dec, adapter_units=units / 10 ** self.share_dec,
+                           in_flight=flight / 10 ** self.share_dec)
         what = (f"Safe holds {shares / 10 ** self.share_dec:,.6f} shares, adapter claims "
                 f"{units / 10 ** self.share_dec:,.6f} units" + (f" ({flight / 10 ** self.share_dec:,.6f} in flight)"
                                                                  if flight else ""))
@@ -728,21 +766,36 @@ class Keeper:
             if -gap * BPS > max(expected, 1) * self.recon_bps:
                 self.log("WARN", f"reconcile: {what}: surplus on the Safe (the adapter undervalues)")
             elif gap > 1 and gap * BPS > expected * RECON_NOTICE_BPS:
-                self.log("ALERT", f"reconcile: {what}: small gap, under the freeze threshold; look into it")
+                # a pinned block can still predate a fill booked since: alert only when it lasts
+                self.s["recon_small"] = self.s.get("recon_small", 0) + 1
+                msg = (f"reconcile: {what}: small gap, under the freeze threshold "
+                       f"(round {self.s['recon_small']})")
+                if self.s["recon_small"] >= RECON_ALERT_ROUNDS:
+                    self.alert("recon.small", msg)
+                else:
+                    self.log("WARN", msg + "; alerts if it lasts")
+                self.s["recon"] = 0
+                return
             else:
                 self.log("INFO", f"reconcile: {what}: ok")
             self.s["recon"] = 0
+            self.s["recon_small"] = 0
             return
         self.s["recon"] += 1
-        self.log("ALERT", f"reconcile: {what}: the adapter claims {gap / 10 ** self.share_dec:,.6f} more "
-                          f"than the Safe holds (round {self.s['recon']}/{self.recon_rounds})")
+        self.s["recon_small"] = 0
+        msg = (f"reconcile: {what}: the adapter claims {gap / 10 ** self.share_dec:,.6f} more "
+               f"than the Safe holds (round {self.s['recon']}/{self.recon_rounds})")
+        if self.s["recon"] >= min(RECON_ALERT_ROUNDS, self.recon_rounds):
+            self.alert("recon.gap", msg)
+        else:
+            self.log("WARN", msg + "; alerts if it lasts")
         if self.s["recon"] >= self.recon_rounds:
             self.freeze(f"Safe/adapter gap {gap / 10 ** self.share_dec:,.6f} units")
 
     def freeze(self, why):
         """The guardian stops everything it can stop; it cannot resume anything."""
         if not self.guardian:
-            self.log("ALERT", f"freeze needed ({why}): the guardian watchdog freezes if the gap lasts; "
+            self.alert("freeze.needed", f"freeze needed ({why}): the guardian watchdog freezes if the gap lasts; "
                               "else the owner pauses")
             return
         g = sh(["stellar", "keys", "address", self.guardian])
@@ -751,13 +804,13 @@ class Keeper:
                  (self.c["vault"], "guardian_pause", "--guardian", g)]
         for cid, fn, *args in steps:
             if self.dry:
-                self.log("ALERT", f"freeze: DRY-RUN would call {fn} on {cid[:8]}")
+                self.alert("freeze.dry", f"freeze: DRY-RUN would call {fn} on {cid[:8]}")
                 continue
             try:
                 self.call(self.guardian, cid, fn, *args)
-                self.log("ALERT", f"freeze: {fn} on {cid[:8]} ({why}); the owner resumes")
+                self.alert("freeze.done", f"freeze: {fn} on {cid[:8]} ({why}); the owner resumes")
             except RuntimeError as e:
-                self.log("ALERT", f"freeze: {fn} on {cid[:8]} failed: {str(e).strip()[-200:]}")
+                self.alert("freeze.failed", f"freeze: {fn} on {cid[:8]} failed: {str(e).strip()[-200:]}")
 
     def ttl(self):
         if time.time() - self.s["last_ttl"] < 86_400:
@@ -780,7 +833,7 @@ class Keeper:
                 self.log("INFO", f"ttl: extended {name} instance by 60 days")
             except Exception as e:
                 ok = False
-                self.log("ALERT", f"ttl: {name} instance: {str(e).strip()[-200:]}")
+                self.alert("ttl.failed", f"ttl: {name} instance: {str(e).strip()[-200:]}")
         for wasm, names in hashes.items():
             try:
                 if self.dry:
@@ -791,7 +844,7 @@ class Keeper:
                 self.log("INFO", f"ttl: extended Wasm {wasm[:12]}.. ({', '.join(names)}) by 60 days")
             except Exception as e:
                 ok = False
-                self.log("ALERT", f"ttl: Wasm {wasm[:12]}..: {str(e).strip()[-200:]}")
+                self.alert("ttl.failed", f"ttl: Wasm {wasm[:12]}..: {str(e).strip()[-200:]}")
         if ok and not self.dry:
             self.s["last_ttl"] = time.time()
 
@@ -800,15 +853,15 @@ class Keeper:
         --silent-after means the keeper (or its reporter key) has stopped, whatever the reason."""
         oracle = self.c["oracle"]
         if self.view(oracle, "is_halted", "--asset", FSHARE):
-            self.log("ALERT", "watch: the fund share feed is halted: the vault is frozen until the owner acts")
+            self.alert("feed.halted", "watch: the fund share feed is halted: the vault is frozen until the owner acts")
             return
         last = self.view(oracle, "lastprice", "--asset", FSHARE)
         if not last:
-            self.log("ALERT", "watch: the fund share feed has no price")
+            self.alert("feed.empty", "watch: the fund share feed has no price")
             return
         age = int(time.time()) - int(last["timestamp"])
         if age > self.silent_after:
-            self.log("ALERT", f"watch: no fund share price for {age / 3600:.1f} h: the keeper looks down "
+            self.alert("keeper.down", f"watch: no fund share price for {age / 3600:.1f} h: the keeper looks down "
                               f"(check fly status -a agama-keeper-testnet)")
         else:
             self.log("INFO", f"watch: last fund share price {age // 60} min old: keeper alive")
@@ -836,7 +889,7 @@ class Keeper:
         gap = (raw - nav) * BPS / nav  # + : Stellar above the fund's NAV
         prev = self.s.get("last_nav")
         if prev and abs(nav - prev) * BPS > NAV_JUMP_BPS * prev:
-            self.log("ALERT", f"nav check: the fund's NAV moved {(nav - prev) * BPS / prev:+.1f} bps between two "
+            self.alert("nav.jump", f"nav check: the fund's NAV moved {(nav - prev) * BPS / prev:+.1f} bps between two "
                               f"reads ({prev / ONE:.7f} -> {nav / ONE:.7f}): check the source")
         self.s["last_nav"] = nav
         jumped = prev and abs(nav - prev) * BPS > NAV_JUMP_BPS * prev
@@ -853,7 +906,7 @@ class Keeper:
                 self.freeze(f"price above the fund's NAV: {what}" +
                             (f" for {lasted // 60} min" if lasted else ""))
             else:
-                self.log("ALERT", f"nav check: {what}: above the NAV for {lasted // 60} min "
+                self.alert("nav.above", f"nav check: {what}: above the NAV for {lasted // 60} min "
                                   f"(freeze at {NAV_FREEZE_BPS} bps or {NAV_GAP_SECS // 60} min)")
             return
         self.s["nav_above_since"] = None
@@ -864,7 +917,7 @@ class Keeper:
             since = self.s.get("nav_below_since") or now
             self.s["nav_below_since"] = since
             if now - since >= NAV_GAP_SECS:
-                self.log("ALERT", f"nav check: {what}: below the NAV for {(now - since) // 60} min "
+                self.alert("nav.below", f"nav check: {what}: below the NAV for {(now - since) // 60} min "
                                   "(keeper not relaying, or a forged fall)")
             else:
                 self.log("INFO", f"nav check: {what}: below the NAV (relay lag?)")
@@ -887,7 +940,7 @@ class Keeper:
             p = int(prop["price"])
             gap = (p - nav) * BPS / nav
             if not near(p):
-                self.log("ALERT", f"confirm: proposed rise {p / ONE:.7f} is {gap:+.1f} bps from the fund NAV "
+                self.alert("confirm.mismatch", f"confirm: proposed rise {p / ONE:.7f} is {gap:+.1f} bps from the fund NAV "
                                   f"{nav / ONE:.7f}: not confirmed")
             elif self.dry:
                 self.log("INFO", f"confirm: DRY-RUN would confirm the rise to {p / ONE:.7f}")
@@ -896,7 +949,7 @@ class Keeper:
                     self.call(self.guardian, oracle, "confirm_price", "--confirmer", g, "--asset", FSHARE,
                               "--price", p)
                 except RuntimeError as e:
-                    self.log("ALERT", f"confirm: rise to {p / ONE:.7f} failed: {str(e).strip()[-200:]}")
+                    self.alert("confirm.failed", f"confirm: rise to {p / ONE:.7f} failed: {str(e).strip()[-200:]}")
                     return raw
                 self.log("INFO", f"confirm: rise to {p / ONE:.7f} confirmed ({gap:+.1f} bps from the NAV)")
                 return p
@@ -914,7 +967,7 @@ class Keeper:
                               "--price", raw)
                     self.log("INFO", f"confirm: fall to {raw / ONE:.7f} accepted for deposits (was {f / ONE:.7f})")
                 except RuntimeError as e:
-                    self.log("ALERT", f"confirm: accepting the fall failed: {str(e).strip()[-200:]}")
+                    self.alert("confirm.failed", f"confirm: accepting the fall failed: {str(e).strip()[-200:]}")
         return raw
 
     def round(self):
@@ -925,7 +978,7 @@ class Keeper:
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
-                self.log("ALERT", f"{step.__name__}: {str(e).strip()[-300:]}")
+                self.alert("step.error", f"{step.__name__}: {str(e).strip()[-300:]}")
         self.save()
 
 
@@ -959,6 +1012,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="simulate only, send no transaction")
     ap.add_argument("--state", help="JSON file keeping round state across restarts")
     ap.add_argument("--webhook", help="POST alerts as JSON to this URL")
+    ap.add_argument("--status", help="JSON file the round's key figures are written to (daily report)")
     ap.add_argument("--stall-rounds", type=int, default=12,
                     help="alert when the queue waits on liquidity for more rounds than this")
     ap.add_argument("--min-xlm", type=float, default=50.0, help="alert below this reporter XLM balance")
