@@ -131,13 +131,23 @@ def value(ev, price):
     return ev.get("agusd", 0) * (price or 1)
 
 
-def big_message(ev, price, net, prefix):
+def paid_later(ev, events):
+    """True when the same batch already holds the processing of this exit request (same owner, same agUSD)."""
+    return any(e["kind"] == "redeem_processed" and e["who"] == ev["who"] and abs(e["agusd"] - ev["agusd"]) < 1e-6
+               for e in events)
+
+
+def big_message(ev, price, net, prefix, paid=False):
     link = EXPLORER.format(net=net, tx=ev["tx"])
     if ev["kind"] == "deposit":
         return (f"💰 Dépôt · {prefix}\n{usd(ev['usdc'])} déposés par {short(ev['who'])}\n"
                 f"({alert.fnum(ev['agusd'])} agUSD reçus)\n{link}")
     return (f"📤 Demande de rachat · {prefix}\n{alert.fnum(ev['agusd'])} agUSD (≈ {usd(value(ev, price))}) "
-            f"par {short(ev['who'])}\nElle sera payée quand les USDC reviendront du fonds.\n{link}")
+            f"par {short(ev['who'])}\n{PAID if paid else WAITING}\n{link}")
+
+
+PAID = "Déjà payée : les USDC attendent que le déposant les réclame."
+WAITING = "Elle sera payée dès qu'il y a assez d'USDC en caisse (au plus tard au retour des USDC du fonds)."
 
 
 LABEL = {"deposit": "Dépôts", "redeem_requested": "Demandes de rachat", "redeem_cancelled": "Demandes annulées",
@@ -267,7 +277,7 @@ def main():
 
     for ev in new:
         if ev["kind"] in ("deposit", "redeem_requested") and value(ev, price) >= big:
-            alert.post(big_message(ev, price, net, prefix))
+            alert.post(big_message(ev, price, net, prefix, paid_later(ev, new)))
             log("INFO", f"activity: large {ev['kind']} {value(ev, price):,.2f} USDC by {ev['who']} sent")
 
     now = time.time()
