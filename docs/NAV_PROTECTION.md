@@ -122,6 +122,31 @@ include both and are net of the fee, so the app falls back to the queue on its o
 delivers the shares' exit value minus the fee. Defaults: 1% a day global, 0.25% per owner, 5 bps fee;
 hard ceilings: caps ≤ 100%, fee ≤ 1%.
 
+### 6. Exits: one path, paid from cash first, settled on a verified NAV (2026-12-20)
+
+The rule, as a holder reads it: **exit requests are paid in order of arrival, from the USDC in the vault first; when
+there is not enough, by redeeming fund shares on Ethereum and bringing the USDC back through CCTP. Each request is
+paid `min(quote at request, value at processing)`.**
+
+- **One path.** `request_redeem` escrows the shares in a FIFO queue; the keeper's `process_redeems` moves the assets
+  to `reserved_assets`; the owner `claim`s. The fast exit is the Soroswap agUSD/USDC pool, at market price, outside
+  the vault.
+- **Cash first.** USDC in the vault is fungible: new deposits pay waiting exits before anything is invested. A
+  keeper round serves the queue (`unwind`, then `process_redeems`) before the sweep invests, and the sweep runs only
+  with an empty queue. Maple's withdrawal queue is paid the same way from the pool's cash; Lagoon's settlement pays
+  redemptions with pending deposits at the same NAV. Sending deposits to the fund only to redeem the same amount
+  would cost Ethereum gas, CCTP fees and days of idle money, for no safety.
+- **Settled on a verified NAV.** Lagoon settles only at the NAV the Safe just accepted. The keeper's equivalent
+  (`Keeper.settle_hold`, `scripts/keeper.py`): the queue is paid only in a round whose own steps passed, in this
+  order, (1) the reconciliation of the Safe's fund shares against the adapter's units at a pinned block and (2) the
+  fund NAV read by the 6-RPC quorum. A fall being confirmed (`price.held`), an RPC disagreement (`nav.read`), a
+  stale or halted feed, or any Safe/adapter gap (`recon.*`) holds the queue for that round; held for more than an
+  hour it alerts (`queue.held`). The contract keeps its own outer bound (`queue_max_age`, 24 h), so a keeper that
+  skips the check still cannot pay on an older price.
+- **Cadence.** One keeper round every 15 min serves the queue; investing is decided once an hour (1,000 USDC
+  minimum above the 1% reserve). The same on testnet and mainnet (`deploy/fly/fly.toml`, `fly.mainnet.toml`).
+  Paying exits hourly would only delay holders: processing costs a Stellar fee, and the NAV is checked each round.
+
 ## Contract surface
 
 | Contract | Added |

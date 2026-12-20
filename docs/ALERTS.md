@@ -1,6 +1,6 @@
 # Alertes
 
-Le keeper et le watchdog envoient leurs alertes dans le groupe Telegram « Agama / Darwin ». Ce document dit
+Le keeper et le watchdog envoient leurs alertes dans le groupe Telegram « Agama · Stellar Testnet » (mainnet : « Agama · Stellar Mainnet », même bot `@agama_alerts_bot`). Ce document dit
 comment les lire. Le code est dans [`scripts/alert.py`](../scripts/alert.py) et les tests dans
 [`scripts/tests/test_alert.py`](../scripts/tests/test_alert.py).
 
@@ -177,6 +177,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `ttl.failed` | À surveiller | La prolongation d'un contrat a échoué | Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend). |
 | `loss.budget` | À surveiller | Le budget de pertes est presque épuisé | Vérifier les derniers achats et ventes (prix, slippage). |
 | `queue.stalled` | À surveiller | Des rachats attendent depuis longtemps | Vérifier que le rachat chez le partenaire est parti (cycle partenaire). |
+| `queue.held` | À surveiller | Des rachats payables sont retenus | Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur). |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |
 | `partner.allowance` | À surveiller | Plafond journalier du Safe atteint | Rien, sauf si des rachats attendent. |
 | `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |

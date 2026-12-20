@@ -166,6 +166,11 @@ CATALOG = {
     "queue.stalled": (WATCH, "Des rachats attendent depuis longtemps",
                       "La file attend des USDC depuis plus de 3 h.",
                       "Vérifier que le rachat chez le partenaire est parti (cycle partenaire).", True),
+    "queue.held": (WATCH, "Des rachats payables sont retenus",
+                   "La caisse peut payer la file, mais le keeper ne paie que dans un tour où la NAV du fonds et le "
+                   "Safe ont été vérifiés. Depuis plus d'une heure, aucun tour n'a pu le faire.",
+                   "Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur).",
+                   True),
     "health.error": (WATCH, "Un contrôle de santé a échoué",
                      "Le keeper n'a pas pu lire un indicateur.", "Lire le détail ; souvent un RPC.", False),
     # --- the partner cycle
