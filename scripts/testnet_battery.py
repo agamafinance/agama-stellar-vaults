@@ -480,6 +480,16 @@ def battery(a):
     check(fails(small, VAULT, "redeem", "--shares", USDC, "--receiver", addr(small), "--owner", addr(small),
                 "--operator", addr(small), code=3015), "redeem refused (QueueOnly)")
     invariants(users, "sync exits")
+    # SEP-41 burn: the holder's shares and the supply fall by the same amount
+    supply0 = num(view(VAULT, "total_supply"))
+    bal0 = num(view(VAULT, "balance", "--account", addr(small)))
+    invoke(small, VAULT, "burn", "--from", addr(small), "--amount", 1000)
+    check(num(view(VAULT, "total_supply")) == supply0 - 1000
+          and num(view(VAULT, "balance", "--account", addr(small))) == bal0 - 1000,
+          "burn 1000 stroops: balance and supply down by 1000")
+    check(fails(users[2], VAULT, "burn_from", "--spender", addr(users[2]), "--from", addr(small), "--amount", 1),
+          "burn_from without an allowance refused")
+    invariants(users, "burn")
 
     log("== phase 8: queue (big exits)")
     dust = users[3]
