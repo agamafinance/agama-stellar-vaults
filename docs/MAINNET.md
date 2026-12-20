@@ -96,3 +96,16 @@ The code paths for mainnet:
 - [ ] The multisigs: a 2-of-3 signature tried on a harmless call before money goes in.
 - [ ] Alerts reach the Telegram chat; healthchecks fire when a machine is stopped.
 - [ ] External audit findings closed (Audit Bank).
+
+## Investing cadence and reserve
+
+- **Reserve: 1% of total assets** stays as USDC in the vault (`set_reserve_floor --bps 100` on the engine, by the
+  multisig). The queue pays exits from it within one keeper round; new deposits refill it before anything is
+  invested. Cost: that 1% earns nothing (about 0.08 point of yield at 8%). Comparable vaults keep one too
+  (Upshift, Veda, Midas, Maple, Ondo's instant facility).
+- **Investing once an hour**: each hour the keeper invests what waits above the reserve if it is 1,000 USDC or
+  more (`SWEEP_EVERY`, `SWEEP_MIN` on the Fly app); less waits for the next hour. Batching saves the Ethereum
+  transactions each investment costs (mint, approve, swap, order); the partner fills orders on its own schedule
+  anyway, so investing faster earns nothing.
+- **Daily cap**: the Safe's Roles policy bounds what is swapped, ordered and burned per day (50,000 USDC); larger
+  flows are spread over the following days, exits first.

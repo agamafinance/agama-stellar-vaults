@@ -207,6 +207,7 @@ class Keeper:
         self.curator = a.curator
         self.operator = a.operator
         self.sweep_min = int(round(a.sweep_min * ONE))
+        self.sweep_every = getattr(a, "sweep_every", 3600)
         self.treasury = d.get("treasury")
         self.guardian = a.guardian
         self.cycle_state = a.cycle_state
@@ -603,12 +604,23 @@ class Keeper:
             self.log("INFO", "sweep: queue not empty, USDC stays for exits")
             return
         a = self.c["privateCreditAdapter"]
-        liquid = int(self.view(self.c["vault"], "liquid_assets"))
-        if liquid >= self.sweep_min:
-            self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
-                              "--adapter", a, "--amount", liquid, amount=liquid)
+        amount, reserve = self.allocatable()
+        # One decision per --sweep-every (1 h): at least --sweep-min waiting is invested, less waits for the next
+        # one. Batching saves the Ethereum transactions each investment costs; the partner fills on its own
+        # schedule anyway (docs/MAINNET.md, "Investing cadence").
+        now = time.time()
+        last = self.s.get("sweep_at") or 0
+        if now - last < self.sweep_every:
+            self.log("INFO", f"sweep: {max(amount, 0) / ONE:,.2f} USDC to invest above the {reserve / ONE:,.2f} USDC "
+                             f"reserve; next decision in {(self.sweep_every - (now - last)) / 60:.0f} min")
         else:
-            self.log("INFO", f"sweep: vault liquid {liquid / ONE:.2f} USDC under --sweep-min, not allocated")
+            self.s["sweep_at"] = now
+            if amount >= self.sweep_min:
+                self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
+                                  "--adapter", a, "--amount", amount, amount=amount)
+            else:
+                self.log("INFO", f"sweep: {max(amount, 0) / ONE:,.2f} USDC above the {reserve / ONE:,.2f} USDC reserve, "
+                                 f"under {self.sweep_min / ONE:,.0f}: waits for the next hour")
         usdc = self.view(self.c["privateCreditAdapter"], "config")["asset"]
         idle = int(self.view(usdc, "balance", "--id", a)) - int(self.view(a, "unbooked"))
         idle -= idle % 10  # CCTP moves whole 6-decimal units
@@ -617,18 +629,30 @@ class Keeper:
         else:
             self.log("INFO", f"sweep: adapter idle {idle / ONE:.2f} USDC under --sweep-min, not dispatched")
 
+    def allocatable(self):
+        """(USDC the engine lets the sweep allocate, the reserve kept): what stays free for new exits above the
+        engine's reserve floor (a share of total assets), as the engine checks it."""
+        engine = self.c["allocationEngine"]
+        deployed = int(self.view(engine, "total_value"))
+        liquid = int(self.view(self.c["vault"], "liquid_assets"))
+        free = int(self.view(self.c["vault"], "free_liquidity_given", "--deployed", deployed))
+        floor = int(self.view(engine, "reserve_floor_bps"))
+        reserve = -(-floor * (liquid + deployed) // BPS)
+        return min(free - reserve, liquid), reserve
+
     def send_or_skip(self, step, source, contract, fn, *args, amount):
         try:
             self.call(source, contract, fn, *args, send=False)
         except RuntimeError as e:
             self.log("INFO", f"sweep/{step}: {amount / ONE:.2f} USDC refused in simulation "
                              f"({str(e).strip().splitlines()[-1][:160]})")
-            return
+            return False
         if self.dry:
             self.log("INFO", f"sweep/{step}: DRY-RUN would move {amount / ONE:.2f} USDC")
-            return
+            return False
         self.call(source, contract, fn, *args)
         self.log("INFO", f"sweep/{step}: {amount / ONE:.2f} USDC")
+        return True
 
     def health(self):
         a = self.c["privateCreditAdapter"]
@@ -1022,6 +1046,8 @@ def main():
     ap.add_argument("--operator", help="identity allowed to dispatch; enables the sweep with --curator")
     ap.add_argument("--sweep-min", type=float, default=1.0,
                     help="smallest USDC amount the sweep allocates or dispatches (mainnet: at least 1000)")
+    ap.add_argument("--sweep-every", type=int, default=3600,
+                    help="seconds between two investment decisions (each invests what waits if >= --sweep-min)")
     ap.add_argument("--guardian", help="identity of the guardian: freezes on a Safe/adapter gap")
     ap.add_argument("--cycle-state", default="cycle-state.json",
                     help="partner_cycle state file (a redemption in flight is not a gap)")

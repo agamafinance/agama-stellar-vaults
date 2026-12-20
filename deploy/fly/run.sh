@@ -43,8 +43,8 @@ for role in reporter keeper curator operator; do
 done
 SWEEP=()
 if [ -f "$ID/agv-curator.toml" ] && [ -f "$ID/agv-operator.toml" ]; then
-  # a CCTP transfer costs a mint on Ethereum: on mainnet only sweep 1,000 USDC or more
-  SWEEP=(--curator agv-curator --operator agv-operator --sweep-min "$([ "$NET" = mainnet ] && echo 1000 || echo 1)")
+  # once an hour, invest what waits above the reserve if it is 1,000 USDC or more (docs/MAINNET.md)
+  SWEEP=(--curator agv-curator --operator agv-operator --sweep-min "${SWEEP_MIN:-1000}" --sweep-every "${SWEEP_EVERY:-3600}")
 fi
 # testnet: the partner's Sepolia set publishes no weekly NAV, its price is relayed anyway; never on mainnet
 STALE=()
