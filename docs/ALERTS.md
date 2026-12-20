@@ -1,0 +1,145 @@
+# Alertes
+
+Le keeper et le watchdog envoient leurs alertes dans le groupe Telegram « Agama / Darwin ». Ce document dit
+comment les lire. Le code est dans [`scripts/alert.py`](../scripts/alert.py) et les tests dans
+[`scripts/tests/test_alert.py`](../scripts/tests/test_alert.py).
+
+## Qui envoie quoi
+
+| Machine | Fly app | Rôle | Préfixe des messages |
+| --- | --- | --- | --- |
+| Keeper | `agama-keeper-testnet` | publie le prix, traite la file, envoie et rapatrie l'argent (toutes les 15 min) | `Agama testnet · keeper` |
+| Watchdog | `agama-guardian-testnet` | surveille et gèle si besoin ; n'a que la clé du guardian (toutes les 5 min) | `Agama testnet · watchdog` |
+
+Les deux machines regardent en partie les mêmes choses (concordance du Safe, prix). C'est voulu : si le keeper
+est compromis ou arrêté, le watchdog voit encore le problème et peut geler.
+
+## Les trois niveaux
+
+| Message | Ce que ça veut dire | Rappel tant que ça dure |
+| --- | --- | --- |
+| 🔴 **URGENT** | Quelqu'un doit agir maintenant : le vault est gelé, une machine est arrêtée, un prix est faux. Notification sonore. | toutes les heures |
+| 🟠 **À surveiller** | À regarder dans la journée : solde bas, transfert bloqué, étape en échec. | toutes les 6 h |
+| ℹ️ **Info** | Rien à faire : démarrage d'une machine, baisse de prix retenue un tour pour confirmation. Sans son. | jamais |
+| ✅ **Résolu** | Un problème signalé a disparu (deux tours propres de suite). Sans son. | — |
+
+Chaque alerte a la même forme :
+
+```
+🔴 URGENT · Agama testnet · watchdog
+Le Safe et l'adaptateur ne concordent pas (depuis 1 h 00)
+
+L'adaptateur sur Stellar compte plus de parts du fonds que le Safe n'en détient sur Ethereum, depuis
+plusieurs tours. Si ça dure, le guardian gèle tout.
+
+À faire : Vérifier le Safe sur Etherscan et le cycle partenaire (un rachat en cours ?).
+
+Détail : reconcile: Safe holds 780.1 shares, adapter 786.5 units ... (round 2/24)
+```
+
+La ligne « Détail » est la ligne technique du log, en anglais, pour qui enquête. « (depuis …) » apparaît sur les
+rappels.
+
+## Le rapport quotidien
+
+Une fois par jour, le keeper envoie un rapport sans son :
+
+```
+✅ Rapport quotidien · Agama testnet · keeper
+Aucun problème en cours.
+
+Valeur du vault : 1 503.21 USDC (dont 2.10 en caisse)
+Prix de l'agUSD : 1.000412 USDC
+Prix de la part du fonds : 1.0123000, publié il y a 12 min
+Safe 786.493487 parts, adaptateur 786.493487 unités : concordent
+File de rachat : vide
+XLM du reporter : 9 812.40
+```
+
+S'il reste des problèmes en cours, le rapport commence par 🟠 et les liste. **Pas de rapport pendant plus d'un
+jour = le keeper est arrêté** (healthchecks.io prévient aussi par mail quand ses pings s'arrêtent).
+
+## Ce qui ne déclenche pas d'alerte, et pourquoi
+
+- **Un écart d'un seul tour entre le Safe et l'adaptateur.** Lors d'un achat de parts, l'ordre est exécuté sur
+  Ethereum puis enregistré sur Stellar. Une lecture qui tombe entre les deux voit un écart qui n'existe pas. Le
+  keeper lit maintenant Stellar avant Ethereum, ce qui élimine ce cas, et l'alerte ne part qu'au 2e tour de suite.
+  Le gel, lui, reste à 24 tours (2 h) pour le watchdog.
+- **Une erreur réseau passagère** (limite de requêtes, timeout, 429, 502/503/504) : envoyée seulement si elle
+  revient dans l'heure. Les alertes 🔴 ne sont jamais retenues.
+- **« step exited 1 » après une alerte** : l'alerte de l'étape dit déjà ce qui s'est passé. Si une étape plante
+  sans rien dire, l'alerte « Une étape s'est arrêtée en erreur » part avec ses dernières lignes de log.
+- **Les `WARN`** restent dans les logs Fly.
+
+## Testnet : le plafond journalier du Safe
+
+Le Safe n'autorise le bot qu'à un montant par jour (Zodiac Roles : 10 000 USDC sur Sepolia). Les jours de gros
+tests (e2e, batterie), le plafond est atteint et le cycle partenaire s'arrête jusqu'au lendemain : c'est l'alerte
+🟠 `partner.allowance`. C'est normal, sauf si des rachats attendent.
+
+## Catalogue
+
+Chaque ligne `ALERT` des scripts porte un code entre crochets ; une ligne sans code connu arrive comme « Alerte non
+classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans le catalogue et dans ce tableau.
+
+| Code | Niveau | Message | À faire |
+| --- | --- | --- | --- |
+| `feed.halted` | URGENT | Le prix du fonds est gelé : le vault est gelé | Le multisig vérifie la NAV sur Ethereum, enregistre une éventuelle perte, puis force_price et unpause (docs/RUNBOOK.md). |
+| `feed.empty` | URGENT | Le prix du fonds n'a jamais été ouvert | Le multisig ouvre le flux avec force_price à la NAV lue sur Ethereum. |
+| `freeze.done` | URGENT | Le guardian a gelé le système | Comprendre la cause (détail ci-dessous), puis le multisig relance (docs/RUNBOOK.md). |
+| `freeze.failed` | URGENT | Le gel automatique a échoué | Le multisig met en pause à la main (pause du vault et de l'engine, halt du flux). |
+| `freeze.needed` | URGENT | Un gel est nécessaire | Vérifier que le watchdog tourne (c'est lui qui gèle), sinon le multisig met en pause. |
+| `vault.valuation` | URGENT | Le vault ne sait plus calculer sa valeur | Lire le détail (souvent un prix périmé ou gelé) et suivre le runbook. |
+| `recon.gap` | URGENT | Le Safe et l'adaptateur ne concordent pas | Vérifier le Safe sur Etherscan et le cycle partenaire (un rachat en cours ?). |
+| `recon.small` | À surveiller | Petit écart entre le Safe et l'adaptateur | Comparer les parts du Safe et les unités de l'adaptateur. |
+| `recon.flight` | À surveiller | Un rachat chez le partenaire dure anormalement | Regarder l'état du cycle partenaire et l'ordre chez le partenaire. |
+| `recon.state` | À surveiller | État du cycle partenaire illisible | Inspecter /data/cycle-state.json sur la machine du keeper. |
+| `cctp.recipient` | URGENT | Un transfert CCTP vise une autre adresse que la nôtre | Vérifier d'où vient ce transfert (adaptateur mal configuré ou tentative). |
+| `cctp.failed` | À surveiller | Un transfert CCTP n'a pas pu être finalisé | Le relais réessaie à chaque tour ; si ça dure, vérifier l'ETH du relayer et l'attestation Circle. |
+| `transit.stuck` | À surveiller | Des USDC sont en transit depuis trop longtemps | Regarder le cycle partenaire (ordre en attente ? fenêtre fermée ?). |
+| `adapter.unbooked` | À surveiller | Des USDC reçus ne sont pas enregistrés | L'operator enregistre la réception (runbook). |
+| `partner.queue_short` | URGENT | La file attend des USDC et il n'y a rien à racheter | Vérifier où est l'argent (en transit ? perte ?) avant toute autre action. |
+| `nav.above` | URGENT | Le prix sur Stellar est au-dessus de la NAV du fonds | Vérifier la NAV sur Ethereum et le dernier prix publié (clé du reporter volée ?). |
+| `nav.below` | À surveiller | Le prix sur Stellar est sous la NAV depuis longtemps | Vérifier que le keeper tourne et que ses RPC répondent. |
+| `nav.jump` | À surveiller | La NAV du fonds a fait un saut | Vérifier la NAV chez le partenaire (un RPC qui répond faux ?). |
+| `nav.stale` | URGENT | Le partenaire ne publie plus sa NAV | Contacter le partenaire. |
+| `nav.read` | À surveiller | Lecture de la NAV impossible | Rien si c'est ponctuel ; si ça dure, vérifier les RPC (PARTNER_RPCS). |
+| `price.age` | URGENT | Le prix du fonds va bientôt être trop vieux | Vérifier que le keeper publie (logs Fly) et que le reporter a des XLM. |
+| `price.held` | Info | Baisse du prix détectée, en attente de confirmation | Rien. |
+| `price.move` | À surveiller | Mouvement du prix du fonds publié | Vérifier que c'est cohérent avec ce que le partenaire annonce. |
+| `price.source_old` | À surveiller | Prix refusé : source trop vieille | Rien si c'est ponctuel ; sinon vérifier les RPC. |
+| `confirm.mismatch` | URGENT | Hausse de prix proposée qui ne correspond pas à la NAV | Vérifier la clé du reporter ; le multisig peut la retirer. |
+| `confirm.failed` | À surveiller | La confirmation d'un prix a échoué | Lire le détail si ça se répète. |
+| `oracle.reporter` | URGENT | La clé du keeper n'est plus autorisée à publier | Le multisig ajoute le reporter, ou corriger le secret AGV_REPORTER_TOML. |
+| `rpc.chain` | À surveiller | Un RPC Ethereum répond pour la mauvaise chaîne | Retirer ce RPC de PARTNER_RPCS ou WATCH_RPCS. |
+| `bond.halted` | URGENT | Le prix de l'obligation Etherfuse est gelé | Le multisig vérifie le prix Etherfuse puis force_price. |
+| `bond.sources` | À surveiller | Les sources de prix Etherfuse ne sont pas d'accord | Rien si c'est ponctuel. |
+| `bond.stale` | À surveiller | Les sources de prix Etherfuse sont trop vieilles | Rien si c'est ponctuel. |
+| `bond.config` | À surveiller | Le flux de l'obligation attend une confirmation | Le multisig règle set_guard avec confirm à false. |
+| `keeper.down` | URGENT | Le keeper semble arrêté | fly status puis fly logs sur l'app du keeper ; redémarrer la machine. |
+| `config.secret` | URGENT | Un secret manque : la machine ne tourne pas | fly secrets set sur l'application concernée, puis redémarrer. |
+| `config.deployment` | URGENT | Fichier de déploiement incomplet | Corriger deployments/*.json et redéployer la machine. |
+| `xlm.low` | À surveiller | Le compte reporter manque de XLM | Envoyer des XLM au compte reporter. |
+| `ttl.failed` | À surveiller | La prolongation d'un contrat a échoué | Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend). |
+| `loss.budget` | À surveiller | Le budget de pertes est presque épuisé | Vérifier les derniers achats et ventes (prix, slippage). |
+| `queue.stalled` | À surveiller | Des rachats attendent depuis longtemps | Vérifier que le rachat chez le partenaire est parti (cycle partenaire). |
+| `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |
+| `partner.allowance` | À surveiller | Plafond journalier du Safe atteint | Rien, sauf si des rachats attendent. |
+| `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |
+| `partner.redeem` | À surveiller | Le rachat chez le partenaire a échoué | Lire le détail si ça se répète. |
+| `partner.preflight` | À surveiller | Le partenaire n'est pas utilisable | Lire le détail ; contacter le partenaire si ça dure. |
+| `partner.order_expired` | À surveiller | Un ordre chez le partenaire a expiré sans être exécuté | Runbook, section cycle partenaire. |
+| `step.error` | À surveiller | Une étape du keeper a échoué | Lire le détail ; souvent un RPC ou une transaction refusée. |
+| `step.exit` | À surveiller | Une étape s'est arrêtée en erreur | Regarder les logs Fly ; la boucle relance au tour suivant. |
+| `freeze.dry` | Info | Gel simulé (dry-run) | Rien. |
+| `unknown` | À surveiller | Alerte non classée | Lire le détail. |
+
+## Tester
+
+```sh
+python3 -m unittest discover -s scripts/tests      # la logique (niveaux, rappels, résolu, rapport)
+ALERT_TELEGRAM_TOKEN=... ALERT_TELEGRAM_CHAT=... ALERT_STATE=/tmp/a.json \
+  python3 scripts/alert.py alert "[keeper.down] test"   # un vrai message dans le groupe
+```
+
+La table ci-dessus se régénère avec `python3 scripts/alert.py catalog`.
