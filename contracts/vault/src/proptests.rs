@@ -124,21 +124,19 @@ impl World<'_> {
                     self.net_in += a;
                 }
             }
+            // exits are queue-only: the synchronous ones always refuse
             Op::Withdraw(u, p) => {
                 let who = &self.users[u];
-                let a = v.max_withdraw(who) * p as i128 / 100;
-                if a > 0 && v.try_withdraw(&a, who, who, who).is_ok() {
-                    self.net_in -= a;
-                }
+                let a = (self.bal(u) * p as i128 / 100).max(1);
+                assert!(
+                    v.try_withdraw(&a, who, who, who).is_err(),
+                    "withdraw refused"
+                );
             }
             Op::Redeem(u, p) => {
                 let who = &self.users[u];
-                let s = v.max_redeem(who) * p as i128 / 100;
-                if s > 0 {
-                    if let Ok(Ok(a)) = v.try_redeem(&s, who, who, who) {
-                        self.net_in -= a;
-                    }
-                }
+                let s = (self.bal(u) * p as i128 / 100).max(1);
+                assert!(v.try_redeem(&s, who, who, who).is_err(), "redeem refused");
             }
             Op::Request(u, p) => {
                 let s = self.bal(u) * p as i128 / 100;
@@ -241,15 +239,10 @@ impl World<'_> {
             self.net_in + self.pnl,
             "conservation"
         );
-        // synchronous exits never draw on what the queue is owed: after any
-        // one holder leaves, every pending request is still fully covered
-        let owed = v.preview_mint(&v.pending_shares());
+        let _ = liquid;
         for u in &self.users {
-            assert!(v.max_withdraw(u) <= liquid, "max_withdraw <= liquid");
-            assert!(
-                v.max_withdraw(u) <= (liquid - owed).max(0),
-                "sync exits leave the queue covered"
-            );
+            assert_eq!(v.max_withdraw(u), 0, "no synchronous exit");
+            assert_eq!(v.max_redeem(u), 0, "no synchronous exit");
         }
     }
 }
@@ -282,18 +275,27 @@ proptest! {
             w.mint.mint(&w.v.address, &deployed);
             w.eng.set_value(&0);
         }
-        w.v.process_redeems(&1_000);
-        prop_assert_eq!(w.v.pending_shares(), 0);
-        for i in 0..USERS {
-            let s = w.v.max_redeem(&w.users[i]);
-            if s > 0 {
-                w.net_in -= w.v.redeem(&s, &w.users[i], &w.users[i], &w.users[i]);
+        // every holder queues what they hold (a position under the queue's
+        // minimum leaves through the market instead). Rounds: once the large
+        // holders are paid, the held-surplus cap (half the gross) can lift a
+        // position that was just under the minimum above it (CI case)
+        for _round in 0..3 {
+            for i in 0..USERS {
+                let b = w.v.balance(&w.users[i]);
+                if b > 0 {
+                    let _ = w.v.try_request_redeem(&b, &w.users[i]);
+                }
             }
+            w.v.process_redeems(&1_000);
+            prop_assert_eq!(w.v.pending_shares(), 0);
+        }
+        for i in 0..USERS {
             if w.v.claimable(&w.users[i]) > 0 {
                 w.net_in -= w.v.claim(&w.users[i]);
             }
-            // dust that rounds to zero assets may remain
-            prop_assert!(w.v.preview_redeem(&w.v.balance(&w.users[i])) == 0);
+            prop_assert!(
+                w.v.preview_redeem(&w.v.balance(&w.users[i])) < crate::queue::MIN_REQUEST_ASSETS
+            );
         }
         prop_assert_eq!(w.v.reserved_assets(), 0);
         w.check();

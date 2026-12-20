@@ -239,7 +239,7 @@ fi
 # deposits, once the confirmer (the guardian watchdog, which reads the fund NAV
 # on its own RPCs) confirms them. Without one, rises never apply. The oracle
 # guard (source age, push interval, entry floor) and the vault limits (freshness
-# gates, instant-exit budget and fee) start at their contract defaults.
+# gates) start at their contract defaults. Exits are queue-only.
 CONFIRMER=${CONFIRMER:-$GUARDIAN}
 if [ -n "$CONFIRMER" ]; then
   step "[ \"\$(view $ORACLE confirmer)\" = '\"$CONFIRMER\"' ]" \

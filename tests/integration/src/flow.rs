@@ -167,11 +167,10 @@ fn deposit_allocate_earn_queue_and_exit() {
     let alice_value = s.vault.preview_redeem(&s.vault.balance(&alice));
     assert!(alice_value > 601 * USDC);
 
-    // 5. Alice wants out entirely: more than the vault holds, so she queues.
-    assert!(s.vault.max_redeem(&alice) < s.vault.balance(&alice));
+    // 5. Alice wants out entirely: exits are queue-only.
+    assert_eq!(s.vault.max_redeem(&alice), 0);
     let shares = s.vault.balance(&alice);
     s.vault.request_redeem(&shares, &alice);
-    assert_eq!(s.vault.max_withdraw(&bob), 0); // liquidity is owed to the queue
     assert_eq!(s.vault.process_redeems(&5), 0); // not enough liquidity
 
     // 6. The partner redeems part of the position; the operator bridges the USDC
@@ -193,7 +192,6 @@ fn deposit_allocate_earn_queue_and_exit() {
     let bob_value = s.vault.preview_redeem(&s.vault.balance(&bob));
     assert!(bob_value > 400 * USDC && bob_value < 402 * USDC);
     assert_eq!(s.vault.pending_shares(), 0);
-    assert!(s.vault.max_withdraw(&bob) > 0);
 }
 
 #[test]
@@ -344,9 +342,10 @@ fn fully_invested<'a>(unlock: u64) -> System<'a> {
 }
 
 /// Audit PoC: deposit `d` just before the weekly +0.1% push (visible on
-/// Ethereum first), exit `hold` seconds after it. With no reserve the
-/// attacker's own deposit is the free liquidity it exits with. Returns its
-/// profit: USDC out plus what its remaining shares redeem for, minus `d`.
+/// Ethereum first), queue the whole position `hold` seconds after it. Exits
+/// are queue-only, so the attacker cannot cash out at once (its own deposit
+/// is deployed or owed); what it can capture is the quote its request
+/// records, which the queue pays at most. Returns that quote minus `d`.
 fn front_run(s: &System, d: i128, hold: u64) -> i128 {
     s.at(T_DEPOSIT);
     let mallory = s.user(d);
@@ -355,10 +354,12 @@ fn front_run(s: &System, d: i128, hold: u64) -> i128 {
     s.oracle
         .push(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
     s.at(T_PUSH + hold);
-    let out = s.vault.max_withdraw(&mallory);
-    s.vault.withdraw(&out, &mallory, &mallory, &mallory);
-    let left = s.vault.preview_redeem(&s.vault.balance(&mallory));
-    out + left - d
+    assert_eq!(s.vault.max_withdraw(&mallory), 0);
+    let shares = s.vault.balance(&mallory);
+    let quote = s.vault.preview_redeem(&shares);
+    let id = s.vault.request_redeem(&shares, &mallory);
+    assert_eq!(s.vault.redeem_request(&id).unwrap().assets, quote);
+    quote - d
 }
 
 #[test]
@@ -533,10 +534,7 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
 #[test]
 fn an_unconfirmed_fall_is_paid_by_exits_not_by_deposits() {
     let s = deploy();
-    s.vault.set_limits(&agama_vault::Limits {
-        fee_bps: 0,
-        ..agama_vault::DEFAULT_LIMITS
-    });
+    s.vault.set_limits(&agama_vault::DEFAULT_LIMITS);
     let alice = s.user(1_000 * USDC);
     s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
     s.engine.allocate(&s.partner.address, &(900 * USDC));

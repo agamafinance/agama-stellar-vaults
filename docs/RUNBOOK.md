@@ -166,14 +166,14 @@ with `force_price` at the confirmed NAV, vault paused.
 - `deposit` / `mint` revert with `NoAssets` (3006); `max_deposit` / `max_mint` return 0;
 - `process_redeems` returns 0 and does nothing, with no event and no error (the keeper logs `waiting for
   liquidity`, which is misleading here);
-- synchronous `withdraw` / `redeem` still pay from free liquidity at the impaired price, `cancel_redeem` and
-  `claim` still work.
+- `cancel_redeem` and `claim` still work. Exits are queue-only, so the liquid USDC left stays in the vault until
+  the price recovers above 1% of par or the owner migrates (scenario 11).
 
 Owner actions: keep the vault paused while the recovery is assessed; if value is recovered (the partner repays, units
 revalued), force the recovered price while paused (a forced rise is released over `unlock_secs` like a push; a fall applies at once) and unpause once
 `total_assets × 100 ≥ total_supply`. If nothing will be recovered, there is no on-chain wind-down: holders exit by
-`cancel_redeem` (after `cancel_delay` ledgers) and synchronous `redeem` of their share of whatever liquid USDC is
-left, or the protocol migrates (scenario 11).
+`cancel_redeem` (after `cancel_delay` ledgers) and the protocol migrates (scenario 11): exits are queue-only, and
+the queue pays nothing while the vault is impaired.
 
 **Users see.** A lower share price; in the impaired state, deposits refused and a frozen queue.
 
@@ -415,8 +415,8 @@ Do not `allocate` while the queue waits: `release` refuses capital owed to the q
 If the vault is impaired, step 3 does nothing (scenario 3). Longer term the owner can keep a buffer with
 `set_reserve_floor --bps <BPS>` on the engine.
 
-**Users see.** `RedeemRequested` then nothing until `RedeemProcessed{assets}` and `claimable` > 0. Synchronous exits
-are bounded by free liquidity (`max_redeem`), the Soroswap pool remains.
+**Users see.** `RedeemRequested` then nothing until `RedeemProcessed{assets}` and `claimable` > 0. The Soroswap pool
+remains for an exit at market price.
 
 ## 8. Key compromise
 
@@ -426,7 +426,7 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 | --- | --- | --- |
 | Reporter | Push the FSHARE price up to 30 bps from both window anchors (two-day windows: ~0.6% a week at most) (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
 | Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
-| Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0% today): fewer instant exits, no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
+| Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0% today): no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
 | Ethereum operator (Safe signer or keeper EOA) | Post the partner orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask the partner not to match them meanwhile. |
 | Guardian | Halt the feed, pause the engine and the vault (a freeze, no theft). | `set_guardian --guardian <NEW_G>` on `$VAULT`, `$ENGINE`, `$ORACLE`; then resume (`force_price`, `unpause`). |
 | Owner | Everything: `set_engine` (after pausing) or `register_adapter` to a hostile contract, `set_bridge` to another recipient, `set_operator` + `set_bridge` None, `force_price`, `write_off_transit`, `set_limits` (`max_age` capped at 15 days, `MAX_PRICE_AGE`), `transfer_ownership` to itself. No on-chain recovery once the attacker controls the owner. | See below. |
@@ -575,12 +575,12 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 | 3011 | InvalidCancelDelay | `set_cancel_delay` above 17,280 ledgers |
 | 3012 | DepositsClosed | `deposit` / `mint` while the owner has closed deposits |
 | 3013 | NotGuardian | `guardian_pause` from an address that is not the guardian |
-| 3014 | InvalidLimits | `set_limits` outside its bounds (ages 0 or above 15 days, `user_bps` > `global_bps`, fee above 1%) |
+| 3014 | InvalidLimits | `set_limits` outside its bounds (ages 0 or above 15 days) |
+| 3015 | QueueOnly | `withdraw` / `redeem`: exits go through `request_redeem` |
 
 A `deposit`, `redeem` or `withdraw` that reverts with the adapter's `StalePrice` (6004, 7xxx for Etherfuse) while
 `total_assets` still reads is the vault's freshness gate (docs/NAV_PROTECTION.md): the last confirmed price is older
 than `trade_max_age` (6 h). Check that the keeper pushes and that the watchdog confirms rises (`pending_price`).
-Instant exits above the day's budget revert with `VaultExceededMaxRedeem` / `VaultExceededMaxWithdraw`: use the queue.
 
 ### Oracle (`contracts/oracle`, 4xxx)
 

@@ -128,6 +128,13 @@ impl Setup<'_> {
     fn deposit(&self, u: &Address, assets: i128) -> i128 {
         self.vault.deposit(&assets, u, u, u)
     }
+    /// Leaves through the queue with liquidity on hand: request, process,
+    /// claim. Returns the USDC received.
+    fn exit(&self, u: &Address, shares: i128) -> i128 {
+        self.vault.request_redeem(&shares, u);
+        self.vault.process_redeems(&100);
+        self.vault.claim(u)
+    }
     /// Simulates an adapter sending capital back to the vault.
     fn return_capital(&self, amount: i128) {
         self.usdc_admin.mint(&self.vault.address, &amount);
@@ -190,29 +197,35 @@ fn yield_raises_the_share_price() {
 }
 
 #[test]
-fn sync_exit_is_bounded_by_liquidity() {
+fn synchronous_exits_always_refuse() {
+    // Exits are queue-only: even a vault full of cash pays nobody at once.
     let s = setup();
     let alice = s.user(100 * USDC);
     s.deposit(&alice, 100 * USDC);
-    s.engine.pull(&(70 * USDC));
-    assert_eq!(s.vault.max_withdraw(&alice), 30 * USDC);
-    assert_eq!(s.vault.max_redeem(&alice), 30 * USDC);
-    assert!(s
-        .vault
-        .try_withdraw(&(31 * USDC), &alice, &alice, &alice)
-        .is_err());
-    s.vault.withdraw(&(30 * USDC), &alice, &alice, &alice);
-    assert_eq!(s.usdc.balance(&alice), 30 * USDC);
-    assert_eq!(s.vault.balance(&alice), 70 * USDC);
+    assert_eq!(s.vault.max_withdraw(&alice), 0);
+    assert_eq!(s.vault.max_redeem(&alice), 0);
+    let queue_only = Some(Ok(crate::VaultError::QueueOnly.into()));
+    assert_eq!(
+        s.vault.try_withdraw(&USDC, &alice, &alice, &alice).err(),
+        queue_only
+    );
+    assert_eq!(
+        s.vault.try_redeem(&USDC, &alice, &alice, &alice).err(),
+        queue_only
+    );
+    assert_eq!(s.usdc.balance(&alice), 0);
+    assert_eq!(s.vault.balance(&alice), 100 * USDC);
+    // the previews still quote what a queued request is worth today
+    assert_eq!(s.vault.preview_redeem(&(10 * USDC)), 10 * USDC);
+    assert_eq!(s.vault.preview_withdraw(&(10 * USDC)), 10 * USDC);
 }
 
 #[test]
-fn redeem_round_trip_without_deployment() {
+fn queue_round_trip_without_deployment() {
     let s = setup();
     let alice = s.user(50 * USDC);
     let shares = s.deposit(&alice, 50 * USDC);
-    let assets = s.vault.redeem(&shares, &alice, &alice, &alice);
-    assert_eq!(assets, 50 * USDC);
+    assert_eq!(s.exit(&alice, shares), 50 * USDC);
     assert_eq!(s.usdc.balance(&alice), 50 * USDC);
     assert_eq!(s.vault.total_supply(), 0);
 }
@@ -235,7 +248,7 @@ fn queued_redemption_lifecycle() {
     // supply unchanged: queued shares still earn
     assert_eq!(s.vault.total_supply(), 200 * USDC);
 
-    // a queue closes synchronous exits for everyone
+    // synchronous exits stay closed
     assert_eq!(s.vault.max_withdraw(&bob), 0);
     assert_eq!(s.vault.max_redeem(&bob), 0);
 
@@ -432,7 +445,7 @@ fn donation_attack_is_unprofitable_after_seed_deposit() {
 }
 
 #[test]
-fn a_dust_request_does_not_close_exits_or_allocation() {
+fn a_dust_request_does_not_close_allocation() {
     let s = setup();
     let alice = s.user(100 * USDC);
     let bob = s.user(10 * USDC);
@@ -440,10 +453,9 @@ fn a_dust_request_does_not_close_exits_or_allocation() {
     s.deposit(&bob, 10 * USDC);
     s.engine.pull(&(50 * USDC));
     s.vault.request_redeem(&USDC, &bob);
-    // liquidity is 60 USDC, one of it is owed to the queue
-    assert_eq!(s.vault.max_withdraw(&alice), 59 * USDC);
-    s.vault.withdraw(&(50 * USDC), &alice, &alice, &alice);
-    s.engine.pull(&(5 * USDC));
+    // liquidity is 60 USDC, one of it is owed to the queue: 59 may leave
+    s.engine.pull(&(59 * USDC));
+    assert!(s.engine.try_pull(&1).is_err());
     // the queue is still fully covered and is paid first
     assert_eq!(s.vault.process_redeems(&1), 1);
     assert_eq!(s.vault.claimable(&bob), USDC);
@@ -459,8 +471,6 @@ fn a_large_request_keeps_its_place() {
     s.engine.pull(&(150 * USDC));
     s.vault.request_redeem(&(80 * USDC), &bob);
     // 50 liquid, 80 owed: nothing may leave ahead of bob
-    assert_eq!(s.vault.max_withdraw(&alice), 0);
-    assert_eq!(s.vault.max_redeem(&alice), 0);
     assert!(s.engine.try_pull(&USDC).is_err());
 }
 
@@ -512,8 +522,9 @@ fn the_queue_refuses_dust_even_as_a_whole_position() {
     // 1-stroop balance and queue it ~30 times per transaction.
     assert!(s.vault.try_request_redeem(&(USDC / 2), &bob).is_err());
     assert!(s.vault.try_request_redeem(&1, &bob).is_err());
-    // a small position still leaves synchronously
-    s.vault.redeem(&(USDC / 2), &bob, &bob, &bob);
+    // a position under the minimum leaves through the market (Soroswap) or
+    // a transfer, never synchronously
+    assert!(s.vault.try_redeem(&(USDC / 2), &bob, &bob, &bob).is_err());
 }
 
 #[test]
@@ -579,7 +590,8 @@ fn deposits_and_exits_leave_a_sep41_trail() {
     let last = |s: &Setup| std::format!("{:?}", s.e.events().all().events());
     s.deposit(&alice, 100 * USDC);
     assert!(last(&s).contains("StringM(mint)"));
-    s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
+    s.vault.request_redeem(&(10 * USDC), &alice);
+    s.vault.process_redeems(&1);
     assert!(last(&s).contains("StringM(burn)"));
 }
 
@@ -685,8 +697,7 @@ fn closing_deposits_leaves_exits_open() {
     assert_eq!(s.vault.max_mint(&alice), 0);
     assert!(s.vault.try_deposit(&USDC, &alice, &alice, &alice).is_err());
     assert!(s.vault.try_mint(&USDC, &alice, &alice, &alice).is_err());
-    s.vault.redeem(&(10 * USDC), &alice, &alice, &alice);
-    s.vault.withdraw(&(10 * USDC), &alice, &alice, &alice);
+    assert_eq!(s.exit(&alice, 10 * USDC), 10 * USDC);
     s.vault.request_redeem(&(10 * USDC), &alice);
     s.vault.set_deposits_closed(&false);
     s.vault.deposit(&USDC, &alice, &alice, &alice);
@@ -744,7 +755,7 @@ fn a_held_surplus_does_not_make_a_solvent_vault_look_written_off() {
     s.engine.set_value(&(85 * USDC)); // a 15% loss on what is deployed
                                       // the held part is at most half the gross: never read as written off
     assert!(s.vault.total_assets() >= 95 * USDC / 2);
-    assert!(s.vault.max_redeem(&bob) > 0);
+    s.vault.request_redeem(&s.vault.balance(&bob), &bob);
     let carol = s.user(USDC);
     s.vault.deposit(&USDC, &carol, &carol, &carol);
 }
@@ -856,18 +867,6 @@ fn default_limits_and_bounds() {
             queue_max_age: crate::MAX_LIMIT_AGE + 1,
             ..ok.clone()
         },
-        crate::Limits {
-            global_bps: 10_001,
-            ..ok.clone()
-        },
-        crate::Limits {
-            user_bps: ok.global_bps + 1,
-            ..ok.clone()
-        },
-        crate::Limits {
-            fee_bps: crate::MAX_FEE_BPS + 1,
-            ..ok.clone()
-        },
     ];
     for l in bad.iter() {
         assert_eq!(
@@ -912,7 +911,6 @@ fn a_stale_price_stops_trades_but_not_the_queue_quote() {
     assert_eq!(s.vault.max_deposit(&alice), 0);
     assert_eq!(s.vault.max_redeem(&alice), 0);
     assert_eq!(s.vault.max_withdraw(&alice), 0);
-    assert!(s.vault.instant_left(&alice).is_none());
     // the trades revert
     let bob = s.user(10 * USDC);
     assert!(s.vault.try_deposit(&(10 * USDC), &bob, &bob, &bob).is_err());
@@ -924,80 +922,4 @@ fn a_stale_price_stops_trades_but_not_the_queue_quote() {
     s.engine.set_price_age(&l.queue_max_age);
     s.vault.process_redeems(&10);
     assert!(s.vault.claimable(&alice) > 0);
-}
-
-#[test]
-fn instant_exits_pay_a_fee_kept_by_the_vault() {
-    let s = setup();
-    s.vault.set_limits(&crate::Limits {
-        fee_bps: 5,
-        ..crate::OPEN_LIMITS
-    });
-    let alice = s.user(1_000 * USDC);
-    let bob = s.user(1_000 * USDC);
-    s.deposit(&alice, 1_000 * USDC);
-    s.deposit(&bob, 1_000 * USDC);
-    let out = s.vault.redeem(&(100 * USDC), &alice, &alice, &alice);
-    assert_eq!(out, 100 * USDC - 100 * USDC * 5 / 10_000);
-    // the fee raised the share price for those who stayed
-    assert!(s.vault.convert_to_assets(&(1_000 * USDC)) > 1_000 * USDC);
-    // withdraw: the receiver gets exactly `assets`, the fee comes on top
-    let before = s.usdc.balance(&bob);
-    let burnt = s.vault.withdraw(&(50 * USDC), &bob, &bob, &bob);
-    assert_eq!(s.usdc.balance(&bob) - before, 50 * USDC);
-    // more shares than the bare amount: the fee was burnt with them
-    assert!(burnt > s.vault.convert_to_shares(&(50 * USDC)));
-    assert!(s.vault.preview_withdraw(&(50 * USDC)) > s.vault.convert_to_shares(&(50 * USDC)));
-    // max_* already net of the fee: taking the max never reverts
-    let m = s.vault.max_withdraw(&bob);
-    s.vault.withdraw(&m, &bob, &bob, &bob);
-    let r = s.vault.max_redeem(&alice);
-    s.vault.redeem(&r, &alice, &alice, &alice);
-}
-
-#[test]
-fn instant_exits_are_capped_per_day_and_refill() {
-    let s = setup();
-    s.vault.set_limits(&crate::Limits {
-        global_bps: 100,
-        user_bps: 50,
-        fee_bps: 0,
-        ..crate::OPEN_LIMITS
-    });
-    let users: std::vec::Vec<Address> = (0..3).map(|_| s.user(1_000 * USDC)).collect();
-    for u in users.iter() {
-        s.deposit(u, 1_000 * USDC);
-    }
-    // 3,000 in the vault: 30 a day for all, 15 per owner
-    assert_eq!(
-        s.vault.instant_left(&users[0]),
-        Some((30 * USDC, 15 * USDC))
-    );
-    assert_eq!(s.vault.max_withdraw(&users[0]), 15 * USDC);
-    s.vault
-        .withdraw(&(15 * USDC), &users[0], &users[0], &users[0]);
-    assert_eq!(s.vault.max_withdraw(&users[0]), 0);
-    // the large exit does not shrink the others' budget
-    assert_eq!(s.vault.max_withdraw(&users[1]), 15 * USDC);
-    s.vault
-        .withdraw(&(15 * USDC), &users[1], &users[1], &users[1]);
-    // the vault-wide budget is spent: the third owner goes to the queue
-    assert_eq!(s.vault.max_withdraw(&users[2]), 0);
-    assert_eq!(s.vault.max_redeem(&users[2]), 0);
-    assert!(s
-        .vault
-        .try_withdraw(&USDC, &users[2], &users[2], &users[2])
-        .is_err());
-    s.vault.request_redeem(&(10 * USDC), &users[2]);
-    // half a day later, about half the vault-wide budget is back (the base
-    // moved with the exits)
-    s.e.ledger()
-        .set_timestamp(s.e.ledger().timestamp() + 43_200);
-    let half = s.vault.max_withdraw(&users[2]);
-    assert!(half > 14 * USDC && half <= 15 * USDC, "{half}");
-    // a full day later, all of it
-    s.e.ledger()
-        .set_timestamp(s.e.ledger().timestamp() + 43_200);
-    let cap = s.vault.total_assets() * 50 / 10_000;
-    assert_eq!(s.vault.instant_left(&users[0]).unwrap().1, cap);
 }

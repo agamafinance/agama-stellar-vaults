@@ -953,7 +953,7 @@ def main():
                     help="fee payer and simulation source; needs no role, any funded account works")
     ap.add_argument("--refresh", type=int, default=3600,
                     help="re-push an unchanged price after this many seconds (well under the vault's "
-                         "trade_max_age, 6 h, past which deposits and instant exits stop)")
+                         "trade_max_age, 6 h, past which deposits stop)")
     ap.add_argument("--interval", type=int, default=300)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="simulate only, send no transaction")
