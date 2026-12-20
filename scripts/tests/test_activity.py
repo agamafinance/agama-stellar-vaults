@@ -70,7 +70,7 @@ class Activity(unittest.TestCase):
     def test_big_deposit_message(self):
         ev = activity.simplify(EVENTS[:1], VAULT)[0]
         text = activity.big_message(ev, 1.002, "testnet", "Agama testnet")
-        self.assertTrue(text.startswith("💰 Gros dépôt · Agama testnet\n50 000.00 USDC déposés par GALI…BBBB"))
+        self.assertTrue(text.startswith("💰 Dépôt · Agama testnet\n50 000.00 USDC déposés par GALI…BBBB"))
         self.assertIn("stellar.expert/explorer/testnet/tx/" + "ab" * 32, text)
 
     def test_big_exit_request_is_valued_at_the_share_price(self):
@@ -89,6 +89,18 @@ class Activity(unittest.TestCase):
         self.assertIn("Entrées 50 200.00 USDC, demandes de sortie ≈ 150.00 USDC", text)
         self.assertIn("Valeur du vault maintenant : 50 100.00 USDC", text)
         self.assertNotIn("brûlés", text)
+
+
+    def test_daily_recap(self):
+        day = activity.new_day(0, {"total": 1000.0, "supply": 1000.0})
+        activity.add_day(day, activity.simplify(EVENTS, VAULT), 1.0)
+        text = activity.daily(day, 86400, {"total": 51_060.0, "supply": 50_900.0, "queue_shares": 0}, "Agama testnet")
+        self.assertTrue(text.startswith("🗓️ Récap 1 j 0 h · Agama testnet"))
+        self.assertIn("Entré : 50 200.00 USDC (2 dépôts, 2 déposants)", text)
+        self.assertIn("Sorti : 151.00 USDC (1 rachat payé)", text)
+        self.assertIn("Solde net : +50 049.00 USDC", text)
+        self.assertIn("Valeur du vault : 1 000.00 USDC → 51 060.00 USDC (+50 060.00 USDC)", text)
+        self.assertIn("dont flux +50 049.00 USDC, rendement +11.00 USDC", text)
 
 
 class Main(unittest.TestCase):
@@ -120,7 +132,7 @@ class Main(unittest.TestCase):
         self.assertEqual((posts, st["cursor"], st["events"]), ([], 500, []))
 
     def test_big_deposit_at_once_and_digest_after_the_hour(self):
-        st = {"vault": VAULT, "cursor": 400, "events": [], "since": 9_000}
+        st = {"vault": VAULT, "cursor": 400, "events": [], "since": 9_000, "day": activity.new_day(9_000, {})}
         posts, st = self.run_main(EVENTS, st)
         self.assertEqual(len(posts), 1)
         self.assertFalse(posts[0][1])  # with sound
@@ -130,8 +142,17 @@ class Main(unittest.TestCase):
         self.assertTrue(posts[0][1])  # the digest is silent
         self.assertEqual(st["events"], [])
 
+    def test_daily_recap_is_sent_even_on_a_quiet_day(self):
+        st = {"vault": VAULT, "cursor": 400, "events": [], "since": 9_000,
+              "day": activity.new_day(0, {})}
+        posts, st = self.run_main([], st, now=90_000)
+        self.assertEqual(len(posts), 1)
+        self.assertIn("Entré : 0.00 USDC (0 dépôt, 0 déposant)", posts[0][0])
+        self.assertEqual(st["day"]["since"], 90_000)
+
     def test_quiet_hour_sends_nothing(self):
-        posts, st = self.run_main([], {"vault": VAULT, "cursor": 400, "events": [], "since": 0})
+        posts, st = self.run_main([], {"vault": VAULT, "cursor": 400, "events": [], "since": 0,
+                                       "day": activity.new_day(0, {})})
         self.assertEqual(posts, [])
         self.assertEqual(st["since"], 10_000)
 

@@ -64,10 +64,10 @@ jour = le keeper est arrêté** (healthchecks.io prévient aussi par mail quand 
 En plus des alertes, le keeper suit les événements du vault ([`scripts/activity.py`](../scripts/activity.py), à
 chaque tour, donc toutes les 15 min au plus) :
 
-- **tout de suite, avec son** : un dépôt ou une demande de rachat de 10 000 USDC ou plus (`ACTIVITY_BIG_USDC`) ;
+- **tout de suite, avec son** : un dépôt ou une demande de rachat de 1 000 USDC ou plus (`ACTIVITY_BIG_USDC`) ;
 
 ```
-💰 Gros dépôt · Agama testnet
+💰 Dépôt · Agama testnet
 50 000.00 USDC déposés par GALI…BBBB
 (49 900.00 agUSD reçus)
 https://stellar.expert/explorer/testnet/tx/…
@@ -92,9 +92,26 @@ Entrées 50 200.00 USDC, demandes de sortie ≈ 150.00 USDC
 Valeur du vault maintenant : 50 100.00 USDC
 ```
 
+- **une fois par 24 h, sans son, même un jour calme** (`ACTIVITY_DAY_SECS`) : le récap de la journée. Ce qui est
+  entré, ce qui est sorti (rachats payés), le solde net, et la variation de la valeur du vault séparée en flux
+  (entrées moins sorties) et rendement (ce que le fonds a rapporté).
+
+```
+🗓️ Récap 1 j 0 h · Agama testnet
+
+Entré : 50 200.00 USDC (2 dépôts, 2 déposants)
+Sorti : 151.00 USDC (1 rachat payé)
+Solde net : +50 049.00 USDC
+Demandes de rachat : 1, ≈ 150.00 USDC
+
+Valeur du vault : 1 000.00 USDC → 51 060.00 USDC (+50 060.00 USDC)
+  dont flux +50 049.00 USDC, rendement +11.00 USDC
+Prix de l'agUSD : 1.000000 → 1.003143 (+31.4 bp)
+```
+
 Ce qui n'y figure pas : les achats et ventes d'agUSD dans la pool agUSD/USDC (ce ne sont pas des événements du
 vault) et les transferts d'agUSD entre personnes. Les seuils se changent sans redéployer le code :
-`fly secrets set ACTIVITY_BIG_USDC=50000 -a agama-keeper-testnet`.
+`fly secrets set ACTIVITY_BIG_USDC=5000 -a agama-keeper-testnet`.
 
 ## Ce qui ne déclenche pas d'alerte, et pourquoi
 
