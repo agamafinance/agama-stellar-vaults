@@ -96,6 +96,7 @@ RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one 
 SETTLE_HOLD = {"nav.read", "nav.stale", "price.held", "price.source_old", "feed.halted", "feed.empty"}
 SETTLE_HOLD_ROUNDS = 4
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
+RPC_DOWN_ALONE = 6 * 3600  # one RPC down this long is reported; two or more down at once are reported at once
 # Watchdog NAV check (price_check). The keeper relays the NAV within 1 bp and confirms a fall over two
 # rounds, so a Stellar price above the NAV for longer than that, or by more than any relay lag, is not normal.
 NAV_ABOVE_BPS = 2      # tolerance above the NAV: the keeper's 1 bp filter plus rounding
@@ -329,6 +330,7 @@ class Keeper:
                     self.log("WARN", f"fund share: RPC {host(u)} is {median - h} blocks behind; set aside")
                     live.remove(u)
                     heads.remove(h)
+        self.rpc_health(live)
         if len(live) < self.t["min_rpcs"]:
             raise Disagreement(f"only {len(live)} RPCs on chain {self.t['chain']}, need {self.t['min_rpcs']}")
         number = min(heads) - self.t["confirmations"]
@@ -338,6 +340,33 @@ class Keeper:
         if int(blk["number"], 16) != number:
             raise Disagreement(f"block {number}: RPCs returned block {int(blk['number'], 16)}")
         return number, ts, blk["hash"], live, max(heads) - min(heads)
+
+    def rpc_health(self, live, now=None):
+        """How many Ethereum RPCs still answer, once per round. rpc.low (urgent): at or under the quorum, one more
+        loss and the fund NAV is no longer read (no price, no exits paid). rpc.down: two or more down, or one down
+        for RPC_DOWN_ALONE. One RPC missing a single round is only logged (public RPCs drop requests)."""
+        now = now or int(time.time())
+        rpcs, need = self.t["rpcs"], self.t["min_rpcs"]
+        since = self.s.setdefault("rpc_down_since", {})
+        for u in rpcs:
+            if u in live:
+                since.pop(u, None)
+            else:
+                since.setdefault(u, now)
+        if self.s.get("rpc_checked") == self.s["round"]:
+            return
+        self.s["rpc_checked"] = self.s["round"]
+        down = [u for u in rpcs if u not in live]
+        if not down:
+            return
+        names = ", ".join(f"{host(u)} ({(now - since[u]) // 60} min)" for u in down)
+        msg = f"{len(live)}/{len(rpcs)} Ethereum RPCs answer (quorum {need}); down: {names}"
+        if len(live) <= need:
+            self.alert("rpc.low", msg)
+        elif len(down) >= 2 or now - since[down[0]] >= RPC_DOWN_ALONE:
+            self.alert("rpc.down", msg)
+        else:
+            self.log("WARN", msg)
 
     def startup_checks(self):
         """M3: Master Vault and asset decimals, read with the RPC quorum."""
