@@ -127,11 +127,11 @@ contract TreasuryForkTest is Test {
         safe = d.safe;
         TreasuryDeploy.check(d, owners, 2, bot);
 
-        // The partner's operator (Agama's testnet account on the dedicated set) KYCs the Safe and funds it.
-        vm.startPrank(A.PARTNER_OPERATOR);
+        // The partner's operator (Agama's testnet account on the dedicated set) KYCs the Safe. The USDC is
+        // dealt: the operator's live Sepolia balance moves with testnet use.
+        vm.prank(A.PARTNER_OPERATOR);
         IKyc(A.KYC).mint(safe, uint256(uint160(safe)));
-        IERC20(A.USDC).transfer(safe, 2_000e6);
-        vm.stopPrank();
+        deal(A.USDC, safe, 2_000e6);
     }
 
     modifier onlyFork() {
