@@ -78,6 +78,8 @@ def run(*args, timeout=300):
 TRANSFER = run("cast", "keccak", "Transfer(address,address,uint256)")
 STELLAR_DOMAIN = 27
 SLIPPAGE_BPS = 10  # minimum swap output: 0.1% under 1:1
+DAY = 86_400
+MIN_ORDER = 1_000_000  # 1 USDC (6 dp): smaller orders wait for the daily limit to refill
 REDEEM_MARGIN_BPS = 30  # extra units sold so swap and CCTP fees still cover the shortfall
 IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
 TOKEN_MESSENGER = {"testnet": "0x8FE6B999Dc680CCFDD5Bf7EB0974218be2542DAA",
@@ -162,7 +164,29 @@ class Cycle:
         self.net = d["network"]
         self.usdc = USDC_ETH[self.net]
         self.nonce = {}
+        # The Roles policy caps each approve and each day's orders, swaps and burns (docs/TREASURY.md): an
+        # order past a cap is refused, again every round. Orders stay 1% under the smallest cap (room for the
+        # AUSD/USDC rate and the fund's price), and all legs share one 24 h budget, exits served first.
+        pol = t.get("policy") or {}
+        caps = [int(pol[k]) for k in ("orderPerDay", "approveMax", "swapPerDay", "burnPerDay") if pol.get(k)]
+        self.cap = min(caps) * 99 // 100 if caps else None
         self.save = lambda: None  # main() sets it: the state is written after every on-chain step
+
+    # ------------------------------------------------------------ daily budget
+
+    def budget(self, st, now=None):
+        """USDC (6 dp) the policy still allows in the rolling 24 h, or None without caps."""
+        if self.cap is None:
+            return None
+        now = now or time.time()
+        st["spent"] = [x for x in st.get("spent", []) if now - x[0] < DAY]
+        return max(self.cap - sum(x[1] for x in st["spent"]), 0)
+
+    def spend(self, st, usdc6):
+        st.setdefault("spent", []).append([int(time.time()), int(usdc6)])
+
+    def refill_in(self, st):
+        return int(min(x[0] for x in st["spent"]) + DAY - time.time()) if st.get("spent") else 0
 
     # ------------------------------------------------------------ plumbing
 
@@ -397,6 +421,15 @@ class Cycle:
             if have < usdc:
                 log("INFO", f"partner: {usdc / 1e6:,.2f} USDC in transit, {have / 1e6:,.2f} landed: waiting for CCTP")
                 return
+            left = self.budget(st)
+            if left is not None and left < MIN_ORDER:
+                log("INFO", f"partner: {usdc / 1e6:,.2f} USDC in transit; the policy's daily limit is used, next "
+                            f"order in {self.refill_in(st) // 3600} h {self.refill_in(st) % 3600 // 60:02d}")
+                return
+            if left is not None and usdc > left:
+                log("INFO", f"partner: {usdc / 1e6:,.2f} USDC in transit, {left / 1e6:,.2f} within today's limit: "
+                            "the rest goes in the next orders")
+                usdc = left
             log("INFO", f"partner: subscribe {usdc / 1e6:,.6f} USDC in transit")
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
@@ -404,6 +437,21 @@ class Cycle:
             o = {"usdc7": usdc * 10, "usdc": usdc, "ausd": None, "expiry": int(time.time()) + self.ttl,
                  "salt": "0x" + secrets.token_hex(32), "shares": None, "confirmed": False}
             st["order"] = o
+            self.spend(st, usdc)
+            o["budgeted"] = True
+            self.save()
+        elif o["ausd"] is None and not o.get("swapTx") and not o.get("budgeted") and self.cap is not None:
+            # an order from before the daily budget, nothing sent yet: bring it within the limit
+            left = self.budget(st)
+            if left < MIN_ORDER:
+                log("INFO", f"partner: order of {o['usdc'] / 1e6:,.2f} USDC waits for the policy's daily limit")
+                return
+            if o["usdc"] > left:
+                log("INFO", f"partner: order of {o['usdc'] / 1e6:,.2f} USDC cut to {left / 1e6:,.2f} by the "
+                            "policy's daily limit; the rest goes in the next orders")
+                o["usdc"], o["usdc7"] = left, left * 10
+            self.spend(st, o["usdc"])
+            o["budgeted"] = True
             self.save()
         if self.dry:
             log("INFO", f"partner: DRY-RUN, subscription in progress {o}")
@@ -439,6 +487,21 @@ class Cycle:
 
     # ------------------------------------------------------------ redemption
 
+    def within_budget(self, st, units, per_unit):
+        """Units (6 dp) cut to what the daily budget allows, and their USDC value (6 dp)."""
+        value = units * per_unit // 10 ** 6
+        left = self.budget(st)
+        if left is None or value <= left:
+            return units, value
+        if left < MIN_ORDER:
+            log("INFO", f"partner: redemption of {value / 1e6:,.2f} USDC waits for the policy's daily limit, "
+                        f"next order in {self.refill_in(st) // 3600} h {self.refill_in(st) % 3600 // 60:02d}")
+            return 0, 0
+        cut = left * 10 ** 6 // per_unit
+        log("INFO", f"partner: redemption of {value / 1e6:,.2f} USDC cut to {left / 1e6:,.2f} by the policy's daily "
+                    "limit; the rest goes in the next orders")
+        return cut, cut * per_unit // 10 ** 6
+
     def shortfall(self):
         """USDC (7 dp) the vault queue needs beyond the vault's liquidity and the adapter's idle USDC
         (which the keeper deallocates)."""
@@ -454,13 +517,18 @@ class Cycle:
             if units <= 0:
                 log("INFO", "partner: wind-down, no units left")
                 return
-            log("INFO", f"partner: wind-down, redeem all {units / 1e6:,.6f} units")
+            per_unit = int(self.call(p["masterVault"], "convertToAssets(uint256)(uint256)", 10 ** 6))
+            units, value = self.within_budget(st, units, per_unit)
+            if units <= 0:
+                return
+            log("INFO", f"partner: wind-down, redeem {units / 1e6:,.6f} units")
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
                 return
             r = {"units": units, "expiry": int(time.time()) + self.ttl, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
+            self.spend(st, value)
             self.save()
         if r is None:
             need7 = self.shortfall()
@@ -474,6 +542,9 @@ class Cycle:
             if units <= 0:
                 log("ALERT", f"[partner.queue_short] partner: queue short {need7 / 1e7:,.2f} USDC and no units held")
                 return
+            units, value = self.within_budget(st, units, per_unit)
+            if units <= 0:
+                return
             log("INFO", f"partner: queue short {need7 / 1e7:,.7f} USDC, redeem {units / 1e6:,.6f} units")
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
@@ -481,6 +552,7 @@ class Cycle:
             r = {"units": units, "expiry": int(time.time()) + self.ttl, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
+            self.spend(st, value)
             self.save()
         if self.dry:
             log("INFO", f"partner: DRY-RUN, redemption in progress {r}")
