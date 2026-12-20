@@ -5,8 +5,10 @@
 
 Each run reads the vault's events since the last run (Soroban RPC getEvents, paged: one request scans at most
 10,000 ledgers) and keeps them. It sends:
-  - at once, with sound: a deposit or an exit request of ACTIVITY_BIG_USDC or more (default 10,000);
-  - every ACTIVITY_DIGEST_SECS (default 3600), silently: the summary of the period, only if something happened.
+  - at once, with sound: a deposit or an exit request of ACTIVITY_BIG_USDC or more (default 1,000);
+  - every ACTIVITY_DIGEST_SECS (default 3600), silently: the summary of the period, only if something happened;
+  - every ACTIVITY_DAY_SECS (default 86400), silently, even on a quiet day: money in, money out, net, and the
+    vault's value change split into flows and performance.
 The first run starts at the current ledger (no history replayed). Amounts: USDC and agUSD both have 7 decimals.
 Needs the stellar CLI (XDR decoding) and the Telegram variables of scripts/alert.py.
 """
@@ -132,9 +134,9 @@ def value(ev, price):
 def big_message(ev, price, net, prefix):
     link = EXPLORER.format(net=net, tx=ev["tx"])
     if ev["kind"] == "deposit":
-        return (f"💰 Gros dépôt · {prefix}\n{usd(ev['usdc'])} déposés par {short(ev['who'])}\n"
+        return (f"💰 Dépôt · {prefix}\n{usd(ev['usdc'])} déposés par {short(ev['who'])}\n"
                 f"({alert.fnum(ev['agusd'])} agUSD reçus)\n{link}")
-    return (f"📤 Grosse demande de rachat · {prefix}\n{alert.fnum(ev['agusd'])} agUSD (≈ {usd(value(ev, price))}) "
+    return (f"📤 Demande de rachat · {prefix}\n{alert.fnum(ev['agusd'])} agUSD (≈ {usd(value(ev, price))}) "
             f"par {short(ev['who'])}\nElle sera payée quand les USDC reviendront du fonds.\n{link}")
 
 
@@ -171,6 +173,57 @@ def digest(events, since, now, price, status, prefix):
     return "\n".join(lines)
 
 
+def new_day(now, status):
+    price = status["total"] / status["supply"] if status.get("supply") else None
+    return {"since": now, "dep": 0.0, "dep_n": 0, "who": [], "req": 0.0, "req_n": 0, "paid": 0.0, "paid_n": 0,
+            "start_total": status.get("total"), "start_price": price}
+
+
+def add_day(day, events, price):
+    for e in events:
+        if e["kind"] == "deposit":
+            day["dep"] += e["usdc"]
+            day["dep_n"] += 1
+            if e["who"] not in day["who"]:
+                day["who"].append(e["who"])
+        elif e["kind"] == "redeem_requested":
+            day["req"] += value(e, price)
+            day["req_n"] += 1
+        elif e["kind"] == "redeem_processed":
+            day["paid"] += e["usdc"]
+            day["paid_n"] += 1
+
+
+def signed(x):
+    return ("+" if x >= 0 else "−") + usd(abs(x))
+
+
+def daily(day, now, status, prefix):
+    """The day's money in and out, and how the vault's value moved (flows vs performance)."""
+    net = day["dep"] - day["paid"]
+    lines = [f"🗓️ Récap {alert.duration(now - day['since'])} · {prefix}", "",
+             f"Entré : {usd(day['dep'])} ({day['dep_n']} dépôt{'s' if day['dep_n'] > 1 else ''}, "
+             f"{len(day['who'])} déposant{'s' if len(day['who']) > 1 else ''})",
+             f"Sorti : {usd(day['paid'])} ({day['paid_n']} rachat{'s' if day['paid_n'] > 1 else ''} payé"
+             f"{'s' if day['paid_n'] > 1 else ''})",
+             f"Solde net : {signed(net)}",
+             f"Demandes de rachat : {day['req_n']}, ≈ {usd(day['req'])}"]
+    if status.get("queue_shares"):
+        lines.append(f"Encore en file : {alert.fnum(status['queue_shares'])} agUSD")
+    end = status.get("total")
+    if end is not None and day.get("start_total") is not None:
+        change = end - day["start_total"]
+        lines += ["", f"Valeur du vault : {usd(day['start_total'])} → {usd(end)} ({signed(change)})",
+                  f"  dont flux {signed(net)}, rendement {signed(change - net)}"]
+    elif end is not None:
+        lines += ["", f"Valeur du vault : {usd(end)}"]
+    price = end / status["supply"] if end is not None and status.get("supply") else None
+    if price and day.get("start_price"):
+        bps = (price / day["start_price"] - 1) * 10_000
+        lines.append(f"Prix de l'agUSD : {day['start_price']:.6f} → {price:.6f} ({bps:+.1f} bp)")
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--deployment", required=True)
@@ -180,7 +233,8 @@ def main():
     d = json.load(open(a.deployment))
     net, vault = d["network"], d["contracts"]["vault"]
     url = os.environ.get("ACTIVITY_RPC") or RPC[net]
-    big = float(os.environ.get("ACTIVITY_BIG_USDC", "10000"))
+    big = float(os.environ.get("ACTIVITY_BIG_USDC", "1000"))
+    day_secs = int(os.environ.get("ACTIVITY_DAY_SECS", "86400"))
     every = int(os.environ.get("ACTIVITY_DIGEST_SECS", "3600"))
     prefix = f"Agama {net}"
     try:
@@ -206,6 +260,9 @@ def main():
     st["cursor"] = start if start is not None else cursor
     new = simplify(raw, vault)
     st["events"] += new
+    if "day" not in st:
+        st["day"] = new_day(time.time(), status)
+    add_day(st["day"], new, price)
     log("INFO", f"activity: {len(new)} new vault events, {len(st['events'])} waiting for the summary")
 
     for ev in new:
@@ -220,6 +277,9 @@ def main():
                 st["events"], st["since"] = [], now
         else:
             st["since"] = now
+    if now - st["day"]["since"] >= day_secs:
+        if alert.post(daily(st["day"], now, status, prefix), silent=True):
+            st["day"] = new_day(now, status)
     tmp = a.state + ".tmp"
     with open(tmp, "w") as f:
         json.dump(st, f)
