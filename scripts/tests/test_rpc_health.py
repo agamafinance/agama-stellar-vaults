@@ -68,5 +68,31 @@ class RpcHealth(unittest.TestCase):
         self.assertEqual(alert.CATALOG["rpc.down"][0], alert.WATCH)
 
 
+class Disagreement(unittest.TestCase):
+    def test_names_the_odd_rpc_and_the_differing_field(self):
+        a = {"number": "0xbce314", "hash": "0x86ab12cd34ef", "timestamp": "0x1"}
+        b = dict(a, hash="0x1f00e4aa99bb")
+        got = {RPCS[0]: a, RPCS[1]: a, RPCS[2]: b}
+        self.assertEqual(kp.disagreement(got),
+                         "hash 0x86ab12cd34: rpc0.example, rpc1.example; hash 0x1f00e4aa99: rpc2.example")
+
+    def test_pin_block_reads_again_once(self):
+        k = keeper()
+        calls = []
+
+        def pin():
+            calls.append(1)
+            if len(calls) == 1:
+                raise kp.Disagreement("eth_getBlockByNumber: RPCs disagree")
+            return "pinned"
+        k._pin_block = pin
+        kp.PIN_RETRY_SECS, saved = 0, kp.PIN_RETRY_SECS
+        try:
+            self.assertEqual(k.pin_block(), "pinned")
+        finally:
+            kp.PIN_RETRY_SECS = saved
+        self.assertEqual(k.logs[-1][0], "WARN")
+
+
 if __name__ == "__main__":
     unittest.main()
