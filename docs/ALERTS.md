@@ -131,6 +131,20 @@ Le Safe n'autorise le bot qu'à un montant par jour (Zodiac Roles : 10 000 USDC 
 tests (e2e, batterie), le plafond est atteint et le cycle partenaire s'arrête jusqu'au lendemain : c'est l'alerte
 🟠 `partner.allowance`. C'est normal, sauf si des rachats attendent.
 
+## Les RPC Ethereum
+
+Le keeper et le watchdog lisent la NAV du fonds et le Safe sur Ethereum par plusieurs RPC à la fois (6 en
+testnet, `partner.rpcs` du fichier de déploiement ; le watchdog peut avoir les siens avec `WATCH_RPCS`), et
+n'acceptent une lecture que si au moins 3 répondent la même chose. À chaque tour, ils comptent ceux qui répondent :
+
+- un seul RPC en panne : une ligne `WARN` dans les logs (les RPC publics ratent des requêtes) ; s'il est encore en
+  panne au bout de 6 h, 🟠 `rpc.down` ;
+- deux RPC ou plus en panne en même temps : 🟠 `rpc.down` tout de suite ;
+- plus que le minimum (3) ou moins : 🔴 `rpc.low`. Un de plus qui tombe et la NAV n'est plus lue : plus de prix
+  relayé, plus de rachats payés.
+
+Le message liste les RPC en panne et depuis combien de temps ; « Résolu » part quand ils répondent de nouveau.
+
 ## Catalogue
 
 Chaque ligne `ALERT` des scripts porte un code entre crochets ; une ligne sans code connu arrive comme « Alerte non
@@ -165,6 +179,8 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `confirm.mismatch` | URGENT | Hausse de prix proposée qui ne correspond pas à la NAV | Vérifier la clé du reporter ; le multisig peut la retirer. |
 | `confirm.failed` | À surveiller | La confirmation d'un prix a échoué | Lire le détail si ça se répète. |
 | `oracle.reporter` | URGENT | La clé du keeper n'est plus autorisée à publier | Le multisig ajoute le reporter, ou corriger le secret AGV_REPORTER_TOML. |
+| `rpc.low` | URGENT | Presque plus de RPC Ethereum | Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou WATCH_RPCS (watchdog), puis redéployer. |
+| `rpc.down` | À surveiller | Des RPC Ethereum ne répondent plus | Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou WATCH_RPCS (watchdog). |
 | `rpc.chain` | À surveiller | Un RPC Ethereum répond pour la mauvaise chaîne | Retirer ce RPC de PARTNER_RPCS ou WATCH_RPCS. |
 | `bond.halted` | URGENT | Le prix de l'obligation Etherfuse est gelé | Le multisig vérifie le prix Etherfuse puis force_price. |
 | `bond.sources` | À surveiller | Les sources de prix Etherfuse ne sont pas d'accord | Rien si c'est ponctuel. |
