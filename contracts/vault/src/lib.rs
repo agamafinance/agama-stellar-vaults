@@ -16,12 +16,12 @@
 //!
 //! 1. `total_assets` counts capital deployed through the Allocation Engine,
 //!    not only the USDC sitting on the vault.
-//! 2. Synchronous exits are bounded by the USDC on hand minus what the queue
-//!    is owed, so nobody can jump the queue.
-//! 3. When liquidity is short, holders queue their shares with
-//!    `request_redeem` (ERC-7540 style). Queued shares are paid the lower of
-//!    their value when requested and when processed; the USDC is then
-//!    claimable.
+//! 2. Exits are queue-only: holders queue their shares with `request_redeem`
+//!    (ERC-7540 style), and the synchronous `withdraw` / `redeem` refuse
+//!    (`max_*` report 0). Queued shares are paid the lower of their value when
+//!    requested and when processed; the USDC is then claimable. A holder who
+//!    wants out at once sells agUSD on the market (the Soroswap pool), which
+//!    never draws on the vault.
 //!
 //! ## Invariants
 //!
@@ -86,12 +86,14 @@ pub enum VaultError {
     NotGuardian = 3013,
     /// A limit outside its bounds (`set_limits`).
     InvalidLimits = 3014,
+    /// Exits go through the queue (`request_redeem`); `withdraw` and `redeem`
+    /// always refuse.
+    QueueOnly = 3015,
 }
 
-/// Bounds on `set_limits`: prices at most 15 days old (the adapters' own
-/// ceiling), a fee of at most 1%.
+/// Bound on `set_limits`: prices at most 15 days old (the adapters' own
+/// ceiling).
 pub const MAX_LIMIT_AGE: u64 = 15 * 86_400;
-pub const MAX_FEE_BPS: u32 = 100;
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,18 +219,14 @@ impl AgamaVaultContract {
         storage::cancel_delay(e)
     }
 
-    /// NAV protection (docs/NAV_PROTECTION.md): how old a price deposits,
-    /// instant exits and queue processing accept, and the instant-exit
-    /// budget and fee.
+    /// NAV protection (docs/NAV_PROTECTION.md): how old a price deposits and
+    /// queue processing accept.
     #[only_owner]
     pub fn set_limits(e: &Env, limits: Limits) {
         if limits.trade_max_age == 0
             || limits.queue_max_age == 0
             || limits.trade_max_age > MAX_LIMIT_AGE
             || limits.queue_max_age > MAX_LIMIT_AGE
-            || limits.global_bps > 10_000
-            || limits.user_bps > limits.global_bps
-            || limits.fee_bps > MAX_FEE_BPS
         {
             soroban_sdk::panic_with_error!(e, VaultError::InvalidLimits);
         }
@@ -238,17 +236,6 @@ impl AgamaVaultContract {
 
     pub fn limits(e: &Env) -> Limits {
         storage::limits(e)
-    }
-
-    /// Instant-exit budget left now: (vault-wide, for `owner`), in USDC.
-    /// `None` when the vault cannot be valued for a trade (stale price).
-    pub fn instant_left(e: &Env, owner: Address) -> Option<(i128, i128)> {
-        accounting::Snapshot::try_take_side(
-            e,
-            agama_interfaces::Side::Exit,
-            storage::limits(e).trade_max_age,
-        )
-        .map(|s| accounting::flow_left(e, &s, &owner))
     }
 
     #[only_owner]

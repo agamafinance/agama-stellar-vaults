@@ -7,7 +7,7 @@
 //! `total_assets` as the vault's own balance, and Agama's assets include the
 //! capital deployed through the Allocation Engine.
 
-use agama_interfaces::{AllocationEngineViewClient, Side, BPS};
+use agama_interfaces::{AllocationEngineViewClient, Side};
 use soroban_sdk::{panic_with_error, token, Address, Env};
 use stellar_contract_utils::{
     math::{i128_fixed_point::mul_div_with_rounding, Rounding},
@@ -15,12 +15,11 @@ use stellar_contract_utils::{
 };
 use stellar_tokens::{
     fungible::{
-        burnable::emit_burn,
         emit_mint,
         total_supply::{total_supply, TotalSupplyOverrides},
         ContractOverrides,
     },
-    vault::{emit_deposit, emit_withdraw, Vault, VaultOverrides, VaultTokenError},
+    vault::{emit_deposit, Vault, VaultOverrides, VaultTokenError},
 };
 
 use crate::{storage, VaultError};
@@ -226,9 +225,9 @@ fn to_assets(e: &Env, shares: i128, rounding: Rounding) -> i128 {
 }
 
 /// Liquid USDC not already spoken for by queued requests, valued at today's
-/// price and rounded up. Synchronous exits and releases to the engine draw
-/// only on this, so the queue is always served first, while a small request
-/// cannot close the door on everyone else.
+/// price and rounded up. Releases to the engine draw only on this, so the
+/// queue is always served first, while a small request cannot close the door
+/// on everyone else.
 /// The engine's value is supplied by the caller (the engine itself, which
 /// the vault cannot call back while it is the one calling).
 pub fn free_liquidity_given(e: &Env, deployed: i128) -> i128 {
@@ -337,103 +336,51 @@ impl VaultOverrides for AgamaVault {
         assets
     }
 
-    fn max_withdraw(e: &Env, owner: Address) -> i128 {
-        if pausable::paused(e) {
-            return 0;
-        }
-        try_exit(e).map_or(0, |s| max_withdraw_at(e, &s, &owner))
+    // Exits are queue-only (`request_redeem`, ERC-7540 style): nothing leaves
+    // the vault at once, so a wrong price can never be cashed out on the spot
+    // at the expense of the holders who stay, and the capital stays deployed.
+    // The SEP-56 synchronous exit surface stays, as the standard requires,
+    // reporting 0 and refusing.
+
+    fn max_withdraw(_e: &Env, _owner: Address) -> i128 {
+        0
     }
 
+    /// Shares a queued request for `assets` would need at today's exit price
+    /// (the queue then pays the lower of this and the price at processing).
     fn preview_withdraw(e: &Env, assets: i128) -> i128 {
-        exit(e).to_shares(e, gross_of(e, assets), Rounding::Ceil)
+        exit(e).to_shares(e, assets, Rounding::Ceil)
     }
 
     fn withdraw(
         e: &Env,
-        assets: i128,
-        receiver: Address,
-        owner: Address,
-        operator: Address,
+        _assets: i128,
+        _receiver: Address,
+        _owner: Address,
+        _operator: Address,
     ) -> i128 {
-        operator.require_auth();
-        if assets <= 0 {
-            panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
-        }
-        storage::bump_instance(e);
-        let snap = exit(e);
-        if pausable::paused(e) || assets > max_withdraw_at(e, &snap, &owner) {
-            panic_with_error!(e, VaultTokenError::VaultExceededMaxWithdraw);
-        }
-        // `assets` reach the receiver; the fee on top stays in the vault
-        let gross = gross_of(e, assets);
-        spend_flow(e, &snap, &owner, gross);
-        let shares = snap.to_shares(e, gross, Rounding::Ceil);
-        Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
-        emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
-        emit_burn(e, &owner, shares);
-        shares
+        panic_with_error!(e, VaultError::QueueOnly)
     }
 
-    fn max_redeem(e: &Env, owner: Address) -> i128 {
-        if pausable::paused(e) {
-            return 0;
-        }
-        try_exit(e).map_or(0, |s| max_redeem_at(e, &s, &owner))
+    fn max_redeem(_e: &Env, _owner: Address) -> i128 {
+        0
     }
 
+    /// What `shares` are worth at today's exit price: the quote a queued
+    /// request records (paid the lower of this and the price at processing).
     fn preview_redeem(e: &Env, shares: i128) -> i128 {
-        net_of(e, exit(e).to_assets(e, shares, Rounding::Floor))
+        exit(e).to_assets(e, shares, Rounding::Floor)
     }
 
-    fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
-        operator.require_auth();
-        if shares <= 0 {
-            panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
-        }
-        storage::bump_instance(e);
-        let snap = exit(e);
-        if pausable::paused(e) || shares > max_redeem_at(e, &snap, &owner) {
-            panic_with_error!(e, VaultTokenError::VaultExceededMaxRedeem);
-        }
-        let gross = snap.to_assets(e, shares, Rounding::Floor);
-        spend_flow(e, &snap, &owner, gross);
-        // the fee stays in the vault: the holders who stay keep it
-        let assets = net_of(e, gross);
-        if assets == 0 {
-            panic_with_error!(e, VaultTokenError::VaultZeroAssets);
-        }
-        Vault::withdraw_internal(e, &receiver, &owner, assets, shares, &operator);
-        emit_withdraw(e, &operator, &receiver, &owner, assets, shares);
-        emit_burn(e, &owner, shares);
-        assets
+    fn redeem(
+        e: &Env,
+        _shares: i128,
+        _receiver: Address,
+        _owner: Address,
+        _operator: Address,
+    ) -> i128 {
+        panic_with_error!(e, VaultError::QueueOnly)
     }
-}
-
-/// Gross value an owner can take out instantly: their shares' value, the
-/// free liquidity and both rolling budgets, whichever is lowest.
-fn instant_gross(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
-    let owned = s.to_assets(e, Vault::balance(e, owner), Rounding::Floor);
-    owned.min(instant_room(e, s, owner))
-}
-
-/// Free liquidity and both rolling budgets, whichever is lowest.
-fn instant_room(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
-    let (global, user) = flow_left(e, s, owner);
-    s.free(e).min(global).min(user).max(0)
-}
-
-fn max_withdraw_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
-    net_of(e, instant_gross(e, s, owner))
-}
-
-fn max_redeem_at(e: &Env, s: &Snapshot, owner: &Address) -> i128 {
-    let balance = Vault::balance(e, owner);
-    let liquid_shares = s.to_shares(e, instant_room(e, s, owner), Rounding::Floor);
-    let shares = balance.min(liquid_shares);
-    if net_of(e, s.to_assets(e, shares, Rounding::Floor)) == 0 {
-        return 0;
-    }
-    shares
 }
 
 // ------------------------------------------------ NAV protection (docs/NAV_PROTECTION.md)
@@ -443,98 +390,14 @@ fn entry(e: &Env) -> Snapshot {
     Snapshot::take_side(e, Side::Entry, storage::limits(e).trade_max_age)
 }
 
-/// Instant exits: the exit valuation, prices at most `trade_max_age` old.
+/// Exit previews: the exit valuation, prices at most `trade_max_age` old.
 fn exit(e: &Env) -> Snapshot {
     Snapshot::take_side(e, Side::Exit, storage::limits(e).trade_max_age)
-}
-
-fn try_exit(e: &Env) -> Option<Snapshot> {
-    Snapshot::try_take_side(e, Side::Exit, storage::limits(e).trade_max_age)
 }
 
 /// Queue processing: the exit valuation, prices at most `queue_max_age` old.
 pub fn queue_snapshot(e: &Env) -> Snapshot {
     Snapshot::take_side(e, Side::Exit, storage::limits(e).queue_max_age)
-}
-
-/// What the owner receives for `gross` of value: the fee, rounded up, stays.
-pub fn net_of(e: &Env, gross: i128) -> i128 {
-    let fee = storage::limits(e).fee_bps as i128;
-    if gross <= 0 || fee == 0 {
-        return gross.max(0);
-    }
-    gross - mul_div_with_rounding(e, gross, fee, BPS, Rounding::Ceil)
-}
-
-/// Value that must leave for `net` to reach the owner after the fee.
-pub fn gross_of(e: &Env, net: i128) -> i128 {
-    let fee = storage::limits(e).fee_bps as i128;
-    if net <= 0 || fee == 0 {
-        return net.max(0);
-    }
-    let mut gross = mul_div_with_rounding(e, net, BPS, BPS - fee, Rounding::Ceil);
-    while net_of(e, gross) < net {
-        gross += 1;
-    }
-    gross
-}
-
-/// Budget left in a rolling day: `cap` refills linearly over 24 h.
-fn left(cap: i128, flow: (i128, u64), now: u64) -> i128 {
-    cap - used_now(cap, flow, now)
-}
-
-/// What still counts of past exits: it decays at `cap` a day, or faster when
-/// more was used than the cap is now (the vault shrank), so a full day
-/// always clears it.
-fn used_now(cap: i128, flow: (i128, u64), now: u64) -> i128 {
-    let rate = cap.max(flow.0);
-    let refill = rate.saturating_mul(now.saturating_sub(flow.1).min(DAY) as i128) / DAY as i128;
-    (flow.0 - refill).max(0)
-}
-
-const DAY: u64 = 86_400;
-
-/// (vault-wide, per-owner) caps for the rolling day, in USDC. Measured on
-/// the vault before today's instant exits (`total + used`), so a large exit
-/// does not shrink the budget of the ones after it.
-fn caps(e: &Env, s: &Snapshot, l: &storage::Limits, now: u64) -> (i128, i128) {
-    // fixed point: the cap depends on the base, which includes what is used
-    // under the previous cap; one step from the stored flow is enough since
-    // refill only lowers `used`
-    let (used, at) = storage::global_flow(e);
-    let base0 = s.total().saturating_add(used);
-    let g0 = base0.saturating_mul(l.global_bps as i128) / BPS;
-    let base = s.total().saturating_add(used_now(g0, (used, at), now));
-    (
-        base.saturating_mul(l.global_bps as i128) / BPS,
-        base.saturating_mul(l.user_bps as i128) / BPS,
-    )
-}
-
-/// (vault-wide, per-owner) instant-exit budget left now.
-pub fn flow_left(e: &Env, s: &Snapshot, owner: &Address) -> (i128, i128) {
-    let l = storage::limits(e);
-    let now = e.ledger().timestamp();
-    let (g, u) = caps(e, s, &l, now);
-    (
-        left(g, storage::global_flow(e), now),
-        left(u, storage::user_flow(e, owner), now),
-    )
-}
-
-/// Records an instant exit of `gross` against both budgets (checked by the
-/// caller through `max_*_at`).
-fn spend_flow(e: &Env, s: &Snapshot, owner: &Address, gross: i128) {
-    let l = storage::limits(e);
-    let now = e.ledger().timestamp();
-    let (g, u) = caps(e, s, &l, now);
-    storage::set_global_flow(e, (used_now(g, storage::global_flow(e), now) + gross, now));
-    storage::set_user_flow(
-        e,
-        owner,
-        (used_now(u, storage::user_flow(e, owner), now) + gross, now),
-    );
 }
 
 /// 0 while paused, impaired, or when the vault cannot be valued for a deposit
