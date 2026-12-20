@@ -130,6 +130,15 @@ CATALOG = {
     "oracle.reporter": (URGENT, "La clé du keeper n'est plus autorisée à publier",
                         "Le compte reporter n'est pas dans la liste de l'oracle : plus aucun prix ne sera publié.",
                         "Le multisig ajoute le reporter, ou corriger le secret AGV_REPORTER_TOML.", True),
+    "rpc.low": (URGENT, "Presque plus de RPC Ethereum",
+                "Il reste juste le minimum de RPC Ethereum qui répondent (ou moins) : un de plus qui tombe et la "
+                "NAV n'est plus lue, donc plus de prix relayé ni de rachats payés.",
+                "Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou "
+                "WATCH_RPCS (watchdog), puis redéployer.", True),
+    "rpc.down": (WATCH, "Des RPC Ethereum ne répondent plus",
+                 "Deux RPC ou plus sont en panne, ou un seul depuis plus de 6 h. Le quorum tient encore.",
+                 "Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou "
+                 "WATCH_RPCS (watchdog).", True),
     "rpc.chain": (WATCH, "Un RPC Ethereum répond pour la mauvaise chaîne",
                   "Il est écarté, mais il faut le retirer de la configuration.",
                   "Retirer ce RPC de PARTNER_RPCS ou WATCH_RPCS.", False),

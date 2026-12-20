@@ -127,7 +127,7 @@
       "https://sepolia.gateway.tenderly.co",
       "https://sepolia.rpc.thirdweb.com",
       "https://ethereum-sepolia-public.nodies.app",
-      "https://1rpc.io/sepolia",
+      "https://sepolia.drpc.org",
       "https://eth-sepolia.api.onfinality.io/public"
     ],
     "minRpcs": 3,

@@ -82,7 +82,7 @@ FSHARE_UNLOCK_SECS=${FSHARE_UNLOCK_SECS:-$((7*DAY))}
 # Where the keeper reads the partner (see scripts/keeper.py): Sepolia staging.
 PARTNER_JSON=${PARTNER_JSON:-'{
     "evmChainId": 11155111,
-    "rpcs": ["https://ethereum-sepolia-rpc.publicnode.com", "https://1rpc.io/sepolia",
+    "rpcs": ["https://ethereum-sepolia-rpc.publicnode.com", "https://sepolia.drpc.org",
              "https://sepolia.gateway.tenderly.co", "https://sepolia.rpc.thirdweb.com"],
     "minRpcs": 3, "confirmations": 3,
     "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
