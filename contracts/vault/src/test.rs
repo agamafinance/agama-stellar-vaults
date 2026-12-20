@@ -923,3 +923,96 @@ fn a_stale_price_stops_trades_but_not_the_queue_quote() {
     s.vault.process_redeems(&10);
     assert!(s.vault.claimable(&alice) > 0);
 }
+
+// ---------------------------------------------------------------- SEP-41 burn
+
+#[test]
+fn burn_destroys_shares_and_gifts_the_remaining_holders() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    let supply = s.vault.total_supply();
+    let total = s.vault.total_assets();
+    let bob_worth = s.vault.preview_redeem(&s.vault.balance(&bob));
+    s.vault.burn(&alice, &(50 * USDC));
+    assert_eq!(s.vault.balance(&alice), 50 * USDC);
+    assert_eq!(s.vault.total_supply(), supply - 50 * USDC);
+    // the USDC stays: the remaining shares are worth more
+    assert_eq!(s.vault.total_assets(), total);
+    let after = s.vault.preview_redeem(&s.vault.balance(&bob));
+    assert!(after > bob_worth + 33 * USDC, "{bob_worth} -> {after}");
+    // and the gift is paid out through the queue like any value
+    assert!(s.exit(&bob, s.vault.balance(&bob)) > 133 * USDC);
+}
+
+#[test]
+fn burn_needs_the_holders_signature_and_balance() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    assert!(s.vault.try_burn(&alice, &(101 * USDC)).is_err());
+    assert!(s.vault.try_burn(&alice, &-1).is_err());
+    // signed by someone else: refused
+    let mallory = Address::generate(&s.e);
+    s.e.mock_auths(&[MockAuth {
+        address: &mallory,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "burn",
+            args: (alice.clone(), USDC).into_val(&s.e),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.vault.try_burn(&alice, &USDC).is_err());
+    s.e.mock_all_auths();
+    s.vault.burn(&alice, &USDC);
+    assert_eq!(s.vault.balance(&alice), 99 * USDC);
+}
+
+#[test]
+fn burn_from_spends_the_allowance() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    let bob = Address::generate(&s.e);
+    s.deposit(&alice, 100 * USDC);
+    assert!(s.vault.try_burn_from(&bob, &alice, &USDC).is_err());
+    let ledger = s.e.ledger().sequence();
+    s.vault.approve(&alice, &bob, &(10 * USDC), &(ledger + 100));
+    s.vault.burn_from(&bob, &alice, &(4 * USDC));
+    assert_eq!(s.vault.allowance(&alice, &bob), 6 * USDC);
+    assert_eq!(s.vault.balance(&alice), 96 * USDC);
+    assert!(s.vault.try_burn_from(&bob, &alice, &(7 * USDC)).is_err());
+}
+
+#[test]
+fn queued_shares_cannot_be_burned() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.vault.request_redeem(&(60 * USDC), &alice);
+    // the escrow is the vault's balance, and the vault grants no allowance
+    assert!(s
+        .vault
+        .try_burn_from(&alice, &s.vault.address, &USDC)
+        .is_err());
+    assert!(s.vault.try_burn(&alice, &(41 * USDC)).is_err());
+    s.vault.burn(&alice, &(40 * USDC));
+    assert_eq!(s.vault.pending_shares(), 60 * USDC);
+    s.vault.process_redeems(&10);
+    // her queued shares are paid their quote at request; what the burn added
+    // stays with the vault (held, released to the holders over time)
+    assert_eq!(s.vault.claim(&alice), 60 * USDC);
+}
+
+#[test]
+fn burn_leaves_a_sep41_burn_event() {
+    use soroban_sdk::testutils::Events as _;
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.vault.burn(&alice, &USDC);
+    let ev = std::format!("{:?}", s.e.events().all().events());
+    assert!(ev.contains("StringM(burn)"), "{ev}");
+}

@@ -146,6 +146,9 @@ does.
 | `cancel_possible_after_delay` | (satisfy) a request can be cancelled |
 | `cancel_delay_bounded` | the owner cannot set a delay above `MAX_CANCEL_DELAY_LEDGERS` (one day) |
 | `max_views_zero_when_paused` | while paused, `max_deposit`, `max_mint`, `max_withdraw`, `max_redeem` return 0 |
+| `burn_lowers_supply_by_amount` | SEP-41 `burn` lowers the supply by exactly the amount and leaves the escrowed shares and the claims untouched |
+| `burn_from_lowers_supply_by_amount` | the same for `burn_from` |
+| `burn_reachable` | vacuity guard: `burn` can succeed |
 | `sync_exits_closed` | `max_withdraw` and `max_redeem` are always 0: exits are queue-only (since 2026-12-20; replaces `max_withdraw_within_free`) |
 | `request_readable`, `request_reachable`, `cancel_reachable`, `process_pays_reachable` | (satisfy) vacuity guards: a stored request can be read, `request` / `cancel` can succeed, `process` can pay |
 

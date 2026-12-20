@@ -415,7 +415,45 @@ pub fn sync_exits_closed(e: Env) {
     cvlr_assert!(AgamaVault::max_redeem(&e, who) == 0);
 }
 
+/// SEP-41 `burn`: the supply falls by exactly the amount burned, and the
+/// queue's books (escrowed shares, USDC owed to claims) do not move.
+#[rule]
+pub fn burn_lowers_supply_by_amount(e: Env) {
+    let from = nondet_address();
+    let amount = amount();
+    let supply = total_supply(&e);
+    let pending = storage::pending_shares(&e);
+    let reserved = storage::reserved_assets(&e);
+    AgamaVaultContract::burn(e.clone(), from, amount);
+    cvlr_assert!(total_supply(&e) == supply - amount);
+    cvlr_assert!(storage::pending_shares(&e) == pending);
+    cvlr_assert!(storage::reserved_assets(&e) == reserved);
+}
+
+/// `burn_from` moves the books the same way as `burn`.
+#[rule]
+pub fn burn_from_lowers_supply_by_amount(e: Env) {
+    let spender = nondet_address();
+    let from = nondet_address();
+    let amount = amount();
+    let supply = total_supply(&e);
+    let pending = storage::pending_shares(&e);
+    AgamaVaultContract::burn_from(e.clone(), spender, from, amount);
+    cvlr_assert!(total_supply(&e) == supply - amount);
+    cvlr_assert!(storage::pending_shares(&e) == pending);
+}
+
 // ------------------------------------------------------------ vacuity guards
+
+/// Reachability: `burn` can succeed.
+#[rule]
+pub fn burn_reachable(e: Env) {
+    let from = nondet_address();
+    let amount = amount();
+    cvlr_assume!(amount > 0);
+    AgamaVaultContract::burn(e, from, amount);
+    cvlr_satisfy!(true);
+}
 
 /// Reachability: a stored request can be read (the queue rules that assume
 /// one are not vacuous).

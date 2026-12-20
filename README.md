@@ -19,7 +19,7 @@ flowchart LR
 
 | Contract | Path | Standards |
 | --- | --- | --- |
-| agUSD vault | `contracts/vault` | SEP-56, SEP-41 (OZ `FungibleVault`, `FungibleToken`), OZ `Ownable`, `Pausable` |
+| agUSD vault | `contracts/vault` | SEP-56 and the full SEP-41 surface, `burn`/`burn_from` included (OZ `FungibleVault`, `FungibleToken`, `TotalSupply`), plus an ERC-7540-style redemption queue; OZ `Ownable`, `Pausable` |
 | Allocation Engine | `contracts/allocation-engine` | OZ `Ownable`, `Pausable` |
 | Oracle | `contracts/oracle` | SEP-40, OZ `Ownable` |
 | Private credit adapter | `adapters/private-credit` | `StrategyAdapter`, reads SEP-40 |

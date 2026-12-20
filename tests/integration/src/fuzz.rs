@@ -226,6 +226,7 @@ pub enum A {
     Advance(u8, u16),
     DonateVault(Amt),
     DonateAdapter(Amt),
+    Burn(u8, Amt),
     Unauth(u8, u8),
 }
 
@@ -274,6 +275,7 @@ fn action() -> impl Strategy<Value = A> {
         6 => (any::<u8>(), any::<u16>()).prop_map(|(s, l)| A::Advance(s, l)),
         1 => amt().prop_map(A::DonateVault),
         1 => amt().prop_map(A::DonateAdapter),
+        1 => (u, amt()).prop_map(|(u, a)| A::Burn(u, a)),
         1 => (any::<u8>(), any::<u8>()).prop_map(|(k, u)| A::Unauth(k, u)),
     ]
 }
@@ -924,6 +926,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             | A::ForcePrice(..)
             | A::DonateVault(..)
             | A::DonateAdapter(..)
+            | A::Burn(..)
             | A::WriteOff(..)
             | A::HoldReceived(..)
             | A::ReleaseUnbooked(..) => {
@@ -1487,6 +1490,33 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             fx.up += amount;
             w.taint("donation");
             format!("donate_vault({amount})")
+        }
+        // SEP-41 burn: a gift of the burned shares' value to the other holders
+        A::Burn(u, x) => {
+            let (k, u) = w.user(*u);
+            fx.user_op = Some(k);
+            let shares = x.of(pre.bal[k]);
+            let r = rec("burn", w.vault.try_burn(&u, &shares));
+            if r.is_some() {
+                if shares > pre.bal[k] || shares < 0 {
+                    return Err(fail(
+                        w,
+                        "burn",
+                        format!("burned {shares} > balance {}", pre.bal[k]),
+                    ));
+                }
+                // valued at the price the jump check compares against: the
+                // last snapshot with a readable total (the current one may be
+                // stale)
+                let (ta, supply) = match (&w.base, pre.ta) {
+                    (Some(b), _) => (b.ta, b.supply),
+                    (None, Some(ta)) => (ta, pre.supply),
+                    (None, None) => (0, 0),
+                };
+                fx.up += shares * (ta + 1) / (supply + 1) + 1;
+                w.taint("burn");
+            }
+            format!("burn({k}, {shares}) -> {r:?}")
         }
         A::DonateAdapter(x) => {
             let amount = x.of(1_000 * USDC).max(1);

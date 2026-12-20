@@ -30,6 +30,8 @@ enum Op {
     Loss(u8),
     Pause(bool),
     Transfer(usize, usize, u8),
+    Burn(usize, u8),
+    BurnFrom(usize, usize, u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -48,7 +50,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (1i128..200).prop_map(|g| Op::Gain(g * USDC / 10)),
         1 => (1u8..30).prop_map(Op::Loss),
         1 => any::<bool>().prop_map(Op::Pause),
-        1 => (u.clone(), u, pct).prop_map(|(a, b, p)| Op::Transfer(a, b, p)),
+        1 => (u.clone(), u.clone(), pct.clone()).prop_map(|(a, b, p)| Op::Transfer(a, b, p)),
+        1 => (u.clone(), pct.clone()).prop_map(|(a, p)| Op::Burn(a, p)),
+        1 => (u.clone(), u, pct).prop_map(|(a, b, p)| Op::BurnFrom(a, b, p)),
     ]
 }
 
@@ -188,6 +192,28 @@ impl World<'_> {
                     let _ = v.try_pause(&self.owner);
                 } else {
                     let _ = v.try_unpause(&self.owner);
+                }
+            }
+            // a burn is a gift to the remaining holders: the assets stay
+            Op::Burn(u, p) => {
+                let s = self.bal(u) * p as i128 / 100;
+                if s > 0 {
+                    v.burn(&self.users[u], &s);
+                }
+                // the queue's escrow is never burnable
+                assert!(
+                    v.try_burn_from(&self.users[u], &v.address, &1).is_err(),
+                    "escrow burned"
+                );
+            }
+            Op::BurnFrom(a, b, p) => {
+                let s = self.bal(a) * p as i128 / 100;
+                if s > 0 {
+                    let (from, spender) = (&self.users[a], &self.users[b]);
+                    let live = self.e.ledger().sequence() + 100;
+                    v.approve(from, spender, &s, &live);
+                    v.burn_from(spender, from, &s);
+                    assert_eq!(v.allowance(from, spender), 0, "allowance spent");
                 }
             }
             Op::Transfer(a, b, p) => {
