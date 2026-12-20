@@ -10,10 +10,37 @@ import partner_cycle as pc  # noqa: E402
 E6 = 10 ** 6
 
 
-def cycle(cap_usdc=10_000):
+def cycle(cap_usdc=10_000, chain=None):
     c = object.__new__(pc.Cycle)
     c.cap = cap_usdc * E6 * 99 // 100 if cap_usdc else None
+    c.allowance_left = lambda legs, now: chain
     return c
+
+
+class Chain(unittest.TestCase):
+    """The Roles allowances read on chain, with v2's refill."""
+
+    def read(self, rows, now):
+        c = object.__new__(pc.Cycle)
+        c.d, c.roles, c.rpc = {"treasury": {"roleKey": "0x" + "00" * 32}}, "0xroles", "rpc"
+        outs = iter(rows)
+        fake = lambda *a, **k: "0xkey" if a[1] == "keccak" else "\n".join(f"{v} [x]" for v in next(outs))
+        with mock.patch.object(pc, "run", side_effect=fake):
+            return c.allowance_left(("swap", "order"), now)
+
+    def test_smallest_balance_and_its_refill(self):
+        rows = [(10_000 * E6, 10_000 * E6, 86_400, 5_523 * E6, 1_000), (10_000 * E6, 10_000 * E6, 86_400, 5_526 * E6, 1_000)]
+        self.assertEqual(self.read(rows, now=50_000), (5_523 * E6, 87_400))
+
+    def test_refilled_after_the_period(self):
+        rows = [(10_000 * E6, 10_000 * E6, 86_400, 2_000 * E6, 1_000)] * 2
+        self.assertEqual(self.read(rows, now=90_000), (10_000 * E6, 173_800))
+
+    def test_unreadable_falls_back(self):
+        c = object.__new__(pc.Cycle)
+        c.d, c.roles, c.rpc = {"treasury": {"roleKey": "0x00"}}, "0xroles", "rpc"
+        with mock.patch.object(pc, "run", side_effect=RuntimeError("rpc down")), mock.patch.object(pc, "log"):
+            self.assertIsNone(c.allowance_left(("swap",), 0))
 
 
 class Budget(unittest.TestCase):
@@ -25,6 +52,11 @@ class Budget(unittest.TestCase):
         self.assertEqual(c.budget(st, now=60_000), 3_900 * E6)
         self.assertEqual(c.budget(st, now=1_000 + pc.DAY), 7_900 * E6)  # the first one left the window
         self.assertEqual(st["spent"], [[50_000, 2_000 * E6]])
+
+    def test_the_onchain_allowance_bounds_the_budget(self):
+        c = cycle(chain=(5_523 * E6, 99_999))
+        self.assertEqual(c.budget({}, now=1), 5_523 * E6 * 99 // 100)
+        self.assertEqual(c.next_refill, 99_999)
 
     def test_no_policy_no_budget(self):
         self.assertIsNone(cycle(None).budget({}))
