@@ -21,11 +21,11 @@ DEP=${DEP:-deployments/testnet-app.json}
 NET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["network"])' "$DEP")
 ID="$HOME/.config/stellar/identity"
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
-export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama $NET guardian}"
+export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama $NET · watchdog}"
 
 if [ -z "${AGV_GUARDIAN_TOML:-}" ]; then
-  echo "ALERT missing secret AGV_GUARDIAN_TOML"
-  python3 scripts/alert.py send "🚨 missing secret AGV_GUARDIAN_TOML: the guardian watchdog is not running"
+  echo "ALERT [config.secret] missing secret AGV_GUARDIAN_TOML"
+  python3 scripts/alert.py alert "[config.secret] missing secret AGV_GUARDIAN_TOML: the guardian watchdog is not running"
   sleep 600; exit 1
 fi
 printf '%s\n' "$AGV_GUARDIAN_TOML" > "$ID/agv-guardian.toml" && chmod 600 "$ID/agv-guardian.toml"
@@ -33,12 +33,12 @@ echo "agv-guardian $(stellar keys address agv-guardian)"
 
 stop=0
 trap 'stop=1' TERM INT
-python3 scripts/alert.py send "guardian watchdog started (machine ${FLY_MACHINE_ID:-local}, every ${INTERVAL} s)"
+python3 scripts/alert.py info "Watchdog démarré (machine ${FLY_MACHINE_ID:-local}, un tour toutes les $((INTERVAL / 60)) min)"
 while [ "$stop" = 0 ]; do
   echo "=== watch $(date -u +%FT%TZ)"
   { python3 -u scripts/keeper.py --deployment "$DEP" --once --watch --caller agv-guardian --guardian agv-guardian \
       --state "$DATA/watch-state.json" --cycle-state /nonexistent --recon-rounds "$RECON_ROUNDS" \
-      --silent-after "$SILENT_AFTER" ${WATCH_RPCS:+--rpcs "$WATCH_RPCS"} || echo "ALERT watch round exited $?"; } 2>&1 | python3 -u scripts/alert.py tee
+      --silent-after "$SILENT_AFTER" ${WATCH_RPCS:+--rpcs "$WATCH_RPCS"} || echo "ALERT [step.exit] watch round exited $?"; } 2>&1 | python3 -u scripts/alert.py tee watch
   [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
     "$HEALTHCHECK_URL" >/dev/null 2>&1
   [ "$stop" = 1 ] && break

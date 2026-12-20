@@ -25,18 +25,13 @@ Round state (`keeper-state.json`, `relay-state.json`, `cycle-state.json`) lives 
 ## Alerts (Telegram)
 
 Every step's output goes through [`alert.py`](../../scripts/alert.py) `tee`: lines are logged as before, and each
-`ALERT` line is also sent to Telegram, prefixed `Agama testnet`. That covers a guardian freeze, a Safe/adapter
-gap, a stuck redemption, a failed step. To keep it quiet:
-
-- `WARN` lines (stale NAV relayed, one RPC out of six down) stay in the logs only;
-- the same alert (numbers ignored) is sent again at most every 6 h (`ALERT_REPEAT_SECS`);
-- a transient RPC error (rate limit, queue full, timeout) is sent only if it comes back the next round, together
-  with its "step exited 1" follow-up;
-- a start-up message, and a daily `keeper alive` heartbeat: no heartbeat for a day means the machine is down.
+`ALERT [code] ...` line becomes a French message saying how serious it is, what is happening and what to do, with
+the technical line under it. [docs/ALERTS.md](../../docs/ALERTS.md) explains the levels, the reminders, the
+"Résolu" messages and the daily report, and lists every code.
 
 ```sh
 printf 'ALERT_TELEGRAM_TOKEN=%s\nALERT_TELEGRAM_CHAT=%s\n' "$TOKEN" "$CHAT" | fly secrets import -a agama-keeper-testnet
-python3 scripts/alert.py send "test"          # locally, with the two variables exported
+python3 scripts/alert.py alert "[keeper.down] test"   # locally, with the two variables exported
 ```
 
 Token: create a bot with @BotFather. Chat id: send the bot a message, then read `chat.id` from
@@ -45,8 +40,8 @@ Token: create a bot with @BotFather. Chat id: send the bot a message, then read 
 ## Guardian watchdog (separate app)
 
 `agama-guardian-testnet` (London) runs [`watch.sh`](watch.sh) from the same image with only `AGV_GUARDIAN_TOML`,
-the Telegram secrets and its own `HEALTHCHECK_URL`: Safe/adapter reconciliation with the power to freeze (8 rounds,
-2 h) and keeper liveness (fund share price older than 3 h). The keeper machine has no guardian key.
+the Telegram secrets and its own `HEALTHCHECK_URL`: Safe/adapter reconciliation with the power to freeze (24 rounds
+of 5 min, 2 h) and keeper liveness (fund share price older than 3 h). The keeper machine has no guardian key.
 
 ```sh
 fly deploy . --config deploy/fly/watch.toml --dockerfile deploy/fly/Dockerfile --ha=false

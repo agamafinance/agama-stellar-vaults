@@ -14,8 +14,8 @@ DEP=${DEP:-deployments/testnet-app.json}
 NET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["network"])' "$DEP")
 ID="$HOME/.config/stellar/identity"
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
-export ALERT_STATE="$DATA/alert-state.json"
-die() { echo "ALERT $1"; python3 scripts/alert.py send "🚨 $1: the keeper is not running"; sleep 600; exit 1; }
+export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama $NET · keeper}"
+die() { echo "ALERT [config.secret] $1"; python3 scripts/alert.py alert "[config.secret] $1: the keeper is not running"; sleep 600; exit 1; }
 
 # A stop (deploy, restart) lands between steps: the step in progress finishes and saves its state.
 # The scripts also write their state after every on-chain step, so even a hard kill resumes cleanly.
@@ -58,37 +58,37 @@ elif [ -n "${PARTNER_OPERATOR_KEY:-}" ]; then
   die "PARTNER_OPERATOR_KEY must not be set on mainnet"
 fi
 
-# Telegram (ALERT_TELEGRAM_TOKEN + ALERT_TELEGRAM_CHAT secrets): every ALERT line of every
-# step goes through alert.py, which sends it (deduplicated, transient RPC errors only when
-# they repeat). Without the secrets alert.py only echoes.
-notify() { python3 -u scripts/alert.py tee; }
+# Telegram (ALERT_TELEGRAM_TOKEN + ALERT_TELEGRAM_CHAT secrets): every ALERT line of every step goes
+# through alert.py, which turns its code into a readable message (docs/ALERTS.md), reminds while it lasts
+# and says when it is resolved. Without the secrets alert.py only echoes.
+notify() { python3 -u scripts/alert.py tee "$1"; }
 keeper() {
   python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" "${STALE[@]}" \
-    "${SWEEP[@]}" --refresh 3600 --cycle-state "$DATA/cycle-state.json"
+    "${SWEEP[@]}" --refresh 3600 --cycle-state "$DATA/cycle-state.json" --status "$DATA/status.json"
 }
-python3 scripts/alert.py send "keeper started (machine ${FLY_MACHINE_ID:-local}, every ${INTERVAL} s)"
+python3 scripts/alert.py info "Keeper démarré (machine ${FLY_MACHINE_ID:-local}, un tour toutes les $((INTERVAL / 60)) min)"
 
 while true; do
   start=$(date +%s)
   echo "=== round $(date -u +%FT%TZ)"
-  { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify
+  { keeper || echo "ALERT [step.exit] keeper round exited $?"; } 2>&1 | notify keeper
   stopping
   { python3 -u scripts/cctp_relay.py --deployment "$DEP" --state "$DATA/relay-state.json" \
-    || echo "ALERT cctp relay exited $?"; } 2>&1 | notify
+    || echo "ALERT [step.exit] cctp relay exited $?"; } 2>&1 | notify cctp
   stopping
   : > /tmp/cycle.log
   if [ -f "$ID/agv-operator.toml" ]; then
     # the cycle books fills on Stellar with the operator key; without it (mainnet, by choice) a person does
     { python3 -u scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" \
-      || echo "ALERT partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify
+      || echo "ALERT [step.exit] partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify partner
   fi
   stopping
   if grep -q "partner: redemption received" /tmp/cycle.log; then
-    { keeper || echo "ALERT keeper round exited $?"; } 2>&1 | notify
+    { keeper || echo "ALERT [step.exit] keeper round exited $?"; } 2>&1 | notify keeper
   fi
   took=$(( $(date +%s) - start ))
   echo "=== round done in ${took} s; next in ${INTERVAL} s"
-  python3 scripts/alert.py heartbeat "keeper alive; last round ${took} s, Safe/adapter reconcile every ${INTERVAL} s"
+  python3 scripts/alert.py summary "$DATA/status.json" >/dev/null  # the daily report (once a day)
   # dead-man switch (optional): an outside monitor that alerts when these pings stop, e.g. healthchecks.io
   [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
     "$HEALTHCHECK_URL" >/dev/null 2>&1

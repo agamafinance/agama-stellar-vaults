@@ -49,3 +49,15 @@ jobs:
         env:
           SEPOLIA_RPC_URL: https://ethereum-sepolia-rpc.publicnode.com
         run: forge test -vv
+
+  ops:
+    # The keeper, watchdog and alert scripts: syntax, and the alert logic (docs/ALERTS.md).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Compile
+        run: python3 -m py_compile scripts/*.py
+      - name: Shell syntax
+        run: for f in deploy/fly/*.sh; do bash -n "$f"; done
+      - name: Alert tests
+        run: python3 -m unittest discover -s scripts/tests -v
