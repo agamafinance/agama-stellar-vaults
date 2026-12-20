@@ -321,9 +321,11 @@ shrinks the base. The fixed window allows up to twice the budget across a bounda
 
 ### Sweep: deposits to the partner
 
-The keeper's hourly round allocates the vault's liquid USDC to the partner
-adapter (curator) and dispatches the adapter's idle USDC through CCTP
-(operator), when the queue is empty and each leg is at least `--sweep-min`.
+Once an hour (`--sweep-every`, 3600 s) the keeper decides: the vault's USDC
+above the reserve (`reserve_floor_bps` of total assets, 1%) is allocated to the
+partner adapter (curator) if it is at least `--sweep-min` (1,000 USDC), and
+otherwise waits for the next hour; the adapter's idle USDC is dispatched
+through CCTP (operator). Nothing is swept while the queue waits.
 Each leg is simulated first: a reserve floor, a cap or a waiting queue makes
 it skip, not fail. Costs: Stellar fees are a fraction of a cent per call; CCTP
 standard transfers charge no fee (`max_fee_bps` 0); each dispatch needs one
@@ -367,8 +369,9 @@ matching and the NAV belong to the partner. Costs: about 1 bp per swap and 1 bp 
 CCTP fast fee on exits, shared by all holders and bounded by the loss budget; NAV
 gains are released over the feed's `unlock_secs` (7 days), so a round trip can
 leave the share price a little under 1 for about a day on testnet, where the fund
-earns nothing unless a NAV is published. With a 0% reserve floor nearly all USDC leaves the vault:
-exits go through the queue or the Soroswap pool.
+earns nothing unless a NAV is published. The 1% reserve floor keeps that share of total assets as USDC in the
+vault: the queue pays exits from it at once, deposits refill it before anything is invested, and larger exits
+wait for a redemption from the fund (or leave through the Soroswap pool).
 
 ### Ethereum side: the partner orders
 
@@ -426,7 +429,7 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 | --- | --- | --- |
 | Reporter | Push the FSHARE price up to 30 bps from both window anchors (two-day windows: ~0.6% a week at most) (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
 | Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
-| Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0% today): no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
+| Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 1% today): no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
 | Ethereum operator (Safe signer or keeper EOA) | Post the partner orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask the partner not to match them meanwhile. |
 | Guardian | Halt the feed, pause the engine and the vault (a freeze, no theft). | `set_guardian --guardian <NEW_G>` on `$VAULT`, `$ENGINE`, `$ORACLE`; then resume (`force_price`, `unpause`). |
 | Owner | Everything: `set_engine` (after pausing) or `register_adapter` to a hostile contract, `set_bridge` to another recipient, `set_operator` + `set_bridge` None, `force_price`, `write_off_transit`, `set_limits` (`max_age` capped at 15 days, `MAX_PRICE_AGE`), `transfer_ownership` to itself. No on-chain recovery once the attacker controls the owner. | See below. |
