@@ -179,18 +179,53 @@ class Cycle:
 
     # ------------------------------------------------------------ daily budget
 
-    def budget(self, st, now=None):
-        """USDC (6 dp) the policy still allows in the rolling 24 h, or None without caps."""
+    def budget(self, st, now=None, legs=("swap", "order")):
+        """USDC (6 dp) the policy still allows: what is left of the Roles allowances the legs use (read on chain,
+        99% of it), and at most the cap minus what this cycle sent in the last 24 h. None without caps."""
         if self.cap is None:
             return None
         now = now or time.time()
         st["spent"] = [x for x in st.get("spent", []) if now - x[0] < DAY]
-        return max(self.cap - sum(x[1] for x in st["spent"]), 0)
+        left = max(self.cap - sum(x[1] for x in st["spent"]), 0)
+        chain = self.allowance_left(legs, now)
+        if chain is not None:
+            left = min(left, chain[0] * 99 // 100)
+            self.next_refill = chain[1]
+        return left
+
+    def allowance_left(self, legs, now):
+        """(smallest balance, its next refill time) of the role's allowances, with Roles v2's refill applied;
+        None if they cannot be read (the local budget then applies alone)."""
+        key = self.d["treasury"].get("roleKey")
+        if not key or not hasattr(self, "roles"):
+            return None
+        best = None
+        try:
+            for leg in legs:
+                k = run("cast", "keccak", key + leg.encode().hex())
+                out = run("cast", "call", self.roles, "allowances(bytes32)(uint128,uint128,uint64,uint128,uint64)",
+                          k, "--rpc-url", self.rpc).splitlines()
+                refill, max_refill, period, balance, ts = (int(x.split()[0]) for x in out)
+                if period and now >= ts + period:
+                    n = int(now - ts) // period
+                    balance, ts = min(balance + refill * n, max_refill), ts + n * period
+                nxt = ts + period if period else 0
+                if best is None or balance < best[0]:
+                    best = (balance, nxt)
+        except (RuntimeError, ValueError) as e:
+            log("WARN", f"partner: Roles allowances unreadable ({str(e)[:100]}); local daily budget only")
+            return None
+        return best
 
     def spend(self, st, usdc6):
-        st.setdefault("spent", []).append([int(time.time()), int(usdc6)])
+        t = int(time.time())
+        st.setdefault("spent", []).append([t, int(usdc6)])
+        return t
 
     def refill_in(self, st):
+        """Seconds until more can be sent: the on-chain refill, else the oldest local spend leaving the window."""
+        if getattr(self, "next_refill", None):
+            return max(int(self.next_refill - time.time()), 0)
         return int(min(x[0] for x in st["spent"]) + DAY - time.time()) if st.get("spent") else 0
 
     # ------------------------------------------------------------ plumbing
@@ -442,21 +477,26 @@ class Cycle:
             o = {"usdc7": usdc * 10, "usdc": usdc, "ausd": None, "expiry": int(time.time()) + self.ttl,
                  "salt": "0x" + secrets.token_hex(32), "shares": None, "confirmed": False}
             st["order"] = o
-            self.spend(st, usdc)
-            o["budgeted"] = True
+            o["spentAt"] = self.spend(st, usdc)
             self.save()
-        elif o["ausd"] is None and not o.get("swapTx") and not o.get("budgeted") and self.cap is not None:
-            # an order from before the daily budget, nothing sent yet: bring it within the limit
+        elif o["ausd"] is None and not o.get("swapTx") and self.cap is not None:
+            # nothing sent for this order yet (a refusal, or an order from before the budget): size it again
+            if o.pop("budgeted", None) and "spentAt" not in o:  # booked by the previous version, by amount
+                mine = [x for x in st.get("spent", []) if x[1] == o["usdc"]]
+                o["spentAt"] = mine[-1][0] if mine else None
+            st["spent"] = [x for x in st.get("spent", []) if x[0] != o.get("spentAt")]
             left = self.budget(st)
             if left < MIN_ORDER:
-                log("INFO", f"partner: order of {o['usdc'] / 1e6:,.2f} USDC waits for the policy's daily limit")
+                o.pop("spentAt", None)
+                self.save()
+                log("INFO", f"partner: order of {o['usdc'] / 1e6:,.2f} USDC waits for the policy's daily limit, "
+                            f"next order in {self.refill_in(st) // 3600} h {self.refill_in(st) % 3600 // 60:02d}")
                 return
             if o["usdc"] > left:
                 log("INFO", f"partner: order of {o['usdc'] / 1e6:,.2f} USDC cut to {left / 1e6:,.2f} by the "
                             "policy's daily limit; the rest goes in the next orders")
                 o["usdc"], o["usdc7"] = left, left * 10
-            self.spend(st, o["usdc"])
-            o["budgeted"] = True
+            o["spentAt"] = self.spend(st, o["usdc"])
             self.save()
         if self.dry:
             log("INFO", f"partner: DRY-RUN, subscription in progress {o}")
@@ -495,7 +535,7 @@ class Cycle:
     def within_budget(self, st, units, per_unit):
         """Units (6 dp) cut to what the daily budget allows, and their USDC value (6 dp)."""
         value = units * per_unit // 10 ** 6
-        left = self.budget(st)
+        left = self.budget(st, legs=("swap", "order", "burn"))
         if left is None or value <= left:
             return units, value
         if left < MIN_ORDER:
