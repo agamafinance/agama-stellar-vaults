@@ -144,7 +144,7 @@ paid `min(quote at request, value at processing)`.**
   hour it alerts (`queue.held`). The contract keeps its own outer bound (`queue_max_age`, 24 h), so a keeper that
   skips the check still cannot pay on an older price.
 - **Cadence.** One keeper round every 15 min serves the queue; investing is decided once an hour (1,000 USDC
-  minimum above the 1% reserve). The same on testnet and mainnet (`deploy/fly/fly.toml`, `fly.mainnet.toml`).
+  minimum; no cash reserve, `reserve_floor_bps` 0). The same on testnet and mainnet (`deploy/fly/fly.toml`, `fly.mainnet.toml`).
   Paying exits hourly would only delay holders: processing costs a Stellar fee, and the NAV is checked each round.
 
 ## Contract surface

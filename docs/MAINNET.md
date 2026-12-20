@@ -99,10 +99,11 @@ The code paths for mainnet:
 
 ## Investing cadence and reserve
 
-- **Reserve: 1% of total assets** stays as USDC in the vault (`set_reserve_floor --bps 100` on the engine, by the
-  multisig). The queue pays exits from it within one keeper round; new deposits refill it before anything is
-  invested. Cost: that 1% earns nothing (about 0.08 point of yield at 8%). Comparable vaults keep one too
-  (Upshift, Veda, Midas, Maple, Ondo's instant facility).
+- **No reserve: 0%** (`reserve_floor_bps` 0 on the engine; team decision 2026-12-20, after a day at 1%). Everything
+  is invested: a cash reserve earns nothing and exits do not need one. They are paid from what sits in the vault
+  (deposits waiting for the hourly sweep, under 1,000 USDC carried to the next hour), else by a redemption from the
+  fund; the Soroswap pool is the fast exit at market price. The multisig can set one later
+  (`set_reserve_floor --bps N`) without a redeploy.
 - **Investing once an hour**: each hour the keeper invests what waits above the reserve if it is 1,000 USDC or
   more (`SWEEP_EVERY`, `SWEEP_MIN` on the Fly app); less waits for the next hour. Batching saves the Ethereum
   transactions each investment costs (mint, approve, swap, order); the partner fills orders on its own schedule
