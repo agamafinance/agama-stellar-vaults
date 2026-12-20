@@ -293,7 +293,7 @@ class Cycle:
             left = (o["expiry"] - time.time()) / 3600
             log("INFO", f"partner: order {o['hash'][:10]} posted, waiting for the partner's match ({left:.0f} h left)")
             if left < 0:
-                log("ALERT", f"partner: order {o['hash'][:10]} expired unfilled: cancel it and clear it from the state")
+                log("ALERT", f"[partner.order_expired] partner: order {o['hash'][:10]} expired unfilled: cancel it and clear it from the state")
             return None
         return self.find_fill(side, o)
 
@@ -472,7 +472,7 @@ class Cycle:
             units = -(-need7 * 10 ** 6 * (10_000 + REDEEM_MARGIN_BPS) // (10 * per_unit * 10_000))
             units = min(units, held)
             if units <= 0:
-                log("ALERT", f"partner: queue short {need7 / 1e7:,.2f} USDC and no units held")
+                log("ALERT", f"[partner.queue_short] partner: queue short {need7 / 1e7:,.2f} USDC and no units held")
                 return
             log("INFO", f"partner: queue short {need7 / 1e7:,.7f} USDC, redeem {units / 1e6:,.6f} units")
             if self.dry:
@@ -566,14 +566,14 @@ def main():
         d["partner"]["rpcs"] = [u.strip() for u in os.environ["PARTNER_RPCS"].split(",") if u.strip()]
     partner_key = os.environ.get("PARTNER_OPERATOR_KEY")
     if partner_key and (d["network"] != "testnet" or not d["partner"].get("dedicatedSet")):
-        log("ALERT", "PARTNER_OPERATOR_KEY plays the partner: testnet dedicated set only")
+        log("ALERT", "[config.secret] PARTNER_OPERATOR_KEY plays the partner: testnet dedicated set only")
         return 1
     if not d.get("treasury"):
-        log("ALERT", "no treasury Safe in the deployment")
+        log("ALERT", "[config.deployment] no treasury Safe in the deployment")
         return 1
     bot_key = os.environ.get("TREASURY_BOT_KEY")
     if not bot_key and not a.dry_run:
-        log("ALERT", "TREASURY_BOT_KEY (Roles member) is needed")
+        log("ALERT", "[config.secret] TREASURY_BOT_KEY (Roles member) is needed")
         return 1
     st = {}
     if a.state and os.path.exists(a.state):
@@ -585,7 +585,7 @@ def main():
     try:
         c.preflight()
     except RuntimeError as e:
-        log("ALERT", f"partner: {e}")
+        log("ALERT", f"[partner.preflight] partner: {e}")
         return 1
     legs = (c.redeem,) if a.redeem_all else (c.redeem, c.subscribe)
     for leg in legs:  # exits first: the queue is waiting on them
@@ -593,7 +593,8 @@ def main():
             leg(st)
         except RuntimeError as e:
             failed = 1
-            log("ALERT", f"partner/{leg.__name__}: {e}")
+            code = "partner.allowance" if "allowance exceeded" in str(e) else f"partner.{leg.__name__}"
+            log("ALERT", f"[{code}] partner/{leg.__name__}: {e}")
         finally:
             c.save()
     return failed

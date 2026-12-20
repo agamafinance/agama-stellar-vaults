@@ -92,7 +92,7 @@ def main():
         st.update(json.load(open(a.state)))
     key = os.environ.get("RELAYER_KEY")
     if not key and not a.dry_run:
-        log("ALERT", "RELAYER_KEY not set; nothing relayed")
+        log("ALERT", "[config.secret] RELAYER_KEY not set; nothing relayed")
         return 1
 
     txs = get(f"{HORIZON[net]}/accounts/{operator}/transactions?order=desc&limit={a.lookback}")
@@ -124,7 +124,7 @@ def main():
                 st["done"].append(h)
                 break
             if (body.get("mintRecipient") or "").lower()[-40:] != recipient[-40:]:
-                log("ALERT", f"cctp: {h[:10]} mints to {body.get('mintRecipient')}, not Agama's account; not relayed")
+                log("ALERT", f"[cctp.recipient] cctp: {h[:10]} mints to {body.get('mintRecipient')}, not Agama's account; not relayed")
                 st["done"].append(h)
                 break
             if a.dry_run:
@@ -140,7 +140,7 @@ def main():
                     raise RuntimeError(f"receiveMessage reverted: {tx.get('transactionHash')}")
             except RuntimeError as e:
                 failed += 1
-                log("ALERT", f"cctp: {h[:10]} {amount:.2f} USDC not received: {str(e)[-200:]}")
+                log("ALERT", f"[cctp.failed] cctp: {h[:10]} {amount:.2f} USDC not received: {str(e)[-200:]}")
                 nonce = int(cast("nonce", me, "--block", "pending", "--rpc-url", rpc))
                 break
             nonce += 1
@@ -152,7 +152,7 @@ def main():
     st["done"] = st["done"][-500:]
 
     bal = int(cast("call", USDC_ETH[net], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
-    log("ALERT" if failed else "INFO", f"cctp: {relayed} relayed, {failed} failed, {pending} awaiting attestation; Agama account holds {bal / 1e6:,.2f} USDC")
+    log("ALERT" if failed else "INFO", ("[cctp.failed] " if failed else "") + f"cctp: {relayed} relayed, {failed} failed, {pending} awaiting attestation; Agama account holds {bal / 1e6:,.2f} USDC")
     if d["partner"].get("kyc"):
         kyc = int(cast("call", d["partner"]["kyc"], "balanceOf(address)(uint256)", recipient, "--rpc-url", rpc).split()[0])
         if kyc:
