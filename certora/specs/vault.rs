@@ -113,7 +113,8 @@ pub fn round_trip_shares_never_grows(e: Env) {
     cvlr_assert!(back <= sh);
 }
 
-/// `deposit(a)` then `redeem` of the minted shares returns at most `a`.
+/// `deposit(a)` then a queued request for the minted shares is quoted at
+/// most `a` (the queue pays at most the quote).
 /// The post-deposit state is the one `deposit` leaves: `a` more USDC on the
 /// vault (`liquid + a`), `shares` more supply, and the held surplus re-capped
 /// on the new gross.
@@ -135,8 +136,8 @@ pub fn deposit_then_redeem_never_profits(e: Env) {
     cvlr_assert!(out <= a);
 }
 
-/// `mint(shares)` (pays `to_assets(Ceil)`) then `redeem(shares)` returns at
-/// most what was paid.
+/// `mint(shares)` (pays `to_assets(Ceil)`) then a queued request for them is
+/// quoted at most what was paid.
 #[rule]
 pub fn mint_then_redeem_never_profits(e: Env) {
     let (s, raw) = snapshot_raw();
@@ -154,8 +155,9 @@ pub fn mint_then_redeem_never_profits(e: Env) {
     cvlr_assert!(out <= paid);
 }
 
-/// `withdraw(a)` burns `to_shares(Ceil)`: never fewer shares than the floor
-/// conversion, so a withdrawal never costs less than its fair share.
+/// `preview_withdraw(a)` quotes `to_shares(Ceil)`: never fewer shares than the
+/// floor conversion, so a request sized from it never costs less than its
+/// fair share.
 #[rule]
 pub fn withdraw_burns_at_least_fair_shares(e: Env) {
     let s = snapshot();
@@ -405,19 +407,12 @@ pub fn max_views_zero_when_paused(e: Env) {
     cvlr_assert!(AgamaVault::max_redeem(&e, who) == 0);
 }
 
-/// `max_withdraw` never exceeds the free liquidity of the same snapshot:
-/// queued requests are always served first.
+/// Exits are queue-only: the synchronous `max_*` views are always 0.
 #[rule]
-pub fn max_withdraw_within_free(e: Env) {
-    cvlr_assume!(!pausable::paused(&e));
+pub fn sync_exits_closed(e: Env) {
     let who = nondet_address();
-    let s = Snapshot::take(&e);
-    cvlr_assume!(s.liquid >= 0 && s.liquid <= MAX_AMOUNT);
-    cvlr_assume!(s.deployed >= 0 && s.deployed <= MAX_AMOUNT);
-    cvlr_assume!(s.supply >= 0 && s.supply <= MAX_AMOUNT);
-    let max = AgamaVault::max_withdraw(&e, who);
-    cvlr_assert!(max >= 0);
-    cvlr_assert!(max <= s.free(&e));
+    cvlr_assert!(AgamaVault::max_withdraw(&e, who.clone()) == 0);
+    cvlr_assert!(AgamaVault::max_redeem(&e, who) == 0);
 }
 
 // ------------------------------------------------------------ vacuity guards

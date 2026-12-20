@@ -146,7 +146,7 @@ does.
 | `cancel_possible_after_delay` | (satisfy) a request can be cancelled |
 | `cancel_delay_bounded` | the owner cannot set a delay above `MAX_CANCEL_DELAY_LEDGERS` (one day) |
 | `max_views_zero_when_paused` | while paused, `max_deposit`, `max_mint`, `max_withdraw`, `max_redeem` return 0 |
-| `max_withdraw_within_free` | `max_withdraw` is `>= 0` and never above the snapshot's free liquidity (queue served first) |
+| `sync_exits_closed` | `max_withdraw` and `max_redeem` are always 0: exits are queue-only (since 2026-12-20; replaces `max_withdraw_within_free`) |
 | `request_readable`, `request_reachable`, `cancel_reachable`, `process_pays_reachable` | (satisfy) vacuity guards: a stored request can be read, `request` / `cancel` can succeed, `process` can pay |
 
 ### Oracle (`specs/oracle.rs`, `confs/oracle.conf`)
