@@ -91,6 +91,10 @@ TRANSIT_STUCK = 20 * 3600
 IN_FLIGHT_MAX = 48 * 3600  # a redemption in flight longer than this is reported, not silently netted
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
 RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one round can be a read race
+# Exits are paid only in a round whose NAV read and Safe reconciliation passed (Keeper.settle_hold): these codes
+# hold the queue, as does any recon.* code. Held longer than SETTLE_HOLD_ROUNDS rounds (1 h at 15 min), it alerts.
+SETTLE_HOLD = {"nav.read", "nav.stale", "price.held", "price.source_old", "feed.halted", "feed.empty"}
+SETTLE_HOLD_ROUNDS = 4
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
 # Watchdog NAV check (price_check). The keeper relays the NAV within 1 bp and confirms a fall over two
 # rounds, so a Stellar price above the NAV for longer than that, or by more than any relay lag, is not normal.
@@ -198,6 +202,7 @@ class Keeper:
         self.reporter = None if a.watch else sh(["stellar", "keys", "address", a.reporter])
         self.caller = a.caller
         self.refresh = a.refresh
+        self.codes, self.failed, self.recon_checked = set(), set(), False  # this round's alerts, failed steps
         self.allow_stale_nav = a.allow_stale_nav
         if a.allow_stale_nav and self.net != "testnet":
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
@@ -241,6 +246,7 @@ class Keeper:
 
     def alert(self, code, msg):
         """An ALERT line with its code: scripts/alert.py turns the code into a readable message (docs/ALERTS.md)."""
+        self.codes.add(code)
         self.log("ALERT", f"[{code}] {msg}")
 
     def save(self):
@@ -501,7 +507,16 @@ class Keeper:
             else:
                 self.log("INFO", msg)
             return
-        self.s["stall"] = 0
+        hold = self.settle_hold()
+        if hold:
+            self.s["held"] = self.s.get("held", 0) + 1
+            msg = f"queue: {n} requests payable, held: {hold} (round {self.s['held']})"
+            if self.s["held"] > SETTLE_HOLD_ROUNDS:
+                self.alert("queue.held", msg)
+            else:
+                self.log("WARN", msg + "; paid once a round verifies the NAV and the Safe")
+            return
+        self.s["stall"] = self.s["held"] = 0
         if self.dry:
             self.log("INFO", f"queue: DRY-RUN would process {n} requests")
             return
@@ -763,6 +778,7 @@ class Keeper:
         return 0
 
     def reconcile(self):
+        self.recon_checked = False
         if not self.treasury:
             return
         safe = self.treasury["safe"]
@@ -778,6 +794,7 @@ class Keeper:
             return
         data = "0x" + SEL_BALANCE_OF + safe[2:].lower().rjust(64, "0")
         shares = int(self.eth_call(self.t["master_vault"], data, hex(number), urls), 16)
+        self.recon_checked = True
         flight = self.in_flight_units()
         expected = units - flight
         gap = expected - shares
@@ -996,14 +1013,30 @@ class Keeper:
 
     def round(self):
         self.s["round"] += 1
+        self.codes, self.failed = set(), set()
         steps = (self.reconcile, self.price_check, self.liveness) if self.watch else (
             self.reconcile, self.partner, self.bond_relay, self.unwind, self.queue, self.sweep, self.health, self.ttl)
         for step in steps:
             try:
                 step()
             except Exception as e:  # keep the loop alive, report the step
+                self.failed.add(step.__name__)
                 self.alert("step.error", f"{step.__name__}: {str(e).strip()[-300:]}")
         self.save()
+
+    def settle_hold(self):
+        """Why exits must not be paid this round, or None. Like an ERC-7540 settlement (Lagoon settles at the NAV
+        the Safe just accepted), the queue is paid only in a round whose own reconciliation and fund NAV read
+        passed: a price being confirmed (a fall), an RPC disagreement or a Safe/adapter gap holds it."""
+        failed = self.failed & {"reconcile", "partner"}
+        if failed:
+            return f"{', '.join(sorted(failed))} failed this round"
+        held = sorted(c for c in self.codes if c in SETTLE_HOLD or c.startswith("recon."))
+        if held:
+            return "this round raised " + ", ".join(held)
+        if self.treasury and not self.recon_checked:
+            return "the Safe was not reconciled this round"
+        return None
 
 
 def host(url):
