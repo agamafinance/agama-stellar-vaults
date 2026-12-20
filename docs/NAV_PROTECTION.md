@@ -14,7 +14,7 @@ whatever the Safe gets for the units it sells. So:
 
 | Wrong price | Who gains | Who pays | Channel |
 |---|---|---|---|
-| Too high | holders who exit (instant or queue) | holders who stay | `redeem`/`withdraw`, queue processing |
+| Too high | holders who exit (the queue) | holders who stay | queue processing |
 | Too low | new depositors (cheap shares) | holders who stay | `deposit`/`mint` |
 | Too low | holders who stay | holders who exit | queue processing |
 | Stale | whoever knows the next NAV | the other side | everything |
@@ -72,7 +72,7 @@ A valuation for a trade refuses a price older than the vault's gate:
 
 | Operation | Max price age |
 |---|---|
-| `deposit`, `mint`, instant `redeem`/`withdraw` | `trade_max_age`, 6 h |
+| `deposit`, `mint` | `trade_max_age`, 6 h |
 | queue processing | `queue_max_age`, 24 h |
 | `request_redeem` quote, views, `total_assets` | the adapter's `max_age` (14 days, unchanged) |
 
@@ -95,14 +95,21 @@ redemptions).
   floor holds deposits at the old price until the confirmer accepts the fall with `confirm_price`;
 - an unchanged price (the hourly refresh) applies at once, so freshness does not depend on the confirmer while the
   price is flat. A rise the confirmer never confirms leaves the last confirmed price ageing: after 6 h trades stop,
-  after 24 h the queue waits. A watchdog down is therefore fail-closed for entries and instant exits, and visible
+  after 24 h the queue waits. A watchdog down is therefore fail-closed for entries, and visible
   (healthchecks.io dead-man check on the watchdog, the keeper's "proposed" log lines).
 
 The window bound, the halt past it and the 7-day release are unchanged; a confirmed rise goes through them as before.
 The owner's `force_price`/`restore_price` clear the pending rise and the floor. Copied from Centrifuge
 (`CannotSetFuturePrice`/`CannotSetOlderPrice`), Midas (two co-signers), RedStone (signed source time), Mellow.
 
-### 5. Instant exits: rolling caps and a fee
+### 5. Instant exits: removed (2026-12-20)
+
+First shipped as rolling caps and a fee (Ondo's rate limiter, Lagoon's haircut), then removed from the vault: with a
+0% reserve the vault almost never had cash to pay at once, the caps were small and hard to explain, and an instant
+exit is exactly the path a wrong price is cashed out through. `withdraw`/`redeem` now refuse (`QueueOnly` 3015),
+`max_*` read 0, and the fast exit is the Soroswap pool, at market price, outside the vault. The text below is the
+design as it was.
+
 
 `redeem`/`withdraw` (not the queue) are limited by two rolling 24-hour budgets that refill linearly (Ondo's rate
 limiter): a global one, `global_bps`, and one per owner, `user_bps`, both of the vault's value before the day's instant
@@ -121,7 +128,7 @@ hard ceilings: caps ≤ 100%, fee ≤ 1%.
 |---|---|
 | oracle | `set_confirmer`, `confirmer`, `confirm_price`, `set_guard` (with `confirm` per feed), `guard`, `pending_price`, `entry_floor`, `entry_price` (trait `EntryPrice`); errors 4015 `StaleSource`, 4016 `TooSoon`, 4017 `NotConfirmer`, 4018 `NothingToConfirm`, 4019 `InvalidGuard`; events `PriceProposed`, `FallAccepted`, `GuardSet`, `ConfirmerSet` |
 | adapters, engine | `value_for(side, max_age)` (`Side::Entry`/`Side::Exit`) |
-| vault | `set_limits`, `limits`, `instant_left`; error 3014 `InvalidLimits`; event `LimitsSet` |
+| vault | `set_limits`, `limits` (freshness gates); error 3014 `InvalidLimits`, 3015 `QueueOnly`; event `LimitsSet` |
 
 All of it needs new contracts (Soroban Wasm here is not upgradeable): a redeploy and a migration, docs/RUNBOOK.md.
 
@@ -143,7 +150,6 @@ Suggested values, to recalibrate on the partner fund's NAV history (weekly steps
 | `min_interval` | oracle feed | 300 s |
 | `floor_secs` | oracle feed | 604,800 s |
 | `trade_max_age` / `queue_max_age` | vault | 21,600 s / 86,400 s |
-| `global_bps` / `user_bps` / `fee_bps` | vault | 100 / 25 / 5 |
 | watchdog thresholds | `keeper.py` | 2 / 25 / 50 bps, 45 min |
 
 ## Trusted feeds (Etherfuse)

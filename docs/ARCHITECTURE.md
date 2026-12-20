@@ -18,12 +18,12 @@ OpenZeppelin `FungibleVault` trait. Agama plugs its accounting into the library'
 
 ## Exits
 
-Private credit cannot be sold back within a block, so exits have two paths:
+Private credit cannot be sold back within a block, so the vault has one exit, the queue (since 2026-12-20; the
+synchronous `withdraw` / `redeem` refuse with `QueueOnly` 3015 and `max_withdraw` / `max_redeem` read 0). A
+holder who wants out at once sells agUSD on the market (the agUSD/USDC Soroswap pool), which never draws on the
+vault: a wrong price can never be cashed out on the spot at the expense of the holders who stay.
 
-1. **Synchronous** (`withdraw` / `redeem`): bounded by *free* liquidity, the liquid USDC minus what the
-   queued shares are worth today (rounded up). The queue is always covered first, so a later holder cannot
-   jump it, and a small request cannot close exits for everyone.
-2. **Queued** (`request_redeem` → `process_redeems` → `claim`), ERC-7540 style:
+- **Queued** (`request_redeem` → `process_redeems` → `claim`), ERC-7540 style:
    - `request_redeem` moves shares into the vault's custody. They stay in the supply, but stop earning: the
      request records its value when made, and is paid the lower of that and its value when processed.
    - `process_redeems(max)` (permissionless) walks the queue in order, at most `max` entries per call
@@ -83,8 +83,8 @@ expiry on each message (about a day of Stellar ledgers on testnet): past it, the
 
 **Current allocation: 100% to the partner.** The testnet app deployment runs one adapter, the partner's, with a 100% cap and a 0%
 reserve floor (`scripts/migrate-fund-only.py`). The curator allocates all the vault's cash and the adapter burns
-it to Ethereum. Instant exits are then limited to cash deposited since the last allocation; every other exit goes
-through the redeem queue (paid when the partner redemptions come back through CCTP) or the Soroswap pool.
+it to Ethereum. Exits go through the redeem queue (paid when the partner redemptions come back through CCTP, at
+the partner's weekly matching window on mainnet) or, at market price, the Soroswap pool.
 
 ```
 idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶ units

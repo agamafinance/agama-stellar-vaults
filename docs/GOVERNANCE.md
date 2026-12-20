@@ -106,7 +106,7 @@ smooths rises below it, so a Stellar price above the NAV (a forged rise, or a fa
 is the oracle's **confirmer** (docs/NAV_PROTECTION.md): a rise the reporter proposes applies only when the watchdog
 confirms it within 2 bps of the NAV it reads, and a fall reaches deposits only once it accepts it. The reporter key
 alone can no longer raise the price; a stopped watchdog leaves the last confirmed price ageing until the vault's
-freshness gate (6 h) stops deposits and instant exits. The keeper itself still reconciles every round and alerts on a gap
+freshness gate (6 h) stops deposits. The keeper itself still reconciles every round and alerts on a gap
 (above 0.2% a notice, above 2% a breach), without the power to freeze. A compromised keeper machine can no longer
 both cause a gap and suppress the freeze.
 
