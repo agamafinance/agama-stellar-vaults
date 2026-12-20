@@ -1505,9 +1505,15 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                         format!("burned {shares} > balance {}", pre.bal[k]),
                     ));
                 }
-                if let Some(ta) = pre.ta {
-                    fx.up += shares * (ta + 1) / (pre.supply + 1) + 1;
-                }
+                // valued at the price the jump check compares against: the
+                // last snapshot with a readable total (the current one may be
+                // stale)
+                let (ta, supply) = match (&w.base, pre.ta) {
+                    (Some(b), _) => (b.ta, b.supply),
+                    (None, Some(ta)) => (ta, pre.supply),
+                    (None, None) => (0, 0),
+                };
+                fx.up += shares * (ta + 1) / (supply + 1) + 1;
                 w.taint("burn");
             }
             format!("burn({k}, {shares}) -> {r:?}")
