@@ -145,6 +145,10 @@ n'acceptent une lecture que si au moins 3 répondent la même chose. À chaque t
 
 Le message liste les RPC en panne et depuis combien de temps ; « Résolu » part quand ils répondent de nouveau.
 
+Quand les RPC répondent mais pas pareil (un nœud en retard d'un bloc ou sur une branche courte), le keeper relit
+une fois 15 s plus tard. Si le désaccord reste, c'est 🟠 `nav.read`, et le détail regroupe les RPC par réponse
+(`hash 0x86ab…: publicnode, tenderly, …; hash 0x1f00…: drpc`) pour voir lequel est à part.
+
 ## Catalogue
 
 Chaque ligne `ALERT` des scripts porte un code entre crochets ; une ligne sans code connu arrive comme « Alerte non
@@ -171,7 +175,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `nav.below` | À surveiller | Le prix sur Stellar est sous la NAV depuis longtemps | Vérifier que le keeper tourne et que ses RPC répondent. |
 | `nav.jump` | À surveiller | La NAV du fonds a fait un saut | Vérifier la NAV chez le partenaire (un RPC qui répond faux ?). |
 | `nav.stale` | URGENT | Le partenaire ne publie plus sa NAV | Contacter le partenaire. |
-| `nav.read` | À surveiller | Lecture de la NAV impossible | Rien si c'est ponctuel ; si ça dure, vérifier les RPC (PARTNER_RPCS). |
+| `nav.read` | À surveiller | Lecture de la NAV impossible | Rien si c'est ponctuel ; si ça dure, le détail dit quel RPC répond autrement : le retirer de partner.rpcs (deployments/*.json) ou de WATCH_RPCS. |
 | `price.age` | URGENT | Le prix du fonds va bientôt être trop vieux | Vérifier que le keeper publie (logs Fly) et que le reporter a des XLM. |
 | `price.held` | Info | Baisse du prix détectée, en attente de confirmation | Rien. |
 | `price.move` | À surveiller | Mouvement du prix du fonds publié | Vérifier que c'est cohérent avec ce que le partenaire annonce. |

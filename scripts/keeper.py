@@ -96,6 +96,7 @@ RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one 
 SETTLE_HOLD = {"nav.read", "nav.stale", "price.held", "price.source_old", "feed.halted", "feed.empty"}
 SETTLE_HOLD_ROUNDS = 4
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
+PIN_RETRY_SECS = 15  # a bit more than one Ethereum block
 RPC_DOWN_ALONE = 6 * 3600  # one RPC down this long is reported; two or more down at once are reported at once
 # Watchdog NAV check (price_check). The keeper relays the NAV within 1 bp and confirms a fall over two
 # rounds, so a Stellar price above the NAV for longer than that, or by more than any relay lag, is not normal.
@@ -227,7 +228,11 @@ class Keeper:
             self.s.update(json.load(open(self.state_file)))
         if not a.watch and d.get("reporter") and d["reporter"] != self.reporter:
             self.log("WARN", f"--reporter {a.reporter} is not the deployment's reporter")
-        self.startup_checks()
+        try:
+            self.startup_checks()
+        except Disagreement as e:  # a coded alert, not a traceback: this run reads nothing on Ethereum
+            self.alert("nav.read", f"start-up: {e}")
+            raise SystemExit(1)
 
     # ------------------------------------------------------------ stellar
 
@@ -300,8 +305,7 @@ class Keeper:
                                f"failed: {', '.join(failed)}")
         values = set(json.dumps(v, sort_keys=True) for v in got.values())
         if len(values) != 1:
-            detail = ", ".join(f"{host(u)}={str(v)[:24]}" for u, v in got.items())
-            raise Disagreement(f"{method}: RPCs disagree: {detail}")
+            raise Disagreement(f"{method}: RPCs disagree: {disagreement(got)}")
         return next(iter(got.values())), list(got)
 
     def eth_call(self, to, data, block, urls):
@@ -309,6 +313,16 @@ class Keeper:
         return r
 
     def pin_block(self):
+        """pin_block, read again once when the RPCs disagree on the pinned block: a node a block behind or on a
+        short-lived fork answers differently for a few seconds. A second disagreement is reported."""
+        try:
+            return self._pin_block()
+        except Disagreement as e:
+            self.log("WARN", f"{e}; reading again in {PIN_RETRY_SECS} s")
+            time.sleep(PIN_RETRY_SECS)
+            return self._pin_block()
+
+    def _pin_block(self):
         """Checks the chain id on every RPC and pins the highest head all of
         them have, minus the confirmations. Returns (number, timestamp, urls)."""
         live, heads = [], []
@@ -1066,6 +1080,20 @@ class Keeper:
         if self.treasury and not self.recon_checked:
             return "the Safe was not reconciled this round"
         return None
+
+
+def disagreement(got):
+    """Which RPC answered what, grouped, showing only the fields that differ: `hash 0x86ab12…: publicnode, drpc;
+    hash 0x1f00e4…: tenderly`."""
+    vals = list(got.values())
+    keys = None
+    if all(isinstance(v, dict) for v in vals):
+        keys = [k for k in sorted(vals[0]) if len({json.dumps(v.get(k)) for v in vals}) > 1] or sorted(vals[0])
+    groups = {}
+    for u, v in got.items():
+        shown = " ".join(f"{k} {str(v.get(k))[:12]}" for k in keys) if keys else str(v)[:40]
+        groups.setdefault(shown, []).append(host(u))
+    return "; ".join(f"{shown}: {', '.join(hosts)}" for shown, hosts in sorted(groups.items(), key=lambda g: -len(g[1])))
 
 
 def host(url):
