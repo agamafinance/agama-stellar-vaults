@@ -78,6 +78,17 @@ class Activity(unittest.TestCase):
         self.assertEqual(activity.value(ev, 1.01), 20_200.0)
         self.assertIn("≈ 20 200.00 USDC", activity.big_message(ev, 1.01, "testnet", "Agama testnet"))
 
+    def test_exit_request_says_whether_it_is_already_paid(self):
+        req = {"kind": "redeem_requested", "who": BOB, "agusd": 1_200.0, "tx": "x"}
+        done = {"kind": "redeem_processed", "who": BOB, "agusd": 1_200.0, "usdc": 1_199.68, "tx": "y"}
+        other = {"kind": "redeem_processed", "who": ALICE, "agusd": 1_200.0, "usdc": 1_199.68, "tx": "z"}
+        self.assertTrue(activity.paid_later(req, [req, done]))
+        self.assertFalse(activity.paid_later(req, [req, other]))
+        self.assertIn(activity.PAID, activity.big_message(req, 1.0, "testnet", "Agama testnet", True))
+        waiting = activity.big_message(req, 1.0, "testnet", "Agama testnet")
+        self.assertIn("dès qu'il y a assez d'USDC en caisse", waiting)
+        self.assertNotIn("reviendront", waiting)
+
     def test_digest(self):
         evs = activity.simplify(EVENTS, VAULT)
         text = activity.digest(evs, 0, 3600, 1.0, {"total": 50_100.0, "queue_shares": 0}, "Agama testnet")
