@@ -106,8 +106,11 @@ CATALOG = {
                   "La dernière NAV hebdomadaire du fonds a plus de 14 jours : le keeper ne relaie plus, et le "
                   "vault gèlera quand le prix sera trop vieux.", "Contacter le partenaire.", True),
     "nav.read": (WATCH, "Lecture de la NAV impossible",
-                 "Les RPC Ethereum ne sont pas d'accord ou pas assez nombreux : le prix n'est pas relayé.",
-                 "Rien si c'est ponctuel ; si ça dure, vérifier les RPC (PARTNER_RPCS).", True),
+                 "Les RPC Ethereum ne sont pas d'accord (même après une seconde lecture) ou pas assez nombreux : le "
+                 "prix n'est pas relayé et, si c'est au démarrage du tour, le tour s'arrête (rachats payés au "
+                 "tour suivant).",
+                 "Rien si c'est ponctuel ; si ça dure, le détail dit quel RPC répond autrement : le retirer de "
+                 "partner.rpcs (deployments/*.json) ou de WATCH_RPCS.", True),
     "price.age": (URGENT, "Le prix du fonds va bientôt être trop vieux",
                   "Le dernier prix publié approche la limite : au-delà, les dépôts s'arrêtent.",
                   "Vérifier que le keeper publie (logs Fly) et que le reporter a des XLM.", True),
