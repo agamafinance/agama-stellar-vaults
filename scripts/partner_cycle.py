@@ -81,7 +81,7 @@ def run(*args, timeout=300):
     return p.stdout.strip()
 
 
-TRANSFER = run("cast", "keccak", "Transfer(address,address,uint256)")
+TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"  # Transfer(address,address,uint256)
 STELLAR_DOMAIN = 27
 SLIPPAGE_BPS = 10  # minimum swap output: 0.1% under 1:1
 DAY = 86_400
