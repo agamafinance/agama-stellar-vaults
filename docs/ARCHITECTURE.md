@@ -16,6 +16,13 @@ OpenZeppelin `FungibleVault` trait. Agama plugs its accounting into the library'
 (`contracts/vault/src/accounting.rs`). The conversion formula is OpenZeppelin's, restated against Agama's
 `total_assets` because the library version reads the vault's own USDC balance.
 
+The token surface is the full SEP-41 interface: `balance`, `transfer` (to a muxed address), `transfer_from`, `approve`,
+`allowance`, `burn`, `burn_from`, `name`, `symbol` and `decimals`. OpenZeppelin's `FungibleBurnable` needs a contract
+type that implements its `BurnableOverrides`, and 0.8.0 keeps that trait private. The vault therefore exposes
+`burn`/`burn_from` itself, through `TotalSupply::burn`/`burn_from`: the same authorization, allowance, supply update
+and `burn` event as the library extension. A burn is a gift to the remaining holders, like USDC sent to the vault.
+The queue's escrow, the vault's own balance, cannot be burned, since the vault never grants an allowance.
+
 ## Exits
 
 Private credit cannot be sold back within a block, so the vault has one exit, the queue (since 2026-12-20; the
