@@ -127,8 +127,7 @@ def transferred(tx, token, to):
     return total
 
 
-ORDER_FILLED = run("cast", "keccak",
-                   "OrderFilled(address,address,address,bytes32,bytes32,uint256,uint256,uint256)")
+ORDER_FILLED = "0x1ad39aa31a0d4d85b07db35a837c5ef2a5ca01c53ebd605bf97d5b232fa4079e"  # OrderFilled(address,address,address,bytes32,bytes32,uint256,uint256,uint256)
 
 
 def filled(tx, engine, order_hash, side):
