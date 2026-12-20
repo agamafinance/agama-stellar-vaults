@@ -450,6 +450,14 @@ fn fshare() -> Asset {
     Asset::Other(symbol_short!("FSHARE"))
 }
 
+/// What an entry paid above the exit value of the shares it got: a deposit
+/// during an unconfirmed fall pays the price before it (the entry floor,
+/// docs/NAV_PROTECTION.md), and the difference raises the share price of the
+/// holders already in.
+fn entry_premium(paid: i128, shares: i128, ta: i128, supply: i128) -> i128 {
+    (paid - shares * (ta + 1) / (supply + 1)).max(0)
+}
+
 fn val(units: i128, price: i128) -> i128 {
     units * price / 1_000_000
 }
@@ -758,7 +766,9 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
         Fill::Redemption => fair - usdc,
     };
     let mut charged = None;
-    if loss > 0 {
+    // every deviation from fair is charged, gains included (fourteenth pass)
+    let deviation = (usdc - fair).abs();
+    if deviation > 0 {
         let (start, used, prev, stored_base, prev_base) = w.loss.windows(pre.t);
         // the adapter's value at the time of the charge: unchanged by the
         // call so far (`receive_redemption` takes the minted USDC back out)
@@ -772,10 +782,10 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
         // its own window's
         let limit = if prev > 0 { base.max(prev_base) } else { base };
         let budget = limit * pre.loss_bps as i128 / BPS;
-        if prev + used + loss > budget {
+        if prev + used + deviation > budget {
             return Err(FillErr::Budget);
         }
-        charged = Some(((start, used + loss, prev, base, prev_base), budget));
+        charged = Some(((start, used + deviation, prev, base, prev_base), budget));
     }
     let unlocked = pre.unlocked.unwrap();
     let gap = val(units, raw) - val(units, unlocked);
@@ -952,6 +962,9 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                     format!("deposit {amount} accepted with deposits closed"),
                 ));
             }
+            if let (Some(sh), Some(ta)) = (r, pre.ta) {
+                fx.up += entry_premium(amount, sh, ta, pre.supply);
+            }
             format!("deposit({k}, {amount}) -> {r:?}")
         }
         A::Mint(u, x) => {
@@ -967,41 +980,36 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                     format!("mint {shares} accepted with deposits closed"),
                 ));
             }
+            if let (Some(paid), Some(ta)) = (r, pre.ta) {
+                fx.up += entry_premium(paid, shares, ta, pre.supply);
+            }
             format!("mint({k}, {shares}) -> {r:?}")
         }
+        // exits are queue-only: the synchronous ones must always refuse
         A::Withdraw(u, x) => {
             let (k, u) = w.user(*u);
             fx.user_op = Some(k);
-            let max = ok(w.vault.try_max_withdraw(&u)).unwrap_or(0);
-            let amount = x.of(max);
+            let bal = w.vault.balance(&u);
+            let amount = x.of(bal).max(1);
             let r = rec("withdraw", w.vault.try_withdraw(&amount, &u, &u, &u));
-            if r.is_none() && amount > 0 && amount <= max {
+            if r.is_some() {
                 return Err(fail(
                     w,
-                    "SEP56-max",
-                    format!("withdraw {amount} <= max_withdraw {max} failed"),
+                    "queue-only",
+                    format!("withdraw {amount} succeeded"),
                 ));
             }
-            format!("withdraw({k}, {amount}) [max {max}] -> {r:?}")
+            format!("withdraw({k}, {amount}) -> refused")
         }
         A::Redeem(u, x) => {
             let (k, u) = w.user(*u);
             fx.user_op = Some(k);
-            let max = ok(w.vault.try_max_redeem(&u)).unwrap_or(0);
-            let shares = x.of(max);
+            let shares = x.of(w.vault.balance(&u)).max(1);
             let r = rec("redeem", w.vault.try_redeem(&shares, &u, &u, &u));
-            if r.is_none()
-                && shares > 0
-                && shares <= max
-                && ok(w.vault.try_preview_redeem(&shares)).unwrap_or(0) > 0
-            {
-                return Err(fail(
-                    w,
-                    "SEP56-max",
-                    format!("redeem {shares} <= max_redeem {max} failed"),
-                ));
+            if r.is_some() {
+                return Err(fail(w, "queue-only", format!("redeem {shares} succeeded")));
             }
-            format!("redeem({k}, {shares}) [max {max}] -> {r:?}")
+            format!("redeem({k}, {shares}) -> refused")
         }
         A::Request(u, x) => {
             let (k, u) = w.user(*u);
@@ -1955,11 +1963,14 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 ),
             ));
         }
-        if vals[2] > 0 && s.ta.is_some() && vals[2] > s.liquid {
+        if vals[2] != 0 || vals[3] != 0 {
             return Err(fail(
                 w,
-                "I12 max-withdraw",
-                format!("max_withdraw {} > liquid {}", vals[2], s.liquid),
+                "I12 queue-only",
+                format!(
+                    "max_withdraw/max_redeem = {:?}, exits are queue-only",
+                    &vals[2..]
+                ),
             ));
         }
     }
@@ -2266,8 +2277,10 @@ fn regression_f1_redemption_fill_during_unlock_is_deferred() {
         "the locked part is deferred"
     );
     assert!((ta1 - ta0).abs() <= 2, "settle moved TA {ta0} -> {ta1}");
-    let out = w.vault.max_withdraw(&mallory);
-    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    // exits are queue-only: the whole position, quoted now, paid at processing
+    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
+    w.vault.process_redeems(&10);
+    let out = w.vault.claim(&mallory);
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     assert!(profit <= 2, "Mallory profit {profit} stroops after 0 s");
@@ -2321,8 +2334,10 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
     let jn = (ta1 + 1) * (s0 + 1) - (s1 + 1) * (ta0 + 1);
     assert!(jn.abs() <= 3 * (s0 + 1), "process stepped the price");
     assert!((w.vault.held_surplus() - (value - quote)).abs() <= 2);
-    let out = w.vault.max_withdraw(&mallory);
-    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    // exits are queue-only: the whole position, quoted now, paid at processing
+    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
+    w.vault.process_redeems(&10);
+    let out = w.vault.claim(&mallory);
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     assert!(profit <= 2, "Mallory sandwich profit {profit} stroops");
@@ -2356,8 +2371,10 @@ fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     let ta0 = w.vault.total_assets();
     w.oracle.set_unlock_secs(&fshare(), &0);
     let ta1 = w.vault.total_assets();
-    let out = w.vault.max_withdraw(&mallory);
-    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    // exits are queue-only: the whole position, quoted now, paid at processing
+    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
+    w.vault.process_redeems(&10);
+    let out = w.vault.claim(&mallory);
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     std::println!(
@@ -2453,8 +2470,10 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     w.oracle
         .push(&w.reporter, &fshare(), &(ONE * 999 / 1000), &t);
     let ta1 = w.vault.total_assets();
-    let out = w.vault.max_withdraw(&mallory);
-    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    // exits are queue-only: the whole position, quoted now, paid at processing
+    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
+    w.vault.process_redeems(&10);
+    let out = w.vault.claim(&mallory);
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     std::println!(
@@ -2509,8 +2528,10 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
     assert_eq!(w.vault.process_redeems(&5), 1);
     let (ta1, s1) = (w.vault.total_assets(), w.vault.total_supply());
     let bob1 = w.vault.preview_redeem(&w.vault.balance(&bob));
-    let out = w.vault.max_withdraw(&mallory);
-    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    // exits are queue-only: the whole position, quoted now, paid at processing
+    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
+    w.vault.process_redeems(&10);
+    let out = w.vault.claim(&mallory);
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     // value change on the shares still out, in stroops
@@ -2587,8 +2608,10 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     w.oracle
         .push(&w.reporter, &fshare(), &(ONE * 1005 / 1000), &t);
     let ta1 = w.vault.total_assets();
-    let out = w.vault.max_withdraw(&mallory);
-    w.vault.withdraw(&out, &mallory, &mallory, &mallory);
+    // exits are queue-only: the whole position, quoted now, paid at processing
+    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
+    w.vault.process_redeems(&10);
+    let out = w.vault.claim(&mallory);
     let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
     let profit = out + left - d;
     std::println!(
