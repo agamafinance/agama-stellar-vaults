@@ -59,6 +59,43 @@ XLM du reporter : 9 812.40
 S'il reste des problèmes en cours, le rapport commence par 🟠 et les liste. **Pas de rapport pendant plus d'un
 jour = le keeper est arrêté** (healthchecks.io prévient aussi par mail quand ses pings s'arrêtent).
 
+## L'activité : qui dépose, qui sort, combien
+
+En plus des alertes, le keeper suit les événements du vault ([`scripts/activity.py`](../scripts/activity.py), à
+chaque tour, donc toutes les 15 min au plus) :
+
+- **tout de suite, avec son** : un dépôt ou une demande de rachat de 10 000 USDC ou plus (`ACTIVITY_BIG_USDC`) ;
+
+```
+💰 Gros dépôt · Agama testnet
+50 000.00 USDC déposés par GALI…BBBB
+(49 900.00 agUSD reçus)
+https://stellar.expert/explorer/testnet/tx/…
+```
+
+- **toutes les heures, sans son, seulement s'il s'est passé quelque chose** (`ACTIVITY_DIGEST_SECS`) : le
+  résumé de la période, avec les dépôts et les demandes de rachat par adresse (les 5 plus gros), les rachats
+  payés, les USDC réclamés, les entrées et sorties, et la valeur du vault.
+
+```
+📊 Activité · Agama testnet
+Période : 1 h 00
+
+Dépôts : 2, total 50 200.00 USDC
+  • GALI…BBBB : 50 000.00 USDC
+  • GBOB…CCCC : 200.00 USDC
+Demandes de rachat : 1, total 150.00 agUSD
+  • GBOB…CCCC : 150.00 agUSD
+Rachats traités : 1, total 151.00 USDC
+
+Entrées 50 200.00 USDC, demandes de sortie ≈ 150.00 USDC
+Valeur du vault maintenant : 50 100.00 USDC
+```
+
+Ce qui n'y figure pas : les achats et ventes d'agUSD dans la pool agUSD/USDC (ce ne sont pas des événements du
+vault) et les transferts d'agUSD entre personnes. Les seuils se changent sans redéployer le code :
+`fly secrets set ACTIVITY_BIG_USDC=50000 -a agama-keeper-testnet`.
+
 ## Ce qui ne déclenche pas d'alerte, et pourquoi
 
 - **Un écart d'un seul tour entre le Safe et l'adaptateur.** Lors d'un achat de parts, l'ordre est exécuté sur
@@ -137,7 +174,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 ## Tester
 
 ```sh
-python3 -m unittest discover -s scripts/tests      # la logique (niveaux, rappels, résolu, rapport)
+python3 -m unittest discover -s scripts/tests      # la logique (niveaux, rappels, résolu, rapport, activité)
 ALERT_TELEGRAM_TOKEN=... ALERT_TELEGRAM_CHAT=... ALERT_STATE=/tmp/a.json \
   python3 scripts/alert.py alert "[keeper.down] test"   # un vrai message dans le groupe
 ```

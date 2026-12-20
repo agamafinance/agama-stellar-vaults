@@ -4,6 +4,7 @@
 #      (re-pushed at least hourly: the watchdog reads that as the keeper being alive), queue, sweep, health, TTL
 #   2. CCTP relay: completes the adapter's burns on Ethereum (to the treasury Safe)
 #   3. partner cycle (testnet dedicated set): subscriptions and redemptions through the Safe's Roles
+#   1b. activity feed: deposits and exit requests on Telegram (large ones at once, an hourly summary)
 #   4. a second keeper round when a redemption came back, to pay the queue at once
 # State lives on the /data volume. Signers come from Fly secrets; nothing is baked into the image.
 set -uo pipefail
@@ -72,6 +73,9 @@ while true; do
   start=$(date +%s)
   echo "=== round $(date -u +%FT%TZ)"
   { keeper || echo "ALERT [step.exit] keeper round exited $?"; } 2>&1 | notify keeper
+  # deposits and exits on Telegram: large ones at once, the hour's summary silently (docs/ALERTS.md)
+  { python3 -u scripts/activity.py --deployment "$DEP" --state "$DATA/activity-state.json" --status "$DATA/status.json" \
+    || echo "ALERT [step.exit] activity feed exited $?"; } 2>&1 | notify activity
   stopping
   { python3 -u scripts/cctp_relay.py --deployment "$DEP" --state "$DATA/relay-state.json" \
     || echo "ALERT [step.exit] cctp relay exited $?"; } 2>&1 | notify cctp
