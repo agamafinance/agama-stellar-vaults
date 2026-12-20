@@ -276,15 +276,19 @@ proptest! {
             w.eng.set_value(&0);
         }
         // every holder queues what they hold (a position under the queue's
-        // minimum leaves through the market instead)
-        for i in 0..USERS {
-            let b = w.v.balance(&w.users[i]);
-            if b > 0 {
-                let _ = w.v.try_request_redeem(&b, &w.users[i]);
+        // minimum leaves through the market instead). Rounds: once the large
+        // holders are paid, the held-surplus cap (half the gross) can lift a
+        // position that was just under the minimum above it (CI case)
+        for _round in 0..3 {
+            for i in 0..USERS {
+                let b = w.v.balance(&w.users[i]);
+                if b > 0 {
+                    let _ = w.v.try_request_redeem(&b, &w.users[i]);
+                }
             }
+            w.v.process_redeems(&1_000);
+            prop_assert_eq!(w.v.pending_shares(), 0);
         }
-        w.v.process_redeems(&1_000);
-        prop_assert_eq!(w.v.pending_shares(), 0);
         for i in 0..USERS {
             if w.v.claimable(&w.users[i]) > 0 {
                 w.net_in -= w.v.claim(&w.users[i]);

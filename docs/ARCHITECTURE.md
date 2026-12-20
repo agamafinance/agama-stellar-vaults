@@ -27,9 +27,9 @@ vault: a wrong price can never be cashed out on the spot at the expense of the h
    - `request_redeem` moves shares into the vault's custody. They stay in the supply, but stop earning: the
      request records its value when made, and is paid the lower of that and its value when processed.
    - `process_redeems(max)` (permissionless) walks the queue in order, at most `max` entries per call
-     (cancelled ones count), and returns how many it consumed. A request capped at its quote burns only the shares
-     the payment is worth and returns the rest to the owner (processing never moves the share price); its
-     shares are burned and its USDC is set aside in `reserved_assets`. Processing stops at the first request
+     (cancelled ones count), and returns how many it consumed. A request capped at its quote is paid its quote and
+     its shares are all burned; the gap is held and released to the remaining holders over 7 days (processing
+     never steps the share price); its shares are burned and its USDC is set aside in `reserved_assets`. Processing stops at the first request
      the liquidity cannot cover.
    - `claim` pays the holder. It works while the vault is paused.
    - `cancel_redeem` returns the shares of an unprocessed request.
