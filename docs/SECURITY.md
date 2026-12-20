@@ -532,3 +532,33 @@ Scope: PR #49, the vault without synchronous exits, and the testnet redeploy on 
   the held-surplus cap can lift a position that was just under the minimum above it. The test now queues in rounds.
 - **Certora.** The rule `sync_exits_closed` replaces `max_withdraw_within_free`.
 
+
+## Eighteenth pass (full SEP-41 surface, 2026-12-20)
+
+Scope: PR #51 (`burn`, `burn_from`) and the testnet redeploy on it (PR #52).
+
+- **Standards.** The vault now implements every function of SEP-41's `TokenInterface` (`allowance`, `approve`,
+  `balance`, `transfer` to a muxed address, `transfer_from`, `burn`, `burn_from`, `decimals`, `name`, `symbol`) and
+  every SEP-56 function. Since the seventeenth pass, the synchronous exits report `max_* = 0` and refuse, as ERC-4626
+  requires when withdrawals are disabled. The redemption queue (`request_redeem`, `process_redeems`, `claim`,
+  `cancel_redeem`) sits on top, in the style of ERC-7540. No Stellar standard covers asynchronous exits yet.
+- **Implementation.** OpenZeppelin's `FungibleBurnable` needs a contract type implementing `BurnableOverrides`, which
+  0.8.0 keeps private. The vault calls `TotalSupply::burn`/`burn_from` directly instead: same auth, allowance, balance,
+  supply and `burn` event. When the library makes the trait public, this can be replaced by the extension.
+- **Economics.** A burn is a gift to the remaining holders: the shares are destroyed and the assets stay, so the
+  share price steps up. It cannot be exploited:
+  - there is no synchronous exit;
+  - a request made after the gift is paid at most its value, and one made before it at most its quote, so the burner
+    alone loses;
+  - the queue's escrow (the vault's balance) cannot be burned, since the vault grants no allowance.
+
+  Same class as USDC sent to the vault. The seed deposit must still never be redeemed or burned.
+- **Checks.**
+  - 5 unit tests and proptest `Burn`/`BurnFrom` ops, with the escrow checked unburnable after every burn.
+  - A fuzzer `Burn` action, modelled as an allowed rise. The first random campaign failed I10 on a burn made while the
+    price was stale: the model did not value it then. Fixed by valuing it at the jump check's reference price. The
+    seed and a new random campaign pass.
+  - Certora: `burn_lowers_supply_by_amount`, `burn_from_lowers_supply_by_amount`, `burn_reachable`.
+  - Certora, vault on the queue-only code
+    ([a50685da](https://app.certora.com/orgs/l9g9lv2372/jobs/a50685da-521b-445a-b029-a13c653fd40a/report)): 18 of 28,
+    the same set as before (the known F-F and the vacuity guards). `sync_exits_closed` is verified.

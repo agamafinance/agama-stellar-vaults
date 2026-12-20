@@ -12,7 +12,7 @@ library SepoliaAddresses {
     address internal constant TOKEN_MESSENGER = 0x8FE6B999Dc680CcFDD5Bf7EB0974218be2542DAA;
     uint32 internal constant STELLAR_DOMAIN = 27;
     /// The Agama private-credit adapter on Stellar testnet, as a 32-byte contract id.
-    bytes32 internal constant ADAPTER = 0x487c02495e7f0edba0026f6e08c39c920f942aa69e88b28da3aa8e9ed749b165;
+    bytes32 internal constant ADAPTER = 0x82d9058a3968cfeda7df0c4c0e38aebdd20e70bf34b9d12f5f72c5d2a3ebe6de;
 
     // the partner's dedicated set
     address internal constant AUSD = 0xB3679dfE5e7F096A9822d2a460E8Fc3D14e4080E;
