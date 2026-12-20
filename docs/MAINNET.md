@@ -58,7 +58,9 @@ The code paths for mainnet:
 5. Decisions:
    - curator and operator keys on the mainnet keeper (automatic sweep and booking, bounded by the reserve floor,
      caps, slippage and loss budget) or a person doing those steps;
-   - whether to create an agUSD/USDC Soroswap pool at launch;
+   - the agUSD/USDC Soroswap pool at launch, and its depth. Exits are queue-only, so the pool is the only fast
+     exit. A queued exit waits for the partner's weekly window (NAV on Thursday, matching on Thursday or Friday),
+     so up to about a week. A position under 1 USDC can only leave through the pool or a transfer;
    - the Telegram chat and two new healthchecks.io checks for the mainnet apps.
 
 ## Order of operations

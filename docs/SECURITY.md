@@ -504,3 +504,31 @@ Scope: the per-feed `confirm` flag (PR #46), the mainnet code paths, and the fin
     and skips the sized exits.
   - Allocation by the curator is not blocked by a halted feed, only by the engine pause; harmless, since it moves
     USDC, which needs no price.
+
+## Seventeenth pass (instant exits removed, 2026-12-20)
+
+Scope: PR #49, the vault without synchronous exits, and the testnet redeploy on it (PR #50).
+
+- **Change.** `withdraw` and `redeem` always refuse with `QueueOnly` (3015), and `max_withdraw`/`max_redeem` read 0,
+  in the style of ERC-7540. The rolling budgets, the fee, `instant_left` and the flow storage are gone. `Limits` keeps
+  only the freshness gates. The sixteenth-pass observations on `instant_left` and on flows spent under open limits are
+  therefore closed.
+- **Why.** With a 0% reserve and the keeper sweeping, the instant path almost never had cash. It was also the path
+  through which a wrong price is cashed out against the holders who stay; the queue pays
+  `min(quote at request, value at processing)`.
+- **Consequences, accepted.**
+  - Exit latency is the partner's weekly window, so the Soroswap pool is the fast exit, at market price.
+  - A position under the queue minimum (1 USDC) leaves through the pool or a transfer.
+  - In an impaired vault (below 1% of par), the queue processes nothing, and the liquid USDC waits for the recovery
+    or the migration. Before, a synchronous exit could take it, first come first served.
+- **Fuzzer.** A 500 × 200 random campaign failed I8 on main. The cause was in the model, not in the adapter:
+  - the model budgeted only losses, while the adapter has charged every deviation, gains included, since the
+    fourteenth pass;
+  - the next run then failed I10 jump-up: the model did not count the entry-floor premium that a deposit during an
+    unconfirmed fall pays to the holders already in.
+
+  Both are now modelled, and the failing seed and a fresh random campaign pass.
+- **Proptest.** The CI found a case in `everyone_can_exit_once_capital_is_home`: once the large holders are paid,
+  the held-surplus cap can lift a position that was just under the minimum above it. The test now queues in rounds.
+- **Certora.** The rule `sync_exits_closed` replaces `max_withdraw_within_free`.
+
