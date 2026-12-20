@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Telegram alerts for the keeper loop.
+"""Telegram alerts for the keeper and the guardian watchdog (docs/ALERTS.md).
 
-    some-command | alert.py tee        # echoes every line, sends the ALERT lines
-    alert.py send "text"               # sends one message (start-up, heartbeat)
-    alert.py heartbeat "text"          # sends at most once per ALERT_HEARTBEAT_SECS
+    some-step | alert.py tee SOURCE    # echoes every line, sends the ALERT lines of one run of a step
+    alert.py info "text"               # a silent information message (start-up)
+    alert.py alert "[code] text"       # one alert outside a step (missing secret at start-up)
+    alert.py summary STATUS.json       # the daily report, at most once per ALERT_HEARTBEAT_SECS
+    alert.py catalog                   # the catalogue as a Markdown table (docs/ALERTS.md)
 
-Env: ALERT_TELEGRAM_TOKEN, ALERT_TELEGRAM_CHAT (both needed, or nothing is sent),
-ALERT_PREFIX (default "Agama testnet"), ALERT_STATE (default /data/alert-state.json),
-ALERT_REPEAT_SECS (default 21600: the same alert is sent again at most every 6 h; when only
-its numbers changed, after 1 h; a freeze, guardian or halt alert after 15 min),
-ALERT_HEARTBEAT_SECS (default 86400).
+Every ALERT line carries a code: `ALERT [recon.gap] details`. The catalogue below turns the code into a
+message a person can act on: how serious it is, what is happening, what to do. The technical line follows,
+for whoever investigates. Three levels:
 
-Only ALERT lines are sent: WARN lines (stale NAV relayed, one RPC down out of six) are
-routine and stay in the logs. A transient RPC error (rate limit, queue full, timeout)
-is sent only when it comes back in the next round, so one hiccup does not page anyone.
+  URGENT  a person acts now (the vault is frozen, a machine is down, a price is wrong): sound on,
+          reminded every hour while it lasts
+  WATCH   look at it today (low balance, a stuck transfer, a step that failed): reminded every 6 h
+  INFO    nothing to do (start-up, a fall held one round for confirmation): no sound, no reminder
+
+A lasting condition that clears is announced once ("Résolu") after two clean runs in a row, so a missing
+reading (an RPC skipped) does not close it. The daily report lists what is still going on. A transient RPC
+error (rate limit, timeout) is sent only when it comes back within the hour. When a step fails after it
+already sent an alert, its "step exited" line is not sent again; otherwise it comes with the step's last lines.
+
+Env: ALERT_TELEGRAM_TOKEN, ALERT_TELEGRAM_CHAT (both, or nothing is sent), ALERT_PREFIX (default
+"Agama testnet"), ALERT_STATE (default /data/alert-state.json), ALERT_HEARTBEAT_SECS (default 86400).
 The token never appears in the output, even when Telegram refuses the request.
 """
 import json
@@ -23,10 +32,176 @@ import sys
 import time
 import urllib.request
 
+URGENT, WATCH, INFO = "urgent", "watch", "info"
+LEVEL = {URGENT: ("🔴", "URGENT"), WATCH: ("🟠", "À surveiller"), INFO: ("ℹ️", "Info")}
+REPEAT = {URGENT: 3600, WATCH: 6 * 3600}
+CLEAR_RUNS = 2  # clean runs in a row before a condition is announced as resolved
+RUNBOOK = "docs/RUNBOOK.md"
+
+# code: (level, title, what it means, what to do, announced when it clears)
+CATALOG = {
+    # --- the vault or a price is frozen
+    "feed.halted": (URGENT, "Le prix du fonds est gelé : le vault est gelé",
+                    "Le prix a bougé au-delà de la borne autorisée, ou le guardian l'a arrêté. Dépôts, file et "
+                    "allocation sont bloqués ; les réclamations (claim) marchent toujours.",
+                    f"Le multisig vérifie la NAV sur Ethereum, enregistre une éventuelle perte, puis force_price "
+                    f"et unpause ({RUNBOOK}).", True),
+    "feed.empty": (URGENT, "Le prix du fonds n'a jamais été ouvert",
+                   "L'oracle n'a aucun prix pour la part du fonds : le vault ne peut rien valoriser.",
+                   "Le multisig ouvre le flux avec force_price à la NAV lue sur Ethereum.", True),
+    "freeze.done": (URGENT, "Le guardian a gelé le système",
+                    "Le watchdog a vu un écart qui dure (prix au-dessus de la NAV, ou Safe et adaptateur en "
+                    "désaccord) et a arrêté le prix, l'engine et le vault.",
+                    f"Comprendre la cause (détail ci-dessous), puis le multisig relance ({RUNBOOK}).", False),
+    "freeze.failed": (URGENT, "Le gel automatique a échoué",
+                      "Le guardian a essayé de geler mais la transaction a été refusée.",
+                      "Le multisig met en pause à la main (pause du vault et de l'engine, halt du flux).", False),
+    "freeze.needed": (URGENT, "Un gel est nécessaire",
+                      "Un écart dure et cette machine n'a pas la clé du guardian.",
+                      "Vérifier que le watchdog tourne (c'est lui qui gèle), sinon le multisig met en pause.", False),
+    "vault.valuation": (URGENT, "Le vault ne sait plus calculer sa valeur",
+                        "total_assets échoue : dépôts et file sont bloqués.",
+                        "Lire le détail (souvent un prix périmé ou gelé) et suivre le runbook.", True),
+    # --- money in the wrong place
+    "recon.gap": (URGENT, "Le Safe et l'adaptateur ne concordent pas",
+                  "L'adaptateur sur Stellar compte plus de parts du fonds que le Safe n'en détient sur Ethereum, "
+                  "depuis plusieurs tours. Si ça dure, le guardian gèle tout.",
+                  "Vérifier le Safe sur Etherscan et le cycle partenaire (un rachat en cours ?).", True),
+    "recon.small": (WATCH, "Petit écart entre le Safe et l'adaptateur",
+                    "Un écart de plus de 0,2 %, sous le seuil de gel, qui dure depuis plusieurs tours.",
+                    "Comparer les parts du Safe et les unités de l'adaptateur.", True),
+    "recon.flight": (WATCH, "Un rachat chez le partenaire dure anormalement",
+                     "Des parts ont quitté le Safe pour un rachat il y a plus de 48 h et les USDC ne sont pas "
+                     "revenus.", "Regarder l'état du cycle partenaire et l'ordre chez le partenaire.", True),
+    "recon.state": (WATCH, "État du cycle partenaire illisible",
+                    "Le fichier d'état du cycle est corrompu : un rachat en cours ne serait pas compté.",
+                    "Inspecter /data/cycle-state.json sur la machine du keeper.", True),
+    "cctp.recipient": (URGENT, "Un transfert CCTP vise une autre adresse que la nôtre",
+                       "Un message CCTP vers Ethereum ne crédite pas le Safe d'Agama. Il n'a pas été relayé.",
+                       "Vérifier d'où vient ce transfert (adaptateur mal configuré ou tentative).", False),
+    "cctp.failed": (WATCH, "Un transfert CCTP n'a pas pu être finalisé",
+                    "Des USDC brûlés sur Stellar n'ont pas encore été recréés sur Ethereum.",
+                    "Le relais réessaie à chaque tour ; si ça dure, vérifier l'ETH du relayer et l'attestation "
+                    "Circle.", True),
+    "transit.stuck": (WATCH, "Des USDC sont en transit depuis trop longtemps",
+                      "Des USDC envoyés au partenaire n'ont été ni investis ni renvoyés depuis plus de 20 h.",
+                      "Regarder le cycle partenaire (ordre en attente ? fenêtre fermée ?).", True),
+    "adapter.unbooked": (WATCH, "Des USDC reçus ne sont pas enregistrés",
+                         "L'adaptateur a reçu des USDC d'un rachat qui ne sont pas encore comptés.",
+                         "L'operator enregistre la réception (runbook).", True),
+    "partner.queue_short": (URGENT, "La file attend des USDC et il n'y a rien à racheter",
+                            "Des rachats attendent mais l'adaptateur ne détient plus de parts du fonds.",
+                            "Vérifier où est l'argent (en transit ? perte ?) avant toute autre action.", True),
+    # --- prices
+    "nav.above": (URGENT, "Le prix sur Stellar est au-dessus de la NAV du fonds",
+                  "Les sorties paieraient trop. Le watchdog gèle si l'écart dépasse 50 bp ou dure 45 min.",
+                  "Vérifier la NAV sur Ethereum et le dernier prix publié (clé du reporter volée ?).", True),
+    "nav.below": (WATCH, "Le prix sur Stellar est sous la NAV depuis longtemps",
+                  "Le keeper ne publie pas, ou quelqu'un a publié une fausse baisse.",
+                  "Vérifier que le keeper tourne et que ses RPC répondent.", True),
+    "nav.jump": (WATCH, "La NAV du fonds a fait un saut",
+                 "La NAV lue sur Ethereum a beaucoup bougé entre deux lectures.",
+                 "Vérifier la NAV chez le partenaire (un RPC qui répond faux ?).", False),
+    "nav.stale": (URGENT, "Le partenaire ne publie plus sa NAV",
+                  "La dernière NAV hebdomadaire du fonds a plus de 14 jours : le keeper ne relaie plus, et le "
+                  "vault gèlera quand le prix sera trop vieux.", "Contacter le partenaire.", True),
+    "nav.read": (WATCH, "Lecture de la NAV impossible",
+                 "Les RPC Ethereum ne sont pas d'accord ou pas assez nombreux : le prix n'est pas relayé.",
+                 "Rien si c'est ponctuel ; si ça dure, vérifier les RPC (PARTNER_RPCS).", True),
+    "price.age": (URGENT, "Le prix du fonds va bientôt être trop vieux",
+                  "Le dernier prix publié approche la limite : au-delà, les dépôts s'arrêtent.",
+                  "Vérifier que le keeper publie (logs Fly) et que le reporter a des XLM.", True),
+    "price.held": (INFO, "Baisse du prix détectée, en attente de confirmation",
+                   "Une baisse ou un gros mouvement de la NAV est retenu un tour, pour être relu sur un bloc plus "
+                   "récent avant d'être publié.", "Rien.", False),
+    "price.move": (WATCH, "Mouvement du prix du fonds publié",
+                   "Une baisse ou un gros mouvement, confirmé sur deux tours, vient d'être publié.",
+                   "Vérifier que c'est cohérent avec ce que le partenaire annonce.", False),
+    "price.source_old": (WATCH, "Prix refusé : source trop vieille",
+                         "L'oracle a refusé le prix parce que le bloc Ethereum lu est trop ancien.",
+                         "Rien si c'est ponctuel ; sinon vérifier les RPC.", False),
+    "confirm.mismatch": (URGENT, "Hausse de prix proposée qui ne correspond pas à la NAV",
+                         "Le reporter a proposé une hausse que la NAV du fonds ne justifie pas. Elle n'est pas "
+                         "appliquée. Clé du reporter compromise ?",
+                         "Vérifier la clé du reporter ; le multisig peut la retirer.", True),
+    "confirm.failed": (WATCH, "La confirmation d'un prix a échoué",
+                       "Le watchdog n'a pas pu confirmer une hausse ou une baisse ; il réessaie au tour suivant.",
+                       "Lire le détail si ça se répète.", False),
+    "oracle.reporter": (URGENT, "La clé du keeper n'est plus autorisée à publier",
+                        "Le compte reporter n'est pas dans la liste de l'oracle : plus aucun prix ne sera publié.",
+                        "Le multisig ajoute le reporter, ou corriger le secret AGV_REPORTER_TOML.", True),
+    "rpc.chain": (WATCH, "Un RPC Ethereum répond pour la mauvaise chaîne",
+                  "Il est écarté, mais il faut le retirer de la configuration.",
+                  "Retirer ce RPC de PARTNER_RPCS ou WATCH_RPCS.", False),
+    "bond.halted": (URGENT, "Le prix de l'obligation Etherfuse est gelé",
+                    "Le flux de l'obligation est arrêté : le vault est gelé.",
+                    "Le multisig vérifie le prix Etherfuse puis force_price.", True),
+    "bond.sources": (WATCH, "Les sources de prix Etherfuse ne sont pas d'accord",
+                     "Le prix de l'obligation n'est pas publié.", "Rien si c'est ponctuel.", True),
+    "bond.stale": (WATCH, "Les sources de prix Etherfuse sont trop vieilles",
+                   "Le prix de l'obligation n'est pas publié.", "Rien si c'est ponctuel.", True),
+    "bond.config": (WATCH, "Le flux de l'obligation attend une confirmation",
+                    "Il devrait être en mode « confiance », sans confirmation.",
+                    "Le multisig règle set_guard avec confirm à false.", True),
+    # --- liveness and configuration
+    "keeper.down": (URGENT, "Le keeper semble arrêté",
+                    "Aucun prix publié depuis plus de 3 h : le keeper ne tourne plus ou ne peut plus publier.",
+                    "fly status puis fly logs sur l'app du keeper ; redémarrer la machine.", True),
+    "config.secret": (URGENT, "Un secret manque : la machine ne tourne pas",
+                      "Une clé attendue n'est pas configurée sur Fly.",
+                      "fly secrets set sur l'application concernée, puis redémarrer.", False),
+    "config.deployment": (URGENT, "Fichier de déploiement incomplet",
+                          "Le fichier de déploiement ne décrit pas le Safe.",
+                          "Corriger deployments/*.json et redéployer la machine.", False),
+    "xlm.low": (WATCH, "Le compte reporter manque de XLM",
+                "Sans XLM, le keeper ne pourra plus payer ses transactions.",
+                "Envoyer des XLM au compte reporter.", True),
+    "ttl.failed": (WATCH, "La prolongation d'un contrat a échoué",
+                   "Les contrats Soroban doivent être prolongés régulièrement ; une tentative a échoué.",
+                   "Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend).", False),
+    "loss.budget": (WATCH, "Le budget de pertes est presque épuisé",
+                    "Les achats et ventes du fonds ont utilisé plus de 80 % de la marge de pertes autorisée sur la fenêtre en cours. "
+                    "Au-delà, les opérations sont refusées.",
+                    "Vérifier les derniers achats et ventes (prix, slippage).", True),
+    "queue.stalled": (WATCH, "Des rachats attendent depuis longtemps",
+                      "La file attend des USDC depuis plus de 3 h.",
+                      "Vérifier que le rachat chez le partenaire est parti (cycle partenaire).", True),
+    "health.error": (WATCH, "Un contrôle de santé a échoué",
+                     "Le keeper n'a pas pu lire un indicateur.", "Lire le détail ; souvent un RPC.", False),
+    # --- the partner cycle
+    "partner.allowance": (WATCH, "Plafond journalier du Safe atteint",
+                          "Les règles du Safe (Zodiac Roles) limitent les montants par jour. Le cycle reprend quand "
+                          "le plafond se recharge (24 h). Normal les jours de gros tests sur testnet.",
+                          "Rien, sauf si des rachats attendent.", False),
+    "partner.subscribe": (WATCH, "L'achat de parts chez le partenaire a échoué",
+                          "Les USDC restent en transit ; le cycle réessaie au tour suivant.",
+                          "Lire le détail si ça se répète.", True),
+    "partner.redeem": (WATCH, "Le rachat chez le partenaire a échoué",
+                       "La file peut attendre plus longtemps ; le cycle réessaie au tour suivant.",
+                       "Lire le détail si ça se répète.", True),
+    "partner.preflight": (WATCH, "Le partenaire n'est pas utilisable",
+                          "Contrats du partenaire en pause, ou compte non autorisé : rien n'est envoyé.",
+                          "Lire le détail ; contacter le partenaire si ça dure.", True),
+    "partner.order_expired": (WATCH, "Un ordre chez le partenaire a expiré sans être exécuté",
+                              "Il faut l'annuler et le retirer de l'état du cycle.",
+                              "Runbook, section cycle partenaire.", False),
+    # --- the loop itself
+    "step.error": (WATCH, "Une étape du keeper a échoué",
+                   "Une étape a levé une erreur ; les autres étapes ont continué.",
+                   "Lire le détail ; souvent un RPC ou une transaction refusée.", False),
+    "step.exit": (WATCH, "Une étape s'est arrêtée en erreur",
+                  "Le programme d'une étape s'est arrêté avant la fin. Ses dernières lignes sont ci-dessous.",
+                  "Regarder les logs Fly ; la boucle relance au tour suivant.", False),
+    "freeze.dry": (INFO, "Gel simulé (dry-run)", "Le guardian aurait gelé.", "Rien.", False),
+    "unknown": (WATCH, "Alerte non classée", "Une alerte sans code connu (à ajouter au catalogue).",
+                "Lire le détail.", False),
+}
+
 TRANSIENT = re.compile(r"retry later|queue full|timed? ?out|rate limit|(?<![\d.,])(?:429|50[234])(?![\d.,])|"
                        r"temporarily|connection reset|block not found", re.I)
-URGENT = re.compile(r"freeze|guardian|halt", re.I)  # never held, never muted for long
 PENDING_SECS = 3600  # a transient alert seen again within this window is real
+ALERT_LINE = re.compile(r"(?:^|\s)ALERT\s+(.*)")
+CODED = re.compile(r"^\[([a-z_.]+)\]\s*(.*)$", re.S)
 
 
 def env(k, default=""):
@@ -55,12 +230,12 @@ def save(s):
         print(f"WARN  alert state not saved: {type(e).__name__}", flush=True)
 
 
-def post(text):
+def post(text, silent=False):
     token, chat = env("ALERT_TELEGRAM_TOKEN"), env("ALERT_TELEGRAM_CHAT")
     if not token or not chat:
         return False
-    body = json.dumps({"chat_id": chat, "text": text[:4000],
-                       "disable_web_page_preview": True}).encode()
+    body = json.dumps({"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True,
+                       "disable_notification": silent}).encode()
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", body,
                                  {"Content-Type": "application/json"})
     try:
@@ -72,82 +247,213 @@ def post(text):
         return False
 
 
-def fmt(icon, msg):
-    return f"{icon} {env('ALERT_PREFIX', 'Agama testnet')}\n{msg}"
+def prefix():
+    return env("ALERT_PREFIX", "Agama testnet")
 
 
-def key(msg):
-    """Same alert with different numbers or timestamps = same key."""
-    return re.sub(r"\d+([.,]\d+)*", "#", msg)[:200]
+def parse(msg):
+    """`[code] details` -> (code, details); a line without a known code is `unknown`."""
+    m = CODED.match(msg.strip())
+    if m and m.group(1) in CATALOG:
+        return m.group(1), m.group(2).strip()
+    return "unknown", msg.strip()
 
 
-def alert(msg, now=None, s=None):
-    """Decides and sends; returns what happened (for tests and logs)."""
+def duration(secs):
+    secs = int(secs)
+    if secs < 3600:
+        return f"{max(secs // 60, 1)} min"
+    if secs < 86400:
+        return f"{secs // 3600} h {secs % 3600 // 60:02d}"
+    return f"{secs // 86400} j {secs % 86400 // 3600} h"
+
+
+def render(code, detail, since=None, now=None):
+    level, title, what, todo, _ = CATALOG[code]
+    icon, word = LEVEL[level]
+    head = f"{icon} {word} · {prefix()}\n{title}"
+    if since is not None and now is not None and now - since >= 60:
+        head += f" (depuis {duration(now - since)})"
+    body = [head, "", what]
+    if todo and todo != "Rien.":
+        body += ["", f"À faire : {todo}"]
+    if detail:
+        body += ["", f"Détail : {detail[:1200]}"]
+    return "\n".join(body)
+
+
+def key(code, detail):
+    """One key per code; `unknown` alerts are told apart by their text without the numbers."""
+    return code if code != "unknown" else "unknown:" + re.sub(r"\d+([.,]\d+)*", "#", detail)[:120]
+
+
+def alert(msg, now=None, s=None, source="-"):
+    """Decides and sends one alert; returns what happened (for tests and logs)."""
     now = now or time.time()
     own = s is None
     s = load() if own else s
-    sent, pending, last = s.setdefault("sent", {}), s.setdefault("pending", {}), s.setdefault("text", {})
-    k = key(msg)
-    urgent = bool(URGENT.search(msg))
-    quiet = 900 if urgent else int(env("ALERT_REPEAT_SECS", "21600")) if last.get(k) == msg else 3600
-    if k in sent and now - sent[k] < quiet:
+    sent, pending, active = s.setdefault("sent", {}), s.setdefault("pending", {}), s.setdefault("active", {})
+    code, detail = parse(msg)
+    level, _, _, _, lasting = CATALOG[code]
+    k = key(code, detail)
+    act = active.setdefault(source, {})
+    since = act[k]["since"] if k in act else now
+    if level == INFO:
+        result = "sent" if post(render(code, detail), silent=True) else "unsent"
+    elif k in sent and now - sent[k] < REPEAT[level]:
         result = "repeat"
-    elif not urgent and TRANSIENT.search(msg) and (k not in pending or now - pending[k] > PENDING_SECS):
+    elif level != URGENT and TRANSIENT.search(detail) and (k not in pending or now - pending[k] > PENDING_SECS):
         pending[k] = now
         result = "pending"
-    elif post(fmt("🚨", msg)):
+    elif post(render(code, detail, since if k in act else None, now)):
         pending.pop(k, None)
-        sent[k], last[k] = now, msg
+        sent[k] = now
         result = "sent"
     else:
         result = "unsent"  # not marked sent: the next occurrence tries again
-    for old in [x for x in last if x not in sent]:
-        del last[old]
-    for d in (sent, pending):  # forget what is older than a day
-        for old in [x for x, t in d.items() if now - t > 86400]:
+    if result in ("sent", "repeat") and lasting:
+        act[k] = {"since": since, "code": code, "miss": 0}
+    for d in (sent, pending):  # forget what is older than two days
+        for old in [x for x, t in d.items() if now - t > 2 * 86400]:
             del d[old]
     if own:
         save(s)
     return result
 
 
-ALERT_LINE = re.compile(r"(?:^|\s)ALERT\s+(.*)")
+def resolve(source, seen, now=None, s=None):
+    """After a clean run of `source`: a lasting condition missing from CLEAR_RUNS runs in a row is over."""
+    now = now or time.time()
+    own = s is None
+    s = load() if own else s
+    act = s.setdefault("active", {}).setdefault(source, {})
+    done = []
+    for k in list(act):
+        if k in seen:
+            act[k]["miss"] = 0
+            continue
+        act[k]["miss"] = act[k].get("miss", 0) + 1
+        if act[k]["miss"] < CLEAR_RUNS:
+            continue
+        title = CATALOG[act[k]["code"]][1]
+        if post(f"✅ Résolu · {prefix()}\n{title}\n(a duré {duration(now - act[k]['since'])})", silent=True):
+            done.append(k)
+            del act[k]
+            s.setdefault("sent", {}).pop(k, None)
+    if own:
+        save(s)
+    return done
 
 
-EXITED = re.compile(r"exited \d+$")
-
-
-def tee():
+def tee(source):
     """Never raises while reading: the step piping into it must not get a broken pipe."""
-    held = False  # a transient error is on hold: its "step exited 1" follow-up is held too
+    s = load()
+    seen, sent_any, held, crashed = set(), False, False, False
+    tail = []
     for line in sys.stdin:
         sys.stdout.write(line)
         sys.stdout.flush()
         m = ALERT_LINE.search(line)
-        if m:
-            msg = m.group(1).strip()
-            if held and EXITED.search(msg):
-                held = False  # holds only the "step exited" line that follows the transient error
-                continue
-            try:
-                held = alert(msg) == "pending"
-            except Exception as e:
-                held = False
-                print(f"WARN  alert not processed: {type(e).__name__}", flush=True)
+        if not m:
+            if line.strip():
+                tail = (tail + [line.strip()[-200:]])[-5:]
+            continue
+        code, detail = parse(m.group(1))
+        if code in ("step.exit", "step.error"):
+            crashed = True
+        msg = m.group(1)
+        if code == "step.exit":
+            if held or sent_any:
+                continue  # the step's own alert already says what went wrong
+            msg = f"[step.exit] {detail}" + ("\n" + "\n".join(tail) if tail else "")
+        k = key(code, detail)
+        if k in seen:
+            continue  # the same condition reported twice in one run (by two checks)
+        seen.add(k)
+        try:
+            r = alert(msg, s=s, source=source)
+            held = r == "pending"
+            sent_any = sent_any or r in ("sent", "repeat")
+        except Exception as e:
+            print(f"WARN  alert not processed: {type(e).__name__}", flush=True)
+    if not crashed:  # a run cut short says nothing about the conditions it did not reach
+        try:
+            resolve(source, seen, s=s)
+        except Exception as e:
+            print(f"WARN  resolve not processed: {type(e).__name__}", flush=True)
+    save(s)
+
+
+def fnum(x, d=2):
+    return f"{x:,.{d}f}".replace(",", " ")
+
+
+def summary(path, now=None):
+    """The daily report: the keeper's key figures and what is still going on."""
+    now = now or time.time()
+    s = load()
+    if now - s.get("heartbeat", 0) < int(env("ALERT_HEARTBEAT_SECS", "86400")):
+        return "skipped"
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    lines = []
+    if st.get("total") is not None:
+        line = f"Valeur du vault : {fnum(st['total'])} USDC"
+        if st.get("liquid") is not None:
+            line += f" (dont {fnum(st['liquid'])} en caisse)"
+        lines.append(line)
+        if st.get("supply"):
+            lines.append(f"Prix de l'agUSD : {st['total'] / st['supply']:.6f} USDC")
+    if st.get("price") is not None:
+        lines.append(f"Prix de la part du fonds : {st['price']:.7f}, publié il y a {duration(st.get('price_age', 0))}")
+    if st.get("adapter_units") is not None:
+        gap = st["adapter_units"] - st.get("in_flight", 0) - st.get("safe_shares", 0)
+        lines.append(f"Safe {fnum(st.get('safe_shares', 0), 6)} parts, adaptateur {fnum(st['adapter_units'], 6)} "
+                     f"unités : {'concordent' if abs(gap) <= 1e-6 else f'écart de {fnum(gap, 6)}'}")
+    if st.get("queue_shares") is not None:
+        q = st["queue_shares"]
+        lines.append("File de rachat : vide" if q == 0 else f"File de rachat : {fnum(q)} agUSD en attente")
+    if st.get("reporter_xlm") is not None:
+        lines.append(f"XLM du reporter : {fnum(st['reporter_xlm'])}")
+    if not st:
+        lines.append("Chiffres indisponibles : le keeper n'a pas encore écrit son état.")
+    elif st.get("time") and now - st["time"] > 3 * 3600:
+        lines.append(f"Attention : chiffres vieux de {duration(now - st['time'])}.")
+    active = [v for a in s.get("active", {}).values() for v in a.values()]
+    if active:
+        head = f"🟠 Rapport quotidien · {prefix()}\n{len(active)} problème(s) en cours :"
+        lines = [f"• {CATALOG[v['code']][1]} (depuis {duration(now - v['since'])})" for v in active] + [""] + lines
+    else:
+        head = f"✅ Rapport quotidien · {prefix()}\nAucun problème en cours."
+    if post(head + "\n\n" + "\n".join(lines), silent=True):
+        s["heartbeat"] = now
+        save(s)
+        return "sent"
+    return "unsent"
+
+
+def catalog_md():
+    rows = ["| Code | Niveau | Message | À faire |", "| --- | --- | --- | --- |"]
+    for code, (level, title, _, todo, _) in CATALOG.items():
+        rows.append(f"| `{code}` | {LEVEL[level][1]} | {title} | {todo} |")
+    return "\n".join(rows)
 
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "tee":
-        tee()
-    elif cmd == "send" and len(sys.argv) > 2:
-        post(fmt("ℹ️", sys.argv[2]))
-    elif cmd == "heartbeat" and len(sys.argv) > 2:
-        s, now = load(), time.time()
-        if now - s.get("heartbeat", 0) >= int(env("ALERT_HEARTBEAT_SECS", "86400")):
-            if post(fmt("✅", sys.argv[2])):
-                s["heartbeat"] = now
-                save(s)
+        tee(sys.argv[2] if len(sys.argv) > 2 else "-")
+    elif cmd == "info" and len(sys.argv) > 2:
+        post(f"ℹ️ {prefix()}\n{sys.argv[2]}", silent=True)
+    elif cmd == "alert" and len(sys.argv) > 2:
+        print(alert(sys.argv[2], source="startup"))
+    elif cmd == "summary" and len(sys.argv) > 2:
+        print(summary(sys.argv[2]))
+    elif cmd == "catalog":
+        print(catalog_md())
     else:
         sys.exit(__doc__)
 
