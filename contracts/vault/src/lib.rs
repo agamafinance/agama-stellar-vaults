@@ -23,6 +23,11 @@
 //!    wants out at once sells agUSD on the market (the Soroswap pool), which
 //!    never draws on the vault.
 //!
+//! The SEP-41 surface is complete, `burn` and `burn_from` included: a holder
+//! may destroy their own agUSD (or, with an allowance, someone else's). It is a
+//! gift to the remaining holders, like sending USDC to the vault, and the
+//! queue's escrow cannot be burned (the vault never grants an allowance).
+//!
 //! ## Invariants
 //!
 //! - `total_assets = liquid_assets + engine.total_value()`
@@ -51,7 +56,10 @@ use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::pausable::{self, Pausable};
 use stellar_macros::{only_owner, when_not_paused};
 use stellar_tokens::{
-    fungible::{total_supply::FungibleTotalSupply, Base, FungibleToken},
+    fungible::{
+        total_supply::{FungibleTotalSupply, TotalSupply},
+        Base, FungibleToken,
+    },
     vault::{FungibleVault, Vault},
 };
 
@@ -355,6 +363,24 @@ impl FungibleToken for AgamaVaultContract {
 
 #[contractimpl(contracttrait)]
 impl FungibleTotalSupply for AgamaVaultContract {}
+
+/// SEP-41 `burn` / `burn_from`. OpenZeppelin's `FungibleBurnable` needs a
+/// `BurnableOverrides` contract type, which 0.8.0 keeps private, so the two
+/// entry points call `TotalSupply`'s burns directly: the same auth, allowance,
+/// balance, supply and `burn` event as the library extension.
+#[contractimpl]
+impl AgamaVaultContract {
+    /// Destroys `amount` of `from`'s agUSD. Authorized by `from`.
+    pub fn burn(e: Env, from: Address, amount: i128) {
+        TotalSupply::burn(&e, &from, amount);
+    }
+
+    /// Destroys `amount` of `from`'s agUSD, consuming `spender`'s allowance.
+    /// Authorized by `spender`.
+    pub fn burn_from(e: Env, spender: Address, from: Address, amount: i128) {
+        TotalSupply::burn_from(&e, &spender, &from, amount);
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl FungibleVault for AgamaVaultContract {}
