@@ -471,21 +471,14 @@ def battery(a):
     check(after > before, f"agUSD price rose {before} -> {after}")
     invariants(users, "yield")
 
-    log("== phase 7: sync exits within liquidity")
+    log("== phase 7: exits are queue-only")
     small = users[1]
-    mw = num(view(VAULT, "max_withdraw", "--owner", addr(small)))
-    take = min(mw, 5 * USDC)
-    bal0 = usdc_balance(addr(small))
-    invoke(small, VAULT, "withdraw", "--assets", take, "--receiver", addr(small), "--owner", addr(small),
-           "--operator", addr(small))
-    check(usdc_balance(addr(small)) == bal0 + take, f"{small} withdrew {take} synchronously")
-    liquid = num(view(VAULT, "liquid_assets"))
-    big = max(users, key=lambda u: num(view(VAULT, "balance", "--account", addr(u))))
-    check(num(view(VAULT, "max_withdraw", "--owner", addr(big))) <= liquid, "max_withdraw <= liquidity")
-    check(fails(big, VAULT, "withdraw", "--assets", liquid + 1, "--receiver", addr(big),
-                "--owner", addr(big), "--operator", addr(big)), "withdraw above liquidity fails")
-    check(fails(users[2], VAULT, "redeem", "--shares", 10, "--receiver", addr(users[2]),
-                "--owner", addr(big), "--operator", addr(users[2])), "cannot redeem someone else's shares")
+    check(num(view(VAULT, "max_withdraw", "--owner", addr(small))) == 0, "max_withdraw is 0")
+    check(num(view(VAULT, "max_redeem", "--owner", addr(small))) == 0, "max_redeem is 0")
+    check(fails(small, VAULT, "withdraw", "--assets", USDC, "--receiver", addr(small), "--owner", addr(small),
+                "--operator", addr(small), code=3015), "withdraw refused (QueueOnly)")
+    check(fails(small, VAULT, "redeem", "--shares", USDC, "--receiver", addr(small), "--owner", addr(small),
+                "--operator", addr(small), code=3015), "redeem refused (QueueOnly)")
     invariants(users, "sync exits")
 
     log("== phase 8: queue (big exits)")
@@ -515,8 +508,6 @@ def battery(a):
     queue_all(order[3:])
     log(f"   queued {[(q[0], q[1]) for q in queued]}")
     check(num(view(VAULT, "pending_shares")) == sum(q[2] for q in queued), "pending shares = queued shares")
-    check(num(view(VAULT, "max_withdraw", "--owner", addr(users[-1]))) == 0,
-          "queue owed more than liquidity: sync exits closed")
     check(fails("agv-curator", ENGINE, "allocate", "--adapter", PARTNER, "--amount", USDC),
           "no allocation while the queue is not covered")
     # cancel the last one and requeue it: it keeps its place at the tail
@@ -609,8 +600,6 @@ def battery(a):
     time.sleep(8)
     check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
                 "--operator", addr(u), code=6004), "stale fund share price: deposit refused")
-    check(fails(u, VAULT, "withdraw", "--assets", USDC, "--receiver", addr(u), "--owner", addr(u),
-                "--operator", addr(u), code=6004), "stale fund share price: withdraw refused")
     invoke("agama", PARTNER, "set_limits", "--max_age", 14 * 86400, "--max_slippage_bps", 100)
     invoke(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
            "--operator", addr(u))
