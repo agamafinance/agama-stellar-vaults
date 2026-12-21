@@ -62,9 +62,9 @@ library SepoliaAddresses {
         p.adapter = ADAPTER;
         p.swapMaxLossBps = 10;
         p.burnMaxFeeBps = 3;
-        p.swapPerDay = 10_000e6;
-        p.burnPerDay = 10_000e6;
-        p.orderPerDay = 10_000e6;
-        p.approveMax = 10_000e6;
+        p.swapPerDay = 500_000e6;
+        p.burnPerDay = 500_000e6;
+        p.orderPerDay = 500_000e6;
+        p.approveMax = 500_000e6;
     }
 }

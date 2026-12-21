@@ -24,8 +24,8 @@ The code paths for mainnet:
   partner section, the Safe as CCTP recipient and Circle's USDC; marks the Etherfuse feed trusted.
 - `evm/script/{DeployTreasury,UpdatePolicy,SetBurnTarget}.s.sol` on chain 1: the Safe is deployed with the
   hardware-wallet owners; policy and burn-target changes are written to `evm/safe-tx/*.json` for the owners to import
-  in the Safe Transaction Builder (no owner key ever touches a script). Launch policy: 50,000 a day of swaps, burns
-  and orders, 10 bps loss per swap, CCTP fee up to 3 bps.
+  in the Safe Transaction Builder (no owner key ever touches a script). Launch policy: 500,000 a day in each direction
+  (swaps, orders) and of burns, 10 bps loss per swap, CCTP fee up to 3 bps.
 - `scripts/partner_cycle.py` without `PARTNER_OPERATOR_KEY`: posts Agama's orders at NAV and waits for the partner's
   window, finds the fill in the engine's logs, books it on Stellar. Orders live 8 days.
 - `scripts/cctp_relay.py`: Circle Iris and the Ethereum MessageTransmitterV2 for mainnet are built in.
@@ -109,17 +109,18 @@ The code paths for mainnet:
   more (`SWEEP_EVERY`, `SWEEP_MIN` on the Fly app); less waits for the next hour. Batching saves the Ethereum
   transactions each investment costs (mint, approve, swap, order); the partner fills orders on its own schedule
   anyway, so investing faster earns nothing.
-- **Daily cap**: the Safe's Roles policy bounds what is swapped, ordered and burned per day, 50,000 USDC in each
-  direction: subscriptions (USDC → AUSD swaps, bids) and exits (asks, AUSD → USDC swaps, burns) have separate
-  allowances, so a day of subscriptions never holds an exit back (docs/TREASURY.md). Larger flows are spread over
-  the following days.
-- **What the cap costs**: the keeper orders at most 99% of what the policy has left over a rolling 24 h
-  (`partner_cycle.py`, the "daily subscription limit is used, next order in …" line). Above that, USDC waits in transit at the Safe
-  and earns nothing until the allowance refills: a 200,000 USDC launch week day takes four days to be fully
-  subscribed, about 4 × 8% / 365 ≈ 0.09% of yield lost on the excess. Seen on testnet on 2026-12-20: 7.5k of deposits
-  on top of 10.3k in transit against a 10k testnet cap waited 2 h 38 for the refill.
-- **Raising it before launch**: if the expected first-week inflow is above 50,000 a day, raise the subscription
-  side (swap and bid allowances; the policy sets both directions from the same `swapPerDay` / `orderPerDay`) (`evm/script/UpdatePolicy.s.sol`, Safe Transaction Builder, owners sign). The cap is the
-  most one compromised bot key can move per day, so size it to the expected flow, not higher: 2 × the expected daily
-  inflow is a sensible ceiling, lowered again once deposits settle. Exits have their own allowances and are served
-  first, so the subscription cap never delays them.
+- **Daily cap: 500,000 USDC in each direction** (team decision 2026-12-21; testnet the same). The Safe's Roles
+  policy bounds what is swapped, ordered and burned per day: subscriptions (USDC → AUSD swaps, bids) and exits (asks,
+  AUSD → USDC swaps, burns) have separate allowances, so a day of subscriptions never holds an exit back
+  (docs/TREASURY.md). Deposits on Stellar have no limit: the cap only sets how fast they reach the fund, and flows
+  above it are spread over the following days.
+- **Why a cap at all**: the bot key is a hot key on the keeper machine. With it, a thief can only do what the policy
+  allows, but each swap may lose up to 10 bps, and a thief who moves the USDC/AUSD pool against the Safe pockets that
+  loss. Without a volume cap, swap after swap would drain the Safe; with it, the worst case is 10 bps × 500,000 × 2
+  directions ≈ 1,000 USDC a day, until the owners remove the bot (one transaction). Orders are pinned at NAV and
+  burns go only to the Agama adapter, so they leak nothing.
+- **Other limits checked**: Circle's CCTP takes up to 10,000,000 USDC per transfer (Ethereum `burnLimitsPerMessage`,
+  Stellar testnet `get_max_burn_amount_per_message`, read 2026-12-21); approvals are capped at the same 500,000.
+- **Changing it**: `swapPerDay`, `orderPerDay`, `burnPerDay`, `approveMax` in `evm/script/MainnetAddresses.sol`, then
+  `evm/script/UpdatePolicy.s.sol` (Safe Transaction Builder, owners sign). The keeper reads the same values from
+  `deployments/mainnet.json` (`treasury.policy`) and orders at most 99% of what is left over a rolling 24 h.

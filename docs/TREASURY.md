@@ -51,8 +51,8 @@ have filled it. With separate allowances a subscription can never hold an exit b
 set aside, only counted apart. The bot can do nothing it could not do before; what doubles is the most it can swap
 in a day (each direction has its own cap), so its worst case is about twice the old one (below).
 
-Testnet values: 10 bps per swap, 3 bps CCTP fee, 10,000 a day in each direction (swaps in and out, bids, asks) and
-of burns, approvals up to 10,000.
+Values (testnet and mainnet, 2026-12-21): 10 bps per swap, 3 bps CCTP fee, 500,000 a day in each direction (swaps
+in and out, bids, asks) and of burns, approvals up to 500,000. Before: 10,000 on testnet, 50,000 planned for mainnet.
 To change them, the owners re-apply the policy: [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol), one
 Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17; per-direction allowances applied
 2026-12-21, 18 calls, Safe nonce 40 after them). The first keeper round after it paid the 50 USDC exit that had
@@ -62,12 +62,12 @@ waited all morning while the subscription side was still at its limit.
 
 | Key | Can | Cannot |
 |---|---|---|
-| bot | swap USDC ↔ AUSD at ≥ 1:1 − 10 bps, post orders at NAV for the Safe, burn USDC to the Agama adapter on Stellar, up to 10,000 a day per allowance (swaps and orders: one per direction) | move anything anywhere else, change the policy, approve anyone else or above the cap |
+| bot | swap USDC ↔ AUSD at ≥ 1:1 − 10 bps, post orders at NAV for the Safe, burn USDC to the Agama adapter on Stellar, up to 500,000 a day per allowance (swaps and orders: one per direction) | move anything anywhere else, change the policy, approve anyone else or above the cap |
 | one Safe owner | nothing alone (threshold 2) | |
 | two Safe owners | everything (that is the multisig) | |
 
-The bot's worst case is a bounded cost (10 bps per swap within the daily allowances, at most 20,000 swapped a day
-on testnet, 10,000 each way: about 20 USDC a day), never theft. Selling every share or burning USDC nobody books is a nuisance the daily allowances bound and
+The bot's worst case is a bounded cost (10 bps per swap within the daily allowances, at most 1,000,000 swapped a day,
+500,000 each way: about 1,000 USDC a day), never theft. Selling every share or burning USDC nobody books is a nuisance the daily allowances bound and
 the Stellar-side reconciliation catches. The owners can
 remove the bot (`assignRoles`), lower the allowances or disable the module at any time.
 
