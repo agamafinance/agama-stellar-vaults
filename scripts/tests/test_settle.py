@@ -60,5 +60,60 @@ class SettleHold(unittest.TestCase):
         self.assertEqual(k.s["held"], 0)
 
 
+class UnpushedFall(unittest.TestCase):
+    """A fall the oracle refused (min_interval #4016, or any error) leaves the old, higher price in force: the
+    queue waits for it. A refused rise does not hold: the price in force is then the lower one."""
+
+    def pushing(self, price, err):
+        k = keeper()
+        k.s.update({"last_log_count": 1, "pending": {"price": price, "round": 0, "block": 1}, "last_pushed": None,
+                    "round": 1})
+        k.price_hold, k.refresh, k.reporter, k.reporter_key, k.c = None, 3600, "R", "agv-reporter", {"oracle": "O",
+                                                                                                         "vault": "VAULT"}
+        views = {"is_halted": False, "lastprice": {"price": 10 ** 7, "timestamp": 100}, "pending_price": None,
+                 "feed_config": {"max_deviation_bps": 300}}
+        k.view = lambda contract, fn, *a: {**views, "pending_shares": 5 * kp.ONE, "queue_bounds": (0, 1)}[fn]
+        k.alert = lambda code, msg: k.codes.add(code)
+
+        def call(who, contract, fn, *a, send=True):
+            if fn == "set_price":
+                raise RuntimeError(err)
+            k.sent.append(fn) if send else None
+            return 1
+        k.call = call
+        try:
+            k.push("FSHARE", "fund share", price, 200, 2, 2)
+        except RuntimeError:
+            pass
+        return k
+
+    def test_refused_fall_holds(self):
+        for err in ("Error(Contract, #4016)", "rpc timeout"):
+            k = self.pushing(10 ** 7 - 5_000, err)
+            self.assertIn("not on the oracle", k.settle_hold() or "", err)
+            k.queue()
+            self.assertEqual(k.sent, [], err)
+
+    def test_refused_rise_does_not_hold(self):
+        k = self.pushing(10 ** 7 + 1_000, "Error(Contract, #4016)")
+        self.assertIsNone(k.settle_hold())
+
+
+class HeldCount(unittest.TestCase):
+    def test_reset_when_the_queue_empties(self):
+        k = keeper()
+        k.s["held"] = 3
+        k.view = lambda contract, fn, *a: {"pending_shares": 0}[fn]
+        k.queue()
+        self.assertEqual(k.s["held"], 0)
+
+    def test_reset_when_nothing_is_payable(self):
+        k = keeper()
+        k.s["held"] = 3
+        k.call = lambda who, contract, fn, *a, send=True: 0
+        k.queue()
+        self.assertEqual(k.s["held"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
