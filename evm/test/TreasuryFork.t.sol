@@ -304,31 +304,73 @@ contract TreasuryForkTest is Test {
         _denied(A.USDC, 1, ok, Operation.Call, 4); // SendNotAllowed: no ETH, even to a scoped target
     }
 
+    /// A swap that breaks any constraint matches neither direction's branch: OrViolation.
     function test_swapGuards() public onlyFork {
         _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, 1_000e6)));
-        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, attacker, 100e6, 100e6), PARAMETER_NOT_ALLOWED); // recipient
-        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 0), CUSTOM_CONDITION_VIOLATION); // no minimum
-        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.6e6), CUSTOM_CONDITION_VIOLATION); // 40 bps
-        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.7e6), CUSTOM_CONDITION_VIOLATION); // 30 bps
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, attacker, 100e6, 100e6), OR_VIOLATION); // recipient
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 0), OR_VIOLATION); // no minimum
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.6e6), OR_VIOLATION); // 40 bps
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.7e6), OR_VIOLATION); // 30 bps
         _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.MASTER_VAULT, safe, 100e6, 100e6), OR_VIOLATION); // token
         _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 100e6, 99.9e6)); // 10 bps under: the cap, allowed
         bytes memory otherFee = abi.encodeCall(
             IRouter.exactInputSingle, (IRouter.ExactInputSingleParams(A.USDC, A.AUSD, 3000, safe, 1e6, 1e6, 0))
         );
-        _denied(A.SWAP_ROUTER, otherFee, PARAMETER_NOT_ALLOWED);
+        _denied(A.SWAP_ROUTER, otherFee, OR_VIOLATION);
     }
 
     function test_swapAllowanceCapsTheDailyVolume() public onlyFork {
-        // the owners (the Safe) lower the daily swap allowance to 1,500 USDC for the test
-        bytes32 key = TreasuryPolicy.swapAllowanceKey(ROLE);
+        // the owners (the Safe) lower the daily USDC -> AUSD allowance to 1,500 for the test
         vm.prank(safe);
-        roles.setAllowance(key, 1_500e6, 1_500e6, 1_500e6, 1 days, uint64(block.timestamp));
+        roles.setAllowance(
+            TreasuryPolicy.swapInAllowanceKey(ROLE), 1_500e6, 1_500e6, 1_500e6, 1 days, uint64(block.timestamp)
+        );
         _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, p.approveMax)));
-        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 1_501e6, 1_501e6), ALLOWANCE_EXCEEDED);
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 1_501e6, 1_501e6), OR_VIOLATION);
         _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 1_000e6, 999e6));
-        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 600e6, 600e6), ALLOWANCE_EXCEEDED); // 500 left
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 600e6, 600e6), OR_VIOLATION); // 500 left
         vm.warp(block.timestamp + 1 days + 1);
         _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 600e6, 599.4e6)); // refilled
+    }
+
+    /// Money coming out of the fund has its own allowances: a day of subscriptions (USDC -> AUSD swaps, BIDs)
+    /// that uses theirs up does not hold back an exit (ASK, AUSD -> USDC swap) until the next day.
+    function test_subscriptionsDoNotHoldExitsBack() public onlyFork {
+        // a first subscription, matched: the Safe holds shares
+        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, 1_000e6)));
+        _exec(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 1_000e6, 999e6));
+        uint256 ausd = IERC20(A.AUSD).balanceOf(safe);
+        _toState(1);
+        SignedOrder memory bid = _order(BID, ausd, 10_000, safe, safe);
+        _exec(A.AUSD, abi.encodeCall(IERC20.approve, (A.ENGINE, ausd)));
+        _exec(A.ENGINE, abi.encodeCall(IEngine.postOrder, (bid, true)));
+        _match(BID, bid);
+        uint256 shares = IERC20(A.MASTER_VAULT).balanceOf(safe);
+        assertGt(shares, 0, "shares");
+
+        // the subscription side is used up for the day
+        vm.startPrank(safe);
+        roles.setAllowance(TreasuryPolicy.swapInAllowanceKey(ROLE), 0, 0, 0, 1 days, uint64(block.timestamp));
+        roles.setAllowance(TreasuryPolicy.bidAllowanceKey(ROLE), 0, 0, 0, 1 days, uint64(block.timestamp));
+        vm.stopPrank();
+        _exec(A.USDC, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, 500e6)));
+        _denied(A.SWAP_ROUTER, _swapData(A.USDC, A.AUSD, safe, 500e6, 500e6), OR_VIOLATION);
+        _denied(A.ENGINE, abi.encodeCall(IEngine.postOrder, (_order(BID, 1e6, 10_000, safe, safe), true)), OR_VIOLATION);
+
+        // the exit still goes through: ASK at NAV, matched, swapped back to USDC
+        SignedOrder memory ask = _order(ASK, shares, 10_000, safe, safe);
+        _exec(A.MASTER_VAULT, abi.encodeCall(IERC20.approve, (A.ENGINE, shares)));
+        _exec(A.ENGINE, abi.encodeCall(IEngine.postOrder, (ask, true)));
+        _match(ASK, ask);
+        uint256 back = IERC20(A.AUSD).balanceOf(safe);
+        assertGt(back, 0, "ask proceeds");
+        _exec(A.AUSD, abi.encodeCall(IERC20.approve, (A.SWAP_ROUTER, back)));
+        _exec(A.SWAP_ROUTER, _swapData(A.AUSD, A.USDC, safe, back, (back * 9_990 + 9_999) / 10_000));
+
+        // and the exit side is capped on its own
+        vm.prank(safe);
+        roles.setAllowance(TreasuryPolicy.askAllowanceKey(ROLE), 0, 0, 0, 1 days, uint64(block.timestamp));
+        _denied(A.ENGINE, abi.encodeCall(IEngine.postOrder, (_order(ASK, 1, 10_000, safe, safe), true)), OR_VIOLATION);
     }
 
     /// No standing unlimited approval: the spenders are the partner's upgradeable contracts and the router.
@@ -345,7 +387,7 @@ contract TreasuryForkTest is Test {
     /// the Stellar-side reconciliation); cancelling does not.
     function test_orderAllowanceCapsDailyPosts() public onlyFork {
         vm.prank(safe);
-        roles.setAllowance(TreasuryPolicy.orderAllowanceKey(ROLE), 150e6, 150e6, 150e6, 1 days, uint64(block.timestamp));
+        roles.setAllowance(TreasuryPolicy.bidAllowanceKey(ROLE), 150e6, 150e6, 150e6, 1 days, uint64(block.timestamp));
         vm.startPrank(A.PARTNER_OPERATOR);
         IERC20(A.AUSD).transfer(safe, 300e6);
         vm.stopPrank();
@@ -355,9 +397,7 @@ contract TreasuryForkTest is Test {
         _exec(A.ENGINE, abi.encodeCall(IEngine.postOrder, (first, true)));
         vm.warp(block.timestamp + 1);
         _denied(
-            A.ENGINE,
-            abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_000, safe, safe), true)),
-            ALLOWANCE_EXCEEDED
+            A.ENGINE, abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_000, safe, safe), true)), OR_VIOLATION
         );
         _exec(A.ENGINE, abi.encodeCall(IEngine.cancelOrder, (first)));
     }
@@ -378,35 +418,32 @@ contract TreasuryForkTest is Test {
         _denied(A.USDC, abi.encodeCall(IERC20.transfer, (attacker, 1)), FUNCTION_NOT_ALLOWED);
     }
 
+    /// A post that breaks any order constraint matches neither the BID nor the ASK branch: OrViolation.
     function test_orderGuards() public onlyFork {
         _toState(1);
         _exec(A.AUSD, abi.encodeCall(IERC20.approve, (A.ENGINE, 1_000e6)));
         _denied(
-            A.ENGINE,
-            abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_001, safe, safe), true)),
-            PARAMETER_NOT_ALLOWED
+            A.ENGINE, abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_001, safe, safe), true)), OR_VIOLATION
         );
         _denied(
-            A.ENGINE,
-            abi.encodeCall(IEngine.postOrder, (_order(ASK, 100e6, 9_999, safe, safe), true)),
-            PARAMETER_NOT_ALLOWED
+            A.ENGINE, abi.encodeCall(IEngine.postOrder, (_order(ASK, 100e6, 9_999, safe, safe), true)), OR_VIOLATION
         );
         _denied(
             A.ENGINE,
             abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_000, safe, attacker), true)),
-            PARAMETER_NOT_ALLOWED
+            OR_VIOLATION
         );
         _denied(
             A.ENGINE,
             abi.encodeCall(IEngine.postOrder, (_order(BID, 100e6, 10_000, attacker, safe), true)),
-            PARAMETER_NOT_ALLOWED
+            OR_VIOLATION
         );
         SignedOrder memory otherFund = _order(BID, 100e6, 10_000, safe, safe);
         otherFund.order.instrument = A.AUSD;
-        _denied(A.ENGINE, abi.encodeCall(IEngine.postOrder, (otherFund, true)), PARAMETER_NOT_ALLOWED);
+        _denied(A.ENGINE, abi.encodeCall(IEngine.postOrder, (otherFund, true)), OR_VIOLATION);
         SignedOrder memory funded3009 = _order(BID, 100e6, 10_000, safe, safe);
         funded3009.erc3009Data.from = attacker;
-        _denied(A.ENGINE, abi.encodeCall(IEngine.postOrder, (funded3009, true)), PARAMETER_NOT_ALLOWED);
+        _denied(A.ENGINE, abi.encodeCall(IEngine.postOrder, (funded3009, true)), PARAMETER_NOT_ALLOWED); // outside the Or
         // the Safe's signer set and its engine balance stay with the owners
         _denied(A.ENGINE, abi.encodeCall(IEngine.setApprovedSigner, (attacker, true)), FUNCTION_NOT_ALLOWED);
         _denied(A.ENGINE, abi.encodeCall(IEngine.withdrawToken, (A.AUSD, 1)), FUNCTION_NOT_ALLOWED);
