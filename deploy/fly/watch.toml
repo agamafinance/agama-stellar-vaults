@@ -9,9 +9,15 @@ kill_timeout = 60
   cmd = ["/app/watch.sh"]
 
 [env]
+  DATA = "/data"
   INTERVAL = "300"
   # the watchdog's own Ethereum providers; mainnet: other companies and keys than the keeper's
   WATCH_RPCS = "https://ethereum-sepolia-rpc.publicnode.com,https://sepolia.gateway.tenderly.co,https://sepolia.rpc.thirdweb.com,https://ethereum-sepolia-public.nodies.app,https://eth-sepolia.api.onfinality.io/public,https://sepolia.drpc.org"
+
+# the watchdog's round and alert state (the freeze counter: 24 rounds of a lasting gap) survives a restart
+[mounts]
+  source = "guardian_state"
+  destination = "/data"
 
 [[restart]]
   policy = "always"
