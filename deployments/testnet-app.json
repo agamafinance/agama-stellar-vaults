@@ -163,10 +163,10 @@
     "policy": {
       "swapMaxLossBps": 10,
       "burnMaxFeeBps": 3,
-      "swapPerDay": 10000000000,
-      "burnPerDay": 10000000000,
-      "orderPerDay": 10000000000,
-      "approveMax": 10000000000
+      "swapPerDay": 500000000000,
+      "burnPerDay": 500000000000,
+      "orderPerDay": 500000000000,
+      "approveMax": 500000000000
     },
     "adapter32": "0x82d9058a3968cfeda7df0c4c0e38aebdd20e70bf34b9d12f5f72c5d2a3ebe6de"
   }

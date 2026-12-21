@@ -43,10 +43,10 @@
     "policy": {
       "swapMaxLossBps": 10,
       "burnMaxFeeBps": 3,
-      "swapPerDay": 50000000000,
-      "burnPerDay": 50000000000,
-      "orderPerDay": 50000000000,
-      "approveMax": 50000000000
+      "swapPerDay": 500000000000,
+      "burnPerDay": 500000000000,
+      "orderPerDay": 500000000000,
+      "approveMax": 500000000000
     }
   }
 }

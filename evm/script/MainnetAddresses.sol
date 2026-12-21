@@ -63,9 +63,9 @@ library MainnetAddresses {
         require(p.fundShares.code.length > 0 && p.matchingEngine.code.length > 0, "partner contracts not deployed");
         p.swapMaxLossBps = 10;
         p.burnMaxFeeBps = 3;
-        p.swapPerDay = 50_000e6;
-        p.burnPerDay = 50_000e6;
-        p.orderPerDay = 50_000e6;
-        p.approveMax = 50_000e6;
+        p.swapPerDay = 500_000e6;
+        p.burnPerDay = 500_000e6;
+        p.orderPerDay = 500_000e6;
+        p.approveMax = 500_000e6;
     }
 }
