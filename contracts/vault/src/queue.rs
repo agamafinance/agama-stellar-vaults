@@ -44,6 +44,9 @@ pub struct RedeemRequest {
     /// at the head of the queue is not free yield, while a loss still
     /// reaches them.
     pub assets: i128,
+    /// Ledger time of the request: once it is `open_after` old, anyone may
+    /// pay it (`process_overdue`).
+    pub requested_at: u64,
 }
 
 #[contractevent]
@@ -126,6 +129,7 @@ pub fn request(e: &Env, owner: &Address, shares: i128) -> u64 {
                 .sequence()
                 .saturating_add(storage::cancel_delay(e)),
             assets: quoted,
+            requested_at: e.ledger().timestamp(),
         },
     );
     storage::set_queue_tail(e, id + 1);
@@ -159,7 +163,10 @@ pub fn cancel(e: &Env, id: u64) {
     .publish(e);
 }
 
-pub fn process(e: &Env, max: u32) -> u32 {
+/// Walks the queue. `opened_before`: pay only requests made at or before
+/// that time (`process_overdue`), stopping at the first younger one; `None`
+/// for the settler, who pays any request.
+pub fn process(e: &Env, max: u32, opened_before: Option<u64>) -> u32 {
     let vault = e.current_contract_address();
     let tail = storage::queue_tail(e);
     let mut head = storage::queue_head(e);
@@ -192,6 +199,11 @@ pub fn process(e: &Env, max: u32) -> u32 {
             done += 1;
             continue;
         };
+        // Requests are made in id order, so the first one too young ends the
+        // overdue walk: everything behind it is younger.
+        if opened_before.is_some_and(|t| r.requested_at > t) {
+            break;
+        }
         let worth = mul_div_with_rounding(e, r.shares, total + 1, supply + 1, Rounding::Floor);
         let assets = worth.min(r.assets);
         if assets > liquid {
@@ -200,7 +212,7 @@ pub fn process(e: &Env, max: u32) -> u32 {
         // Capped at the quote: the gap stays with the remaining holders, but
         // is released over `SURPLUS_RELEASE_SECS` rather than at once, so
         // processing never steps the share price (a jump anyone could
-        // sandwich around the permissionless `process_redeems`).
+        // sandwich around a processing call they can see coming).
         surplus += worth - assets;
         supply -= r.shares;
         total -= worth;

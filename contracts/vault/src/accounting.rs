@@ -118,8 +118,10 @@ pub fn hold_surplus(e: &Env, amount: i128) {
 /// held part, and so the share price, is unchanged.
 fn pin_held_surplus(e: &Env, s: &Snapshot) {
     if let Some((_, _, end)) = storage::queue_surplus(e) {
-        if raw_held_surplus(e) > s.held {
-            storage::set_queue_surplus(e, (s.held, e.ledger().timestamp(), end));
+        // The entry snapshot is gross (`held` 0): the cap is measured here.
+        let held = held_surplus_of(e, s.liquid + s.deployed);
+        if raw_held_surplus(e) > held {
+            storage::set_queue_surplus(e, (held, e.ledger().timestamp(), end));
         }
     }
 }
@@ -133,12 +135,25 @@ impl Snapshot {
     /// (docs/NAV_PROTECTION.md): deposits on the entry side, exits on the
     /// exit side, so a wrong price cannot favour either at the expense of the
     /// holders who stay.
+    ///
+    /// The entry side is valued gross of the held queue surplus: like the
+    /// raw price adapters value an entry at, a depositor pays for the part
+    /// still being released and does not collect it from the holders who
+    /// carried the request (audit 2026-12-21: a deposit right after
+    /// `process_redeems` took 1,497.75 USDC from them on a 2M vault).
     pub fn take_side(e: &Env, side: Side, max_age: u64) -> Self {
         let deployed = match storage::engine(e) {
             Some(engine) => AllocationEngineViewClient::new(e, &engine).value_for(&side, &max_age),
             None => 0,
         };
-        Self::with_deployed(e, deployed)
+        Self::with_deployed(e, deployed).for_side(side)
+    }
+
+    fn for_side(mut self, side: Side) -> Self {
+        if matches!(side, Side::Entry) {
+            self.held = 0;
+        }
+        self
     }
 
     /// Same for the `max_*` views, which must not revert: `None` when the
@@ -153,7 +168,7 @@ impl Snapshot {
             }
             None => 0,
         };
-        Some(Self::with_deployed(e, deployed))
+        Some(Self::with_deployed(e, deployed).for_side(side))
     }
 
     /// With the engine's value supplied by the caller (the engine or an

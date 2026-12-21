@@ -97,11 +97,30 @@ pub enum VaultError {
     /// Exits go through the queue (`request_redeem`); `withdraw` and `redeem`
     /// always refuse.
     QueueOnly = 3015,
+    /// `set_open_after` outside `MIN_OPEN_AFTER..=MAX_OPEN_AFTER`.
+    InvalidOpenAfter = 3016,
 }
 
 /// Bound on `set_limits`: prices at most 15 days old (the adapters' own
 /// ceiling).
 pub const MAX_LIMIT_AGE: u64 = 15 * 86_400;
+
+/// Bounds on `open_after`: at least an hour (a keeper hold lasts a round or
+/// a few), at most the vault's widest price age.
+pub const MIN_OPEN_AFTER: u64 = 3_600;
+pub const MAX_OPEN_AFTER: u64 = MAX_LIMIT_AGE;
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlerSet {
+    pub settler: Option<Address>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenAfterSet {
+    pub secs: u64,
+}
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -214,6 +233,36 @@ impl AgamaVaultContract {
         GuardianPaused { guardian }.publish(e);
     }
 
+    /// Sets (or clears) the settler: the key that pays the queue
+    /// (`process_redeems`), the keeper's, which pays only in a round whose
+    /// NAV and Safe checks passed (docs/NAV_PROTECTION.md §6). Without one,
+    /// the owner settles.
+    #[only_owner]
+    pub fn set_settler(e: &Env, settler: Option<Address>) {
+        storage::set_settler(e, &settler);
+        SettlerSet { settler }.publish(e);
+    }
+
+    pub fn settler(e: &Env) -> Option<Address> {
+        storage::settler(e)
+    }
+
+    /// How old a request must be before anyone may pay it
+    /// (`process_overdue`), so a settler that is gone, or that holds exits
+    /// back, never keeps them in the queue for longer.
+    #[only_owner]
+    pub fn set_open_after(e: &Env, secs: u64) {
+        if !(MIN_OPEN_AFTER..=MAX_OPEN_AFTER).contains(&secs) {
+            soroban_sdk::panic_with_error!(e, VaultError::InvalidOpenAfter);
+        }
+        storage::set_open_after(e, secs);
+        OpenAfterSet { secs }.publish(e);
+    }
+
+    pub fn open_after(e: &Env) -> u64 {
+        storage::open_after(e)
+    }
+
     /// Queue surplus still being released to the holders.
     pub fn held_surplus(e: &Env) -> i128 {
         accounting::held_surplus(e)
@@ -275,11 +324,31 @@ impl AgamaVaultContract {
     }
 
     /// Advances up to `max` entries from the head of the queue, in order,
-    /// while liquidity allows; cancelled entries count as steps. Permissionless.
-    /// Returns how many entries were consumed (processed or skipped).
+    /// while liquidity allows; cancelled entries count as steps. Authorized
+    /// by the settler (the owner when none is set): the keeper pays the queue
+    /// only on a verified NAV, and nobody else can pay it in a round it
+    /// holds. Returns how many entries were consumed (processed or skipped).
     #[when_not_paused]
     pub fn process_redeems(e: &Env, max: u32) -> u32 {
-        queue::process(e, max)
+        match storage::settler(e) {
+            Some(s) => s.require_auth(),
+            None => {
+                ownable::enforce_owner_auth(e);
+            }
+        }
+        queue::process(e, max, None)
+    }
+
+    /// Same, for anyone, but only for requests at least `open_after` old:
+    /// the liveness fallback when the settler does not pay. Stops at the
+    /// first younger request, so the order stays strict.
+    #[when_not_paused]
+    pub fn process_overdue(e: &Env, max: u32) -> u32 {
+        let before = e
+            .ledger()
+            .timestamp()
+            .saturating_sub(storage::open_after(e));
+        queue::process(e, max, Some(before))
     }
 
     /// Pays `owner` everything processed for them. Works while paused: these

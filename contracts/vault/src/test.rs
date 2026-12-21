@@ -782,8 +782,140 @@ fn a_deposit_while_the_surplus_cap_binds_is_worth_what_was_paid() {
     let shares = s.vault.deposit(&(100 * USDC), &carol, &carol, &carol);
     let ta1 = s.vault.total_assets();
     assert!((ta1 - ta0 - 100 * USDC).abs() <= 1, "{ta0} -> {ta1}");
-    assert!(s.vault.preview_redeem(&shares) >= 100 * USDC - 2);
+    // Priced gross of the held surplus (audit 2026-12-21): carol pays for her
+    // part of what is still being released, and reads that part back as it
+    // releases. She never gets it from bob, and is whole once it is out.
     assert!(s.vault.preview_redeem(&s.vault.balance(&bob)) >= bob_before - 1);
+    let now = s.e.ledger().timestamp();
+    s.e.ledger()
+        .set_timestamp(now + crate::accounting::SURPLUS_RELEASE_SECS + 1);
+    // floor rounding on the gross price: a few stroops
+    assert!(s.vault.preview_redeem(&shares) >= 100 * USDC - 10);
+}
+
+#[test]
+fn a_deposit_after_processing_buys_into_the_held_surplus() {
+    // Audit 2026-12-21: entry was priced net of the held surplus, so a
+    // deposit right after a capped payment collected part of its release
+    // from the holders who carried the request.
+    let s = setup();
+    let alice = s.user(500 * USDC);
+    let bob = s.user(500 * USDC);
+    s.deposit(&alice, 500 * USDC);
+    s.deposit(&bob, 500 * USDC);
+    s.engine.pull(&(1_000 * USDC));
+    s.vault.request_redeem(&(500 * USDC), &alice);
+    s.engine.set_value(&(1_010 * USDC)); // +1% while she waits
+    s.return_capital(505 * USDC);
+    s.engine.set_value(&(505 * USDC));
+    s.vault.process_redeems(&5);
+    let held = s.vault.held_surplus();
+    assert!(held > 4 * USDC, "{held}");
+    let shares_for = s.vault.preview_deposit(&(1_000 * USDC));
+    let carol = s.user(1_000 * USDC);
+    let shares = s.vault.deposit(&(1_000 * USDC), &carol, &carol, &carol);
+    assert_eq!(shares, shares_for);
+    let now = s.e.ledger().timestamp();
+    s.e.ledger()
+        .set_timestamp(now + crate::accounting::SURPLUS_RELEASE_SECS + 1);
+    // carol is whole and no more; bob keeps the whole surplus
+    let c = s.vault.preview_redeem(&shares);
+    assert!((1_000 * USDC - 2..=1_000 * USDC).contains(&c), "{c}");
+    let b = s.vault.preview_redeem(&s.vault.balance(&bob));
+    assert!(b >= 505 * USDC + held - 2, "{b}");
+}
+
+// ---------------------------------------------------------------- settler
+
+#[test]
+fn only_the_settler_processes_and_anyone_pays_overdue_requests() {
+    let s = setup();
+    let keeper = Address::generate(&s.e);
+    let alice = s.user(100 * USDC);
+    let bob = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.deposit(&bob, 100 * USDC);
+    s.vault.set_settler(&Some(keeper.clone()));
+    assert_eq!(s.vault.settler(), Some(keeper.clone()));
+    assert_eq!(s.vault.open_after(), crate::storage::OPEN_AFTER_SECS);
+    s.e.ledger().set_timestamp(1_000);
+    s.vault.request_redeem(&(10 * USDC), &alice);
+    s.e.ledger().set_timestamp(1_000 + 3_600);
+    s.vault.request_redeem(&(10 * USDC), &bob);
+
+    // nobody but the settler: no auth at all is refused
+    s.e.set_auths(&[]);
+    assert!(s.vault.try_process_redeems(&10).is_err());
+    // the overdue path is open to anyone, but nothing is old enough yet
+    assert_eq!(s.vault.process_overdue(&10), 0);
+    assert_eq!(s.vault.pending_shares(), 20 * USDC);
+
+    // three days after alice's request: hers only (bob's is an hour younger)
+    s.e.ledger()
+        .set_timestamp(1_000 + crate::storage::OPEN_AFTER_SECS);
+    assert_eq!(s.vault.process_overdue(&10), 1);
+    assert_eq!(s.vault.claimable(&alice), 10 * USDC);
+    assert_eq!(s.vault.claimable(&bob), 0);
+
+    // the settler pays any request, authorized by its own key only
+    s.e.mock_auths(&[MockAuth {
+        address: &keeper,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "process_redeems",
+            args: (10u32,).into_val(&s.e),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(s.vault.process_redeems(&10), 1);
+    assert_eq!(s.e.auths()[0].0, keeper);
+    assert_eq!(s.vault.claimable(&bob), 10 * USDC);
+
+    // bounds on open_after
+    s.e.mock_all_auths();
+    assert!(s
+        .vault
+        .try_set_open_after(&(crate::MIN_OPEN_AFTER - 1))
+        .is_err());
+    assert!(s
+        .vault
+        .try_set_open_after(&(crate::MAX_OPEN_AFTER + 1))
+        .is_err());
+    s.vault.set_open_after(&crate::MIN_OPEN_AFTER);
+    assert_eq!(s.vault.open_after(), crate::MIN_OPEN_AFTER);
+}
+
+#[test]
+fn without_a_settler_the_owner_processes() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.vault.request_redeem(&(10 * USDC), &alice);
+    s.e.mock_auths(&[MockAuth {
+        address: &s.owner,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "process_redeems",
+            args: (10u32,).into_val(&s.e),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(s.vault.process_redeems(&10), 1);
+    assert_eq!(s.e.auths()[0].0, s.owner);
+}
+
+#[test]
+fn overdue_processing_stops_while_paused() {
+    let s = setup();
+    let alice = s.user(100 * USDC);
+    s.deposit(&alice, 100 * USDC);
+    s.vault.request_redeem(&(10 * USDC), &alice);
+    s.e.ledger()
+        .set_timestamp(crate::storage::OPEN_AFTER_SECS + 1);
+    s.vault.pause(&s.owner);
+    assert!(s.vault.try_process_overdue(&10).is_err());
+    s.vault.unpause(&s.owner);
+    assert_eq!(s.vault.process_overdue(&10), 1);
 }
 
 // ---------------------------------------------------------------- guardian

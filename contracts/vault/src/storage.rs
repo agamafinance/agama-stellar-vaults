@@ -30,6 +30,10 @@ pub enum DataKey {
     Guardian,
     /// [`Limits`]: freshness gates.
     Limits,
+    /// May call `process_redeems` (the keeper's caller key).
+    Settler,
+    /// Seconds after which anyone may pay a request (`process_overdue`).
+    OpenAfter,
 }
 
 /// The vault's price freshness gates (docs/NAV_PROTECTION.md, measure 3).
@@ -193,6 +197,33 @@ pub fn set_claimable(e: &Env, owner: &Address, v: i128) {
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
+}
+
+pub fn settler(e: &Env) -> Option<Address> {
+    e.storage().instance().get(&DataKey::Settler)
+}
+
+pub fn set_settler(e: &Env, settler: &Option<Address>) {
+    match settler {
+        Some(a) => e.storage().instance().set(&DataKey::Settler, a),
+        None => e.storage().instance().remove(&DataKey::Settler),
+    }
+    bump_instance(e);
+}
+
+/// Default `open_after`: three days (docs/NAV_PROTECTION.md §6).
+pub const OPEN_AFTER_SECS: u64 = 3 * 86_400;
+
+pub fn open_after(e: &Env) -> u64 {
+    e.storage()
+        .instance()
+        .get(&DataKey::OpenAfter)
+        .unwrap_or(OPEN_AFTER_SECS)
+}
+
+pub fn set_open_after(e: &Env, secs: u64) {
+    e.storage().instance().set(&DataKey::OpenAfter, &secs);
+    bump_instance(e);
 }
 
 pub fn guardian(e: &Env) -> Option<Address> {
