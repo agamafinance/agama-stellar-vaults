@@ -203,6 +203,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |
 | `partner.redeem` | À surveiller | Le rachat chez le partenaire a échoué | Lire le détail si ça se répète. |
 | `partner.preflight` | À surveiller | Le partenaire n'est pas utilisable | Lire le détail ; contacter le partenaire si ça dure. |
+| `partner.booking` | URGENT | Impossible de savoir si une écriture sur Stellar est déjà passée | Lire les événements de l'adaptateur (stellar.expert) depuis le ledger indiqué ; si l'écriture est passée, mettre confirmed/received à true dans /data/cycle-state.json. |
 | `partner.order_expired` | À surveiller | Un ordre chez le partenaire a expiré sans être exécuté | Runbook, section cycle partenaire. |
 | `step.error` | À surveiller | Une étape du keeper a échoué | Lire le détail ; souvent un RPC ou une transaction refusée. |
 | `step.exit` | À surveiller | Une étape s'est arrêtée en erreur | Regarder les logs Fly ; la boucle relance au tour suivant. |

@@ -199,6 +199,13 @@ CATALOG = {
     "partner.preflight": (WATCH, "Le partenaire n'est pas utilisable",
                           "Contrats du partenaire en pause, ou compte non autorisé : rien n'est envoyé.",
                           "Lire le détail ; contacter le partenaire si ça dure.", True),
+    "partner.booking": (URGENT, "Impossible de savoir si une écriture sur Stellar est déjà passée",
+                        "Le cycle partenaire a envoyé confirm_subscription ou receive_redemption sans en voir le "
+                        "résultat, et ne peut pas relire les événements de l'adaptateur. Il ne renvoie rien tant "
+                        "que ce n'est pas tranché : un second envoi compterait les parts deux fois.",
+                        "Lire les événements de l'adaptateur (stellar.expert) depuis le ledger indiqué ; si "
+                        "l'écriture est passée, mettre confirmed/received à true dans /data/cycle-state.json.",
+                        True),
     "partner.order_expired": (WATCH, "Un ordre chez le partenaire a expiré sans être exécuté",
                               "Il faut l'annuler et le retirer de l'état du cycle.",
                               "Runbook, section cycle partenaire.", False),
