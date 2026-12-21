@@ -63,9 +63,12 @@ fi
 # through alert.py, which turns its code into a readable message (docs/ALERTS.md), reminds while it lasts
 # and says when it is resolved. Without the secrets alert.py only echoes.
 notify() { python3 -u scripts/alert.py tee "$1"; }
+# An unchanged price is pushed again every REFRESH seconds (each push is a Soroban write, about 0.12 XLM):
+# deposits need a price under 6 h old (vault trade_max_age), so 2 h leaves two missed refreshes before they stop.
+REFRESH=${REFRESH:-7200}
 keeper() {
   python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" "${STALE[@]}" \
-    "${SWEEP[@]}" --refresh 3600 --cycle-state "$DATA/cycle-state.json" --status "$DATA/status.json"
+    "${SWEEP[@]}" --refresh "$REFRESH" --cycle-state "$DATA/cycle-state.json" --status "$DATA/status.json"
 }
 python3 scripts/alert.py info "Keeper démarré (machine ${FLY_MACHINE_ID:-local}, un tour toutes les $((INTERVAL / 60)) min)"
 
