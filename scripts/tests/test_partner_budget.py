@@ -10,10 +10,16 @@ import partner_cycle as pc  # noqa: E402
 E6 = 10 ** 6
 
 
-def cycle(cap_usdc=10_000, chain=None):
+def cycle(cap_usdc=10_000, chain=None, out_chain=None):
+    """`chain`: what the subscription side's allowances have left on chain; `out_chain`: the exit side's."""
     c = object.__new__(pc.Cycle)
     c.cap = cap_usdc * E6 * 99 // 100 if cap_usdc else None
-    c.allowance_left = lambda legs, now: chain
+    c.legs_read = []
+
+    def left(legs, now):
+        c.legs_read.append(legs)
+        return out_chain if legs == pc.LEGS[pc.OUT] else chain
+    c.allowance_left = left
     return c
 
 
@@ -26,7 +32,7 @@ class Chain(unittest.TestCase):
         outs = iter(rows)
         fake = lambda *a, **k: "0xkey" if a[1] == "keccak" else "\n".join(f"{v} [x]" for v in next(outs))
         with mock.patch.object(pc, "run", side_effect=fake):
-            return c.allowance_left(("swap", "order"), now)
+            return c.allowance_left(("swapIn", "bid"), now)
 
     def test_smallest_balance_and_its_refill(self):
         rows = [(10_000 * E6, 10_000 * E6, 86_400, 5_523 * E6, 1_000), (10_000 * E6, 10_000 * E6, 86_400, 5_526 * E6, 1_000)]
@@ -40,7 +46,7 @@ class Chain(unittest.TestCase):
         c = object.__new__(pc.Cycle)
         c.d, c.roles, c.rpc = {"treasury": {"roleKey": "0x00"}}, "0xroles", "rpc"
         with mock.patch.object(pc, "run", side_effect=RuntimeError("rpc down")), mock.patch.object(pc, "log"):
-            self.assertIsNone(c.allowance_left(("swap",), 0))
+            self.assertIsNone(c.allowance_left(("swapIn",), 0))
 
 
 class Budget(unittest.TestCase):
@@ -62,19 +68,43 @@ class Budget(unittest.TestCase):
         self.assertIsNone(cycle(None).budget({}))
 
     def test_redemption_cut_to_the_budget(self):
-        c, st = cycle(), {"spent": [[int(pc.time.time()), 9_000 * E6]]}
+        c, st = cycle(), {"spentOut": [[int(pc.time.time()), 9_000 * E6]]}
         units, value = c.within_budget(st, 2_000 * E6, int(1.25 * E6))  # 2,500 USDC asked, 900 left
         self.assertEqual(value, 900 * E6)
         self.assertEqual(units, 720 * E6)
 
     def test_redemption_waits_when_the_budget_is_used(self):
-        c, st = cycle(), {"spent": [[int(pc.time.time()), 9_900 * E6]]}
+        c, st = cycle(), {"spentOut": [[int(pc.time.time()), 9_900 * E6]]}
         with mock.patch.object(pc, "log") as log:
             self.assertEqual(c.within_budget(st, 10 * E6, E6), (0, 0))
-        self.assertIn("waits for the policy's daily limit", log.call_args[0][1])
+        self.assertIn("waits for the policy's daily exit limit", log.call_args[0][1])
 
     def test_small_redemption_untouched(self):
         self.assertEqual(cycle().within_budget({}, 100 * E6, E6), (100 * E6, 100 * E6))
+
+
+class Directions(unittest.TestCase):
+    """The policy keeps one allowance per direction: a day of subscriptions does not hold an exit back."""
+
+    def test_each_side_reads_its_own_allowances(self):
+        c = cycle()
+        c.budget({}, now=1)
+        c.budget({}, now=1, side=pc.OUT)
+        self.assertEqual(c.legs_read, [("swapIn", "bid"), ("ask", "swapOut", "burn")])
+
+    def test_subscriptions_using_their_day_leave_the_exit_budget_whole(self):
+        now = int(pc.time.time())
+        c = cycle(chain=(0, now + 3_600), out_chain=(10_000 * E6, now + 3_600))
+        st = {"spent": [[now, 9_900 * E6]]}
+        self.assertEqual(c.budget(st, now=now), 0)  # the subscription side is used up
+        with mock.patch.object(pc, "log"):
+            self.assertEqual(c.within_budget(st, 50 * E6, E6), (50 * E6, 50 * E6))  # the exit still goes
+
+    def test_exits_count_on_their_own_side(self):
+        c, st = cycle(), {}
+        c.spend(st, 3_000 * E6, pc.OUT)
+        self.assertEqual(c.budget(st, now=int(pc.time.time())), 9_900 * E6)
+        self.assertEqual(c.budget(st, now=int(pc.time.time()), side=pc.OUT), 6_900 * E6)
 
 
 if __name__ == "__main__":
