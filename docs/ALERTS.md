@@ -188,6 +188,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `confirm.mismatch` | URGENT | Hausse de prix proposée qui ne correspond pas à la NAV | Vérifier la clé du reporter ; le multisig peut la retirer. |
 | `confirm.failed` | À surveiller | La confirmation d'un prix a échoué | Lire le détail si ça se répète. |
 | `oracle.reporter` | URGENT | La clé du keeper n'est plus autorisée à publier | Le multisig ajoute le reporter, ou corriger le secret AGV_REPORTER_TOML. |
+| `watch.blind` | URGENT | Le watchdog ne voit plus rien | Lire les WARN du watchdog (fly logs -a agama-guardian-testnet) : remplacer les RPC en cause dans WATCH_RPCS, ou vérifier partner.matchingEngine dans le fichier de déploiement. |
 | `rpc.low` | URGENT | Presque plus de RPC Ethereum | Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou WATCH_RPCS (watchdog), puis redéployer. |
 | `rpc.down` | À surveiller | Des RPC Ethereum ne répondent plus | Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou WATCH_RPCS (watchdog). |
 | `rpc.chain` | À surveiller | Un RPC Ethereum répond pour la mauvaise chaîne | Retirer ce RPC de PARTNER_RPCS ou WATCH_RPCS. |

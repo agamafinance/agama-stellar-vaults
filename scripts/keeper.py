@@ -69,6 +69,7 @@ count) survives restarts, which `--once` from cron needs.
 """
 
 import argparse
+import calendar
 import json
 import os
 import re
@@ -76,6 +77,8 @@ import subprocess
 import sys
 import time
 import urllib.request
+
+import activity  # noqa: E402  (Soroban RPC getEvents and ScVal decoding)
 
 ONE = 10_000_000
 BPS = 10_000
@@ -89,6 +92,18 @@ NAV_MAX_AGE = 14 * 86_400  # the partner treats a NAV as stale after one missed 
 BLOCK_MAX_AGE = 600  # a pinned block older than this is refused
 TRANSIT_STUCK = 20 * 3600
 IN_FLIGHT_MAX = 48 * 3600  # a redemption in flight longer than this is reported, not silently netted
+# Asks in flight read from Ethereum (Keeper.chain_in_flight): the watchdog cannot see the keeper's cycle state.
+# OrderPosted(address indexed payer, address indexed instrument, bytes32 hash, Order order) of the matching engine;
+# data = hash, then the Order words (orderType, instrument, trancheId, amount, price, payer, receiver, expiry, salt).
+ORDER_POSTED = "0x61b55ac624005d200eba37086c3c3746ce1110cd7cec3d68d9e59cad4d7f78ac"
+SEL_POSTED_ORDERS = "1b27607f"  # postedOrders(bytes32) -> (poster, uint40 timestamp, status, remainingAmount)
+ORDER_ASK = 1
+ST_NULL, ST_POSTED, ST_FILLED, ST_CANCELLED = 0, 1, 2, 3  # the engine's OrderStatus
+ASK_LOOKBACK_BLOCKS = 80_000  # first scan: ~11 days of blocks, longer than any order's life (8 days on mainnet)
+LOG_CHUNK = 1_000  # blocks per eth_getLogs request when catching up: public RPCs cap it (tenderly, thirdweb: 1,000)
+LOG_CHUNK_LIVE = 50  # once caught up (25 blocks a 5-min round): small enough for every free RPC (nodies: 50)
+RECEIPT_KEEP = 14 * 86_400  # unmatched redemption receipts are forgotten after this
+WATCH_BLIND_ROUNDS = 6  # watch rounds in a row with no reconciliation or NAV verdict before watch.blind (30 min)
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
 RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one round can be a read race
 # Exits are paid only in a round whose NAV read and Safe reconciliation passed (Keeper.settle_hold): these codes
@@ -177,9 +192,11 @@ def load_partner(d):
     t["rpcs"] = rpcs
     if min_rpcs < 3 or len(t["rpcs"]) < min_rpcs:
         sys.exit(f"partner.rpcs lists {len(t['rpcs'])} RPCs, needs at least max(3, minRpcs={min_rpcs})")
+    engine = t.get("matchingEngine")
     return {"chain": chain, "rpcs": list(t["rpcs"]), "min_rpcs": min_rpcs,
             "confirmations": int(t.get("confirmations", 3)),
-            "master_vault": t["masterVault"], "oracle": t["oracle"]}
+            "master_vault": t["masterVault"], "oracle": t["oracle"],
+            "engine": engine if isinstance(engine, str) and EVM_ADDR.match(engine) else None}
 
 
 class Disagreement(Exception):
@@ -212,6 +229,8 @@ class Keeper:
         self.caller = a.caller
         self.refresh = a.refresh
         self.codes, self.failed, self.recon_checked = set(), set(), False  # this round's alerts, failed steps
+        self.nav_checked = False  # watch: this round's NAV check reached a verdict
+        self.partner_ready = True  # the partner's decimals are known (watch: possibly from the cached state)
         self.price_hold = None  # this round's fall that did not reach the oracle (Keeper.push)
         self.allow_stale_nav = a.allow_stale_nav
         if a.allow_stale_nav and self.net != "testnet":
@@ -238,9 +257,22 @@ class Keeper:
             self.log("WARN", f"--reporter {a.reporter} is not the deployment's reporter")
         try:
             self.startup_checks()
-        except Disagreement as e:  # a coded alert, not a traceback: this run reads nothing on Ethereum
-            self.alert("nav.read", f"start-up: {e}")
-            raise SystemExit(1)
+        except Exception as e:
+            if not a.watch:
+                if not isinstance(e, Disagreement):
+                    raise
+                self.alert("nav.read", f"start-up: {e}")  # a coded alert, not a traceback
+                raise SystemExit(1)
+            # the watchdog must not go blind on one RPC hiccup: decimals do not change, the last ones read serve
+            cached = self.s.get("decimals")
+            if cached:
+                self.share_dec, self.asset_dec, self.max_age = cached["share"], cached["asset"], cached["max_age"]
+                self.log("WARN", f"start-up: {str(e)[:200]}; using the decimals read before "
+                                 f"(shares {self.share_dec}, asset {self.asset_dec})")
+            else:
+                self.partner_ready = False
+                self.alert("nav.read", f"start-up: {str(e)[:200]}; no decimals cached: no reconciliation nor "
+                                       "NAV check this round")
 
     # ------------------------------------------------------------ stellar
 
@@ -311,10 +343,20 @@ class Keeper:
         if len(got) < self.t["min_rpcs"]:
             raise Disagreement(f"{method}: only {len(got)} RPCs answered, need {self.t['min_rpcs']}; "
                                f"failed: {', '.join(failed)}")
-        values = set(json.dumps(v, sort_keys=True) for v in got.values())
-        if len(values) != 1:
+        groups = {}
+        for u, v in got.items():
+            groups.setdefault(json.dumps(v, sort_keys=True), []).append(u)
+        if len(groups) == 1:
+            return next(iter(got.values())), list(got)
+        # The keeper relays a price: one odd RPC stops it (fail-safe). The watchdog only checks and freezes: one odd
+        # RPC must not blind it, so it goes with a clear majority of at least min_rpcs and names the others.
+        best = max(groups.values(), key=len)
+        if not getattr(self, "watch", False) or len(best) < self.t["min_rpcs"] or 2 * len(best) <= len(got):
             raise Disagreement(f"{method}: RPCs disagree: {disagreement(got)}")
-        return next(iter(got.values())), list(got)
+        odd = [host(u) for u in got if u not in best]
+        self.log("WARN", f"{method}: {len(best)}/{len(got)} RPCs agree; set aside: {', '.join(odd)} "
+                         f"({disagreement(got)})")
+        return got[best[0]], best
 
     def eth_call(self, to, data, block, urls):
         r, _ = self.quorum("eth_call", [{"to": to, "data": data}, block], urls)
@@ -405,6 +447,7 @@ class Keeper:
             sys.exit(f"adapter unit_decimals {cfg['unit_decimals']} != Master Vault decimals "
                      f"{self.share_dec}: refusing")
         self.max_age = int(cfg["max_age"])
+        self.s["decimals"] = {"share": self.share_dec, "asset": self.asset_dec, "max_age": self.max_age}
         note = "" if (self.share_dec, self.asset_dec) == (6, 6) else " (scaled)"
         self.log("INFO", f"partner: chain {self.t['chain']}, {len(urls)}/{len(self.t['rpcs'])} RPCs agree, "
                          f"Master Vault decimals {self.share_dec}, asset decimals {self.asset_dec}{note}")
@@ -834,6 +877,131 @@ class Keeper:
             return int(r["units"])
         return 0
 
+    def update_receipts(self):
+        """The adapter's redemption_received events since the last round (Soroban RPC getEvents), kept as
+        (units, ledger time) until an ask claims them. Read before the adapter's units, so a receipt landing
+        between the two reads shows as a surplus on the Safe, never as a gap."""
+        url = activity.RPC[self.net]
+        cur = self.s.get("receipt_cursor")
+        if cur is None:
+            cur = int(activity.rpc(url, "getHealth", {})["oldestLedger"])
+        raw, cur, _ = activity.fetch(url, self.c["privateCreditAdapter"], cur)
+        got = self.s.setdefault("receipts", [])
+        if raw:
+            vals = activity.decode([e["topic"][0] for e in raw] + [e["value"] for e in raw])
+            n = len(raw)
+            for i, ev in enumerate(raw):
+                # receive_redemption (CCTP) or settle_redemption (the operator pays in): units leave the adapter
+                if vals[i].get("symbol") not in ("redemption_received", "redemption_settled"):
+                    continue
+                f = {kv["key"]["symbol"]: next(iter(kv["val"].values())) for kv in vals[n + i].get("map", [])}
+                when = calendar.timegm(time.strptime(ev["ledgerClosedAt"], "%Y-%m-%dT%H:%M:%SZ"))
+                got.append({"units": int(f["units"]), "time": when})
+        self.s["receipt_cursor"] = cur
+        now = int(time.time())
+        self.s["receipts"] = [r for r in got if now - r["time"] < RECEIPT_KEEP]
+
+    def chain_in_flight(self, number, urls, now=None, raw_gap=0):
+        """Units out of the Safe for asks whose USDC has not reached the adapter, read from Ethereum: the
+        watchdog's view (it cannot see the keeper's cycle state). Every ask the Safe posted (OrderPosted, scanned
+        incrementally up to the pinned block) counts in full while it is open (the shares sit in the engine's
+        escrow), filled (AUSD, USDC or a CCTP burn on the way) or cancelled after a part fill (the filled part),
+        until the adapter's redemption_received for its units, later than the post, is seen. Raises when any read
+        fails: no verdict rather than a count of 0 (a false freeze) or a guess.
+
+        The first scan finds past asks too, some received before the Soroban RPC's 7-day event window or by a
+        retired adapter. On that first pass, filled asks with no receipt in view count only as far as the
+        Safe/adapter gap seen now (`raw_gap`, units less shares) explains them, newest first; the rest are
+        history."""
+        now = now or int(time.time())
+        eng = self.t.get("engine")
+        if not eng:
+            raise Disagreement("partner.matchingEngine is not set: asks in flight cannot be read from Ethereum")
+        topic = "0x" + self.treasury["safe"][2:].lower().rjust(64, "0")
+        asks = self.s.setdefault("asks", {})
+        last = self.s.get("ask_block")
+        start = max(0, number - ASK_LOOKBACK_BLOCKS) if last is None else last + 1
+        missed = {u: 0 for u in urls}
+        while start <= number:
+            end = min(number, start + (LOG_CHUNK_LIVE if number - start < LOG_CHUNK_LIVE else LOG_CHUNK) - 1)
+            # an RPC that refuses the range (drpc free: 100 blocks, nodies: 50) or keeps failing drops out after two
+            # missed chunks; the rest must still be at least min_rpcs and agree
+            ask = [u for u in urls if missed[u] < 2]
+            q = [{"address": eng, "fromBlock": hex(start), "toBlock": hex(end), "topics": [ORDER_POSTED, topic]}]
+            proj = lambda r: sorted([lg["transactionHash"], lg["logIndex"], lg["data"]] for lg in r)  # noqa: E731
+            try:
+                logs, got = self.quorum("eth_getLogs", q, ask, project=proj)
+            except Disagreement:  # free RPCs rate-limit bursts: once more after a pause, with every RPC
+                time.sleep(PIN_RETRY_SECS)
+                ask = list(urls)
+                logs, got = self.quorum("eth_getLogs", q, ask, project=proj)
+            for u in ask:
+                missed[u] = 0 if u in got else missed[u] + 1
+            for _, _, data in logs:
+                w = [int(data[2 + 64 * i:2 + 64 * (i + 1)], 16) for i in range((len(data) - 2) // 64)]
+                if len(w) >= 10 and w[1] == ORDER_ASK:
+                    asks.setdefault("0x%064x" % w[0], {"units": w[4], "expiry": w[8],
+                                                       "boot": not self.s.get("ask_boot_done")})
+            self.s["ask_block"] = end  # saved per chunk: a failed chunk is read again next round
+            start = end + 1
+        self.s["ask_boot_done"] = True
+        total, receipts, boot = 0, self.s.setdefault("receipts", []), []
+        for h, a in sorted(asks.items(), key=lambda kv: kv[1].get("posted", 0)):
+            out = self.eth_call(eng, "0x" + SEL_POSTED_ORDERS + h[2:], hex(number), urls)
+            w = [int(out[2 + 64 * i:2 + 64 * (i + 1)], 16) for i in range(4)]
+            status, remaining = w[2], w[3]
+            a["posted"] = a.get("posted") or w[1]
+            pending = a["units"] - remaining if status == ST_CANCELLED else a["units"]
+            if pending <= 0:
+                del asks[h]  # cancelled unfilled: the shares are back in the Safe
+                continue
+            if status in (ST_FILLED, ST_CANCELLED):
+                hit = next((r for r in receipts if r["units"] in (a["units"], pending)
+                            and r["time"] >= a["posted"]), None)
+                if hit:
+                    receipts.remove(hit)
+                    del asks[h]
+                    self.log("INFO", f"reconcile: ask {h[:10]} of {a['units'] / 10 ** self.share_dec:,.6f} units "
+                                     f"received on Stellar")
+                    continue
+            if a.pop("boot", False) and status == ST_FILLED:
+                boot.append((h, a))
+                continue
+            if now > a["expiry"] + IN_FLIGHT_MAX:
+                self.alert("recon.flight", f"reconcile: ask {h[:10]} of {pending / 10 ** self.share_dec:,.6f} units "
+                                           f"(status {status}) is still in flight {(now - a['expiry']) // 3600} h "
+                                           "past its expiry: check the order and the CCTP return")
+            total += pending
+        left = raw_gap - total
+        for h, a in sorted(boot, key=lambda x: -x[1]["posted"]):
+            if a["units"] <= left + 1:
+                left -= a["units"]
+                total += a["units"]
+                self.log("INFO", f"reconcile: ask {h[:10]} filled before the first scan, not received yet: in flight")
+            else:
+                del asks[h]
+                self.log("INFO", f"reconcile: ask {h[:10]} filled before the first scan and already settled: history")
+        return total
+
+    def in_flight(self, number, urls, raw_gap=0):
+        """Units counted in flight: the keeper's cycle state when it has one (cross-checked against Ethereum),
+        else (the watchdog) the asks read from Ethereum."""
+        has_file = bool(self.cycle_state and os.path.exists(self.cycle_state))
+        chain = None
+        try:
+            chain = self.chain_in_flight(number, urls, raw_gap=raw_gap)
+        except Exception as e:
+            if not has_file:
+                raise
+            self.log("WARN", f"reconcile: asks in flight not read from Ethereum ({str(e)[:160]}); cycle state only")
+        if not has_file:
+            return chain
+        flight = self.in_flight_units()
+        if chain is not None and chain != flight:
+            self.log("WARN", f"reconcile: in flight per the cycle state {flight / 10 ** self.share_dec:,.6f} units, "
+                             f"per Ethereum {chain / 10 ** self.share_dec:,.6f}")
+        return flight
+
     def reconcile(self):
         self.recon_checked = False
         if not self.treasury:
@@ -841,6 +1009,11 @@ class Keeper:
         safe = self.treasury["safe"]
         # Stellar first, then Ethereum: a subscription is filled on Ethereum before it is booked on Stellar, so
         # in this order a fill landing between the two reads shows as a surplus on the Safe, never as a gap.
+        if self.t.get("engine"):
+            try:
+                self.update_receipts()
+            except Exception as e:  # the asks filled stay in flight: a surplus at worst, never a false gap
+                self.log("WARN", f"reconcile: redemption receipts not read ({str(e)[:160]})")
         units = int(self.view(self.c["privateCreditAdapter"], "units"))
         number, bts, _, urls, _ = self.pin_block()
         age = int(time.time()) - bts
@@ -851,8 +1024,13 @@ class Keeper:
             return
         data = "0x" + SEL_BALANCE_OF + safe[2:].lower().rjust(64, "0")
         shares = int(self.eth_call(self.t["master_vault"], data, hex(number), urls), 16)
+        try:
+            flight = self.in_flight(number, urls, raw_gap=units - shares)
+        except Exception as e:
+            # an ask not counted would look like a gap (a false freeze): no verdict this round
+            self.log("WARN", f"reconcile: asks in flight unknown ({str(e)[:200]}); no verdict this round")
+            return
         self.recon_checked = True
-        flight = self.in_flight_units()
         expected = units - flight
         gap = expected - shares
         self.status.update(safe_shares=shares / 10 ** self.share_dec, adapter_units=units / 10 ** self.share_dec,
@@ -973,9 +1151,11 @@ class Keeper:
         confirmation of falls."""
         oracle = self.c["oracle"]
         if self.view(oracle, "is_halted", "--asset", FSHARE):
-            return  # liveness reports it
+            self.nav_checked = True  # frozen already: liveness reports it
+            return
         last = self.view(oracle, "lastprice", "--asset", FSHARE)
         if not last:
+            self.nav_checked = True  # liveness reports it
             return
         raw = int(last["price"])
         try:
@@ -983,6 +1163,7 @@ class Keeper:
         except Disagreement as e:
             self.log("WARN", f"nav check: no consistent NAV read this round ({e})")
             return
+        self.nav_checked = True
         self.s["last_block"] = number
         gap = (raw - nav) * BPS / nav  # + : Stellar above the fund's NAV
         prev = self.s.get("last_nav")
@@ -1071,7 +1252,9 @@ class Keeper:
     def round(self):
         self.s["round"] += 1
         self.codes, self.failed, self.price_hold = set(), set(), None
-        steps = (self.reconcile, self.price_check, self.liveness) if self.watch else (
+        self.recon_checked = self.nav_checked = False
+        watch_steps = (self.reconcile, self.price_check, self.liveness) if self.partner_ready else (self.liveness,)
+        steps = watch_steps if self.watch else (
             self.reconcile, self.partner, self.bond_relay, self.unwind, self.queue, self.sweep, self.health, self.ttl)
         for step in steps:
             try:
@@ -1079,7 +1262,24 @@ class Keeper:
             except Exception as e:  # keep the loop alive, report the step
                 self.failed.add(step.__name__)
                 self.alert("step.error", f"{step.__name__}: {str(e).strip()[-300:]}")
+        if self.watch:
+            self.blind_check()
         self.save()
+
+    def blind_check(self):
+        """Watchdog: rounds in a row without a reconciliation or NAV verdict. Each cause logs on its own (RPCs,
+        asks in flight unknown, start-up), but a watchdog that never decides cannot freeze: report it."""
+        blind = [w for w, ok in (("reconciliation", self.recon_checked or not self.treasury),
+                                 ("NAV check", self.nav_checked)) if not ok]
+        if not blind:
+            self.s["blind"] = 0
+            return
+        self.s["blind"] = self.s.get("blind", 0) + 1
+        msg = f"watch: no {' nor '.join(blind)} verdict for {self.s['blind']} rounds in a row"
+        if self.s["blind"] >= WATCH_BLIND_ROUNDS:
+            self.alert("watch.blind", msg + ": the watchdog cannot freeze on what it does not see")
+        else:
+            self.log("WARN", msg)
 
     def settle_hold(self):
         """Why exits must not be paid this round, or None. Like an ERC-7540 settlement (Lagoon settles at the NAV
