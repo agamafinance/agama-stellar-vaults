@@ -279,12 +279,14 @@ library TreasuryPolicy {
         Operator amountOp,
         bytes32 allowance
     ) private pure {
+        // orderType: either side (cancel), or the branch's side (post)
         c[at] = sideOp == Operator.Pass
-            ? _n(parent, ParameterType.Static, Operator.Pass, "")  // orderType: BID or ASK
+            ? _n(parent, ParameterType.Static, Operator.Pass, "")
             : _n(parent, ParameterType.Static, Operator.EqualTo, abi.encode(side));
         c[at + 1] = _n(parent, ParameterType.Static, Operator.EqualTo, abi.encode(p.fundShares)); // instrument
         c[at + 2] = _n(parent, ParameterType.Static, Operator.EqualTo, abi.encode(uint256(0))); // trancheId
-        c[at + 3] = amountOp == Operator.Pass  // amount: posting counts against its side's allowance
+        // amount: posting counts against its side's allowance, cancelling against none
+        c[at + 3] = amountOp == Operator.Pass
             ? _n(parent, ParameterType.Static, Operator.Pass, "")
             : _n(parent, ParameterType.Static, Operator.WithinAllowance, abi.encode(allowance));
         c[at + 4] = _n(parent, ParameterType.Static, Operator.EqualTo, abi.encode(NAV_PRICE)); // price = NAV
