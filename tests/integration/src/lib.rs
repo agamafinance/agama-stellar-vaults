@@ -3,6 +3,8 @@
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]
+mod audit;
+#[cfg(test)]
 mod flow;
 #[cfg(test)]
 mod fuzz;
