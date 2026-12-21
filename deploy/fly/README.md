@@ -47,6 +47,17 @@ Its state (`watch-state.json` with the freeze counter, `alert-state.json`) lives
 then tied to its host: if the host dies, healthchecks.io reports the missing pings and the machine is recreated by
 hand (`fly volumes create guardian_state -a agama-guardian-testnet -r lhr -s 1`, then deploy).
 
+The watchdog cannot see the keeper's cycle state, so it reads the redemptions in flight from Ethereum itself: every
+ask the Safe posted on the matching engine (`OrderPosted`, scanned incrementally into `watch-state.json`) counts in
+full while it is open, filled or part-filled, until the adapter's `redemption_received` for its units shows on
+Stellar. An ask held for days by the partner's weekly window is therefore never a gap. If that read fails, the round
+gives no verdict (never a count of 0, which would be a false freeze); 6 such rounds in a row raise `watch.blind`.
+The first deploy scans back ~11 days (80,000 blocks in 1,000-block chunks, a few minutes); asks it finds filled
+more than 48 h past their expiry are history (their receipt may predate the Soroban RPC's 7-day event window).
+The watchdog also goes with a clear majority of its RPCs (at least `minRpcs`, more than half) and names the odd one,
+where the keeper's price relay needs them all; it caches the partner's decimals so one RPC hiccup at start-up does
+not cost the round.
+
 ```sh
 fly volumes create guardian_state -a agama-guardian-testnet -r lhr -s 1 -y   # once
 fly deploy . --config deploy/fly/watch.toml --dockerfile deploy/fly/Dockerfile --ha=false

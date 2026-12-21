@@ -2,9 +2,10 @@
 # The guardian watchdog on Fly.io (testnet, or mainnet with DEP=deployments/mainnet.json), a separate app from the keeper (agama-guardian-testnet). It holds
 # only the guardian key, which can freeze and never move or price anything, so a compromised keeper machine
 # cannot both cause a Safe/adapter gap and suppress the freeze. Every INTERVAL seconds:
-#   - reconciliation: Safe fund shares (Ethereum RPC quorum) against the adapter's units; a gap above 2% for
-#     RECON_ROUNDS rounds in a row (2 h: longer than any normal redemption in flight, which this machine cannot
-#     see) makes the guardian halt the feed and pause the engine and the vault;
+#   - reconciliation: Safe fund shares (Ethereum RPC quorum) against the adapter's units less the asks in flight,
+#     read from the matching engine's OrderPosted events and the adapter's redemption_received (an ask waiting
+#     days for the partner's window is not a gap); a gap above 2% for RECON_ROUNDS rounds in a row (2 h) makes
+#     the guardian halt the feed and pause the engine and the vault;
 #   - NAV check: the Stellar price against the fund's NAV read on Ethereum (WATCH_RPCS: the watchdog's own
 #     providers); above the NAV for 45 min, or 50 bps either way, freezes at once;
 #   - keeper liveness: the keeper re-pushes the fund share price every hour, so a price older than 3 h means the

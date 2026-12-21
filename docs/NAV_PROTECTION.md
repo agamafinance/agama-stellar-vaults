@@ -49,6 +49,13 @@ fall not relayed yet.
 
 It detects; it cannot prevent a same-ledger deposit. Measures 2 and 4 prevent.
 
+One odd RPC does not blind it: where the keeper's relay needs every RPC to agree (one odd node stops the relay,
+fail-safe), the watchdog only checks and freezes, so it goes with a clear majority (at least `minRpcs`, more than
+half) and names the others in a WARN. Six rounds in a row (30 min) without a reconciliation or NAV verdict raise
+`watch.blind` (urgent): a watchdog that cannot decide cannot freeze. Its Safe reconciliation counts the asks in
+flight from Ethereum itself (deploy/fly/README.md), so a redemption waiting days for the partner's window does
+not look like a gap.
+
 ### 2. Two prices: enter high, exit low
 
 The oracle keeps, next to the raw price, an **entry floor**: after a fall, the price before it. `entry_price =

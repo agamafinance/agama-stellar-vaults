@@ -391,6 +391,11 @@ fund (or leave through the Soroswap pool).
 - Exits are filled first in, first out as money comes back to the fund (no guaranteed delay). Selling below the
   NAV to a BLP is faster but is a loss the budget must cover.
 - AUSD ↔ USDC goes through the Uniswap V3 pool: swap with a minimum output, never an open price limit.
+- The watchdog counts every ask the Safe posted as in flight until the adapter's `redemption_received` for its units
+  (it reads both chains, not the keeper's state). `recon.flight` names an ask still unreceived 48 h past its expiry:
+  check its status (`postedOrders`), the AUSD or USDC left in the Safe and the CCTP burn (5c). An ask cancelled
+  with nothing filled drops out by itself. `watch.blind`: the watchdog has had no verdict for 30 min; its WARN lines
+  say why (RPCs out of `WATCH_RPCS`, `partner.matchingEngine` missing, start-up without cached decimals).
 
 ## 7. Queue stalled (not enough liquidity)
 
