@@ -5,7 +5,8 @@
 # adapter, registered at a 0% cap that the owner can raise.
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
-#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [GUARDIAN=<G..>] [CONFIRMER=<G..>] [OUT=deployments/x.json] \
+#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [SETTLER=<G..>] [GUARDIAN=<G..>] [CONFIRMER=<G..>] \
+#   [OPEN_AFTER=<s, default 259200>] [OUT=deployments/x.json] \
 #   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [ORACLE_RESOLUTION=172800] \
 #   [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=30] [FSHARE_UNLOCK_SECS=604800] \
 #   [BOND=<Stablebond SAC id, e.g. CETES> BOND_CAP_BPS=0 BOND_OPERATOR=<G..> BOND_MAX_DEV_BPS=300] \
@@ -75,6 +76,10 @@ BOND_CAP_BPS=${BOND_CAP_BPS:-0}
 BOND_OPERATOR=${BOND_OPERATOR:-$OPERATOR}
 BOND_MAX_DEV_BPS=${BOND_MAX_DEV_BPS:-300}
 GUARDIAN=${GUARDIAN:-}
+# The settler pays the queue (`process_redeems`): the keeper's caller key, which pays only in a round whose NAV
+# and Safe checks passed. Without one the owner settles. Anyone may pay a request OPEN_AFTER seconds old.
+SETTLER=${SETTLER:-}
+OPEN_AFTER=${OPEN_AFTER:-}
 # the fund share's NAV steps once a week and the step is public on Ethereum before the
 # push: the vault's valuation releases each rise over a week, so a deposit
 # timed around the push earns only the share of the step it held through.
@@ -121,9 +126,11 @@ save() { # $1 = partial | complete
     --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson partner "$PARTNER_JSON" \
     --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$PARTNER" \
     --arg bonds "$BONDS" --arg bond "$BOND" --arg guardian "$GUARDIAN" --argjson res "$ORACLE_RESOLUTION" \
+    --arg settler "$SETTLER" \
     --arg bop "$BOND_OPERATOR" --arg status "$1" --arg seed "$SEED" --arg net "$NET" '
     {network: $net, usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
      guardian: (if $guardian == "" then null else $guardian end), oracleResolution: $res,
+     settler: (if $settler == "" then null else $settler end),
      bond: (if $bond == "" then null else $bond end),
      bondOperator: (if $bond == "" then null else $bop end),
      reserveFloorBps: $reserve, partnerBridge: $bridge,
@@ -200,6 +207,13 @@ step "[ \"\$(view $VAULT engine)\" = '\"$ENGINE\"' ]" invoke "$VAULT" set_engine
 # Ledgers before a queued request can be cancelled (contract default 720, ~1 h).
 if [ -n "${CANCEL_DELAY:-}" ]; then
   step "" invoke "$VAULT" set_cancel_delay --ledgers "$CANCEL_DELAY"
+fi
+if [ -n "$SETTLER" ]; then
+  step "[ \"\$(view $VAULT settler)\" = '\"$SETTLER\"' ]" \
+    invoke "$VAULT" set_settler --settler "\"$SETTLER\""
+fi
+if [ -n "$OPEN_AFTER" ]; then
+  step "[ \"\$(view $VAULT open_after)\" = '$OPEN_AFTER' ]" invoke "$VAULT" set_open_after --secs "$OPEN_AFTER"
 fi
 step "view $ENGINE adapter_info --adapter $PARTNER" \
   invoke "$ENGINE" register_adapter --adapter "$PARTNER" --originator PARTNER --jurisdiction LU --cap_bps 10000

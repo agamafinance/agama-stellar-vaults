@@ -402,14 +402,14 @@ def battery(a):
     lost = 2 * USDC
     sub = partner_amt - lost
     units = sub * ONE // tk_price // 10  # 7dp USDC -> 6dp fund share at price
-    check(fails("agv-operator", PARTNER, "confirm_subscription", "--usdc", sub,
+    check(fails("agv-operator", PARTNER, "confirm_subscription", "--order", os.urandom(32).hex(), "--usdc", sub,
                 "--units", units * 90 // 100, code=6006), "fill 10% off the oracle price refused")
-    check(fails("agv-curator", PARTNER, "confirm_subscription", "--usdc", sub, "--units", units),
+    check(fails("agv-curator", PARTNER, "confirm_subscription", "--order", os.urandom(32).hex(), "--usdc", sub, "--units", units),
           "non-operator cannot confirm a subscription")
-    check(fails("agv-operator", PARTNER, "confirm_subscription", "--usdc", partner_amt + USDC,
+    check(fails("agv-operator", PARTNER, "confirm_subscription", "--order", os.urandom(32).hex(), "--usdc", partner_amt + USDC,
                 "--units", (partner_amt + USDC) * ONE // tk_price // 10, code=6002),
           "subscription above in-transit refused")
-    invoke("agv-operator", PARTNER, "confirm_subscription", "--usdc", sub, "--units", units)
+    invoke("agv-operator", PARTNER, "confirm_subscription", "--order", os.urandom(32).hex(), "--usdc", sub, "--units", units)
     check(num(view(PARTNER, "units")) == units, f"adapter books {units / 1e6:.2f} fund share")
     check(num(view(PARTNER, "in_transit")) == lost, f"{lost / USDC:.0f} USDC still in transit")
     tv = num(view(PARTNER, "total_value"))
@@ -531,7 +531,9 @@ def battery(a):
     rid = num(invoke(cu, VAULT, "request_redeem", "--shares", csh, "--owner", addr(cu)))
     check(rid > max(q[1] for q in queued), "requeued request goes to the tail")
     queued.append((cu, rid, csh))
-    processed = num(invoke("agv-curator", VAULT, "process_redeems", "--max", 10))
+    check(fails("agv-curator", VAULT, "process_redeems", "--max", 10),
+          "only the settler (here the owner) pays the queue")
+    processed = num(invoke("agama", VAULT, "process_redeems", "--max", 10))
     log(f"   processed before unwinding: {processed}")
     invariants(users, "queued")
 
@@ -558,7 +560,7 @@ def battery(a):
     lq0 = num(view(VAULT, "liquid_assets"))
     invoke("agv-curator", ENGINE, "deallocate", "--adapter", PARTNER, "--amount", usdc_back)
     check(num(view(VAULT, "liquid_assets")) == lq0 + usdc_back, "deallocate returned the USDC to the vault")
-    processed = num(invoke("agv-curator", VAULT, "process_redeems", "--max", 10))
+    processed = num(invoke("agama", VAULT, "process_redeems", "--max", 10))
     check(processed >= 1, f"processed {processed} queued redemptions")
     order = [view(VAULT, "redeem_request", "--id", q[1]) is None for q in sorted(queued, key=lambda q: q[1])]
     check(all(order[i] or not any(order[i + 1:]) for i in range(len(order))),
@@ -586,7 +588,7 @@ def battery(a):
     check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
                 "--operator", addr(u)), "paused: deposit fails")
     check(fails(u, VAULT, "request_redeem", "--shares", USDC, "--owner", addr(u)), "paused: request_redeem fails")
-    check(fails("agv-curator", VAULT, "process_redeems", "--max", 1), "paused: process_redeems fails")
+    check(fails("agama", VAULT, "process_redeems", "--max", 1), "paused: process_redeems fails")
     # The adapter refuses dispatch while the vault is paused (#6017); with no
     # idle USDC on the adapter the idle check may refuse it first.
     idle_now = usdc_balance(PARTNER)
