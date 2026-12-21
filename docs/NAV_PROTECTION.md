@@ -83,7 +83,7 @@ A valuation for a trade refuses a price older than the vault's gate:
 | queue processing | `queue_max_age`, 24 h |
 | `request_redeem` quote, views, `total_assets` | the adapter's `max_age` (14 days, unchanged) |
 
-The keeper re-pushes the price at least hourly (`--refresh 3600`, the default), so 6 h is five missed refreshes. A
+The keeper re-pushes an unchanged price every 2 h (`REFRESH=7200` on the Fly apps; each push costs about 0.12 XLM), so 6 h is two missed refreshes. A
 stale price stops trades (`max_deposit`/`max_redeem`/`max_withdraw` read 0, the calls revert); `request_redeem` still
 queues and processing pays once the price is under 24 h. The adapters keep their own `max_age` as an outer bound: a
 gate is `min(vault gate, adapter max_age)`. Copied from Lagoon (`updateTotalAssetsLifespan`), Ondo (25 h), Superstate (1 h on
@@ -100,7 +100,7 @@ redemptions).
   confirms only a price within 2 bps of it. A stolen reporter key alone can no longer raise the price;
 - a **fall** applies at once (exits are priced low, which protects the holders who stay) but only to exits: the entry
   floor holds deposits at the old price until the confirmer accepts the fall with `confirm_price`;
-- an unchanged price (the hourly refresh) applies at once, so freshness does not depend on the confirmer while the
+- an unchanged price (the 2-hourly refresh) applies at once, so freshness does not depend on the confirmer while the
   price is flat. A rise the confirmer never confirms leaves the last confirmed price ageing: after 6 h trades stop,
   after 24 h the queue waits. A watchdog down is therefore fail-closed for entries, and visible
   (healthchecks.io dead-man check on the watchdog, the keeper's "proposed" log lines).
@@ -206,7 +206,7 @@ per FX provider, and RedStone push feeds), and the team trusts it. A feed's guar
 Both keep the rest: the window bound (300 bps for the bond, which moves with the peso) and the halt past it, the
 source-age and interval rules, the freshness gates of the vault. Turning a feed trusted clears what waited for the
 confirmer. The keeper's `bond_relay` pushes the median of Etherfuse's FX providers (at least two within 50 bps of it,
-the newest under 30 minutes old), at a 1 bp move or the hourly refresh. Etherfuse stays at 0% of the capital until
+the newest under 30 minutes old), at a 1 bp move or the 2-hourly refresh. Etherfuse stays at 0% of the capital until
 the multisig decides otherwise.
 
 ## Open
