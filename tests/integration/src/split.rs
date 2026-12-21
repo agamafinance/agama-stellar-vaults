@@ -212,7 +212,7 @@ fn a_week_of_yield_passes_the_weekly_bound_a_jump_halts() {
     s.engine.allocate(&s.partner.address, &(1_000 * USDC));
     s.partner.dispatch(&(1_000 * USDC));
     s.partner
-        .confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+        .confirm_subscription(&(1_000 * USDC), &(1_000 * TK), &crate::oid(&s.partner.env));
 
     // A week at 12%/year (~23 bps) is inside the 30 bps window.
     let t = 100 * DAY + WEEK;

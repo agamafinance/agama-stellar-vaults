@@ -58,6 +58,10 @@ pub trait UnlockedPrice {
     fn unlock_end(e: Env, asset: Asset) -> u64;
     /// Ledger time the feed's target last dropped (0 if never).
     fn last_fall(e: Env, asset: Asset) -> u64;
+    /// How many times the feed's target has dropped (or been restored by the
+    /// owner). Unlike `last_fall`, it tells a fall in the same ledger as an
+    /// earlier event apart from none.
+    fn fall_count(e: Env, asset: Asset) -> u64;
 }
 
 /// Agama oracle extension for deposits: the price a deposit is valued at,

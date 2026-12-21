@@ -10,7 +10,8 @@
    (agUSD sent to the vault address directly is stuck, not counted).
 4. No capital leaves the vault beyond free liquidity (liquid USDC minus the current value of `pending_shares`).
 5. Synchronous exits never exceed free liquidity, and are zero while paused.
-6. A `process_redeems(max)` call reads at most `max` queue entries, cancelled or not, and always saves the head.
+6. A `process_redeems(max)` call (settler only) or `process_overdue(max)` call (anyone, requests at least
+   `open_after` old) reads at most `max` queue entries, cancelled or not, and always saves the head.
    Nothing is processed, and nothing deposited, while the share price is below 1% of par (`IMPAIRED_PRICE_DEN`):
    a bare zero test was reopened by donating one stroop. A real write-down is done with the vault paused, and
    unpaused once the recovery is valued.
@@ -562,3 +563,44 @@ Scope: PR #51 (`burn`, `burn_from`) and the testnet redeploy on it (PR #52).
   - Certora, vault on the queue-only code
     ([a50685da](https://app.certora.com/orgs/l9g9lv2372/jobs/a50685da-521b-445a-b029-a13c653fd40a/report)): 18 of 28,
     the same set as before (the known F-F and the vacuity guards). `sync_exits_closed` is verified.
+
+## Nineteenth pass (three-way audit, 2026-12-21)
+
+Scope: contracts, keeper and treasury reviewed in parallel; off-chain fixes in PRs #70-#72, contract fixes below.
+Contracts not deployed yet: testnet redeploy and the mainnet deploy carry them.
+
+- **Queue paid on an unverified NAV** (medium): `process_redeems` was permissionless, so the keeper's hold
+  (`settle_hold`: no payment in a round whose NAV read or Safe reconciliation failed) was advisory; anyone could pay
+  the queue during a held round, at a stale or overvalued price. Fixed: `process_redeems` needs the vault's
+  **settler** (`set_settler`, the keeper's caller key; the owner when none is set). Liveness: `process_overdue` is
+  open to anyone for requests at least `open_after` old (default 3 days, owner-set within 1 h..15 days), stopping at
+  the first younger request so FIFO holds. Requests now record `requested_at`. Tests:
+  `only_the_settler_processes_and_anyone_pays_overdue_requests`, `without_a_settler_the_owner_processes`,
+  `overdue_processing_stops_while_paused`; testnet battery checks a non-settler is refused.
+- **Deposit after processing collected the held surplus** (medium): a request capped at its quote moves
+  `worth - quote` into the held surplus, released to the holders over 7 days, but deposits were priced net of it, so a
+  deposit timed right after processing (same transaction possible: processing was permissionless) took a pro-rata
+  share of the release (1,497.75 USDC from the remaining holder on a 2M vault, proof of concept). Fixed: the entry
+  snapshot is gross of the held surplus (`held = 0`), like adapters value entries at the raw price; the surplus cap
+  is still pinned before a deposit (`pin_held_surplus`, measured on the gross). A depositor reads a little below
+  their deposit until the release ends, then whole. Tests: `deposit_after_processing_does_not_collect_the_held_surplus`
+  (integration, fails on the old code), `a_deposit_after_processing_buys_into_the_held_surplus`, and
+  `a_deposit_while_the_surplus_cap_binds_is_worth_what_was_paid` now checks the depositor after the release.
+- **Same-ledger fall kept a negative deferral** (low; reopened F-C): the adapter voided a subscription's deferral
+  when `last_fall > start`; a fall in the fill's own ledger has the same timestamp, so it survived and the next rise
+  stepped `total_assets` (5,691.7 USDC on a 3M vault). Fixed: the oracle counts falls (`fall_count`, trait
+  `UnlockedPrice`), the deferral stores the count, and is void once it changes. `restore_price` now counts as a fall
+  (and dates `last_fall`), so an owner restore cannot carry a deferral into the next rise either. Tests:
+  `same_ledger_fall_voids_the_negative_deferral` (integration, fails on the old code),
+  `falls_are_counted_and_a_restore_counts_as_one`; Certora `deferred_void_after_fall_or_end` restated on the count.
+- **Subscription booked twice** (high on the keeper side): `confirm_subscription` had no replay key, so a keeper
+  killed after the transaction landed but before saving could book the same order again while later sweeps kept
+  `in_transit` high enough. Fixed in both places: the keeper checks events before resending (#70), and the adapter
+  now takes the fund order hash, `confirm_subscription(usdc, units, order)`, refuses an order twice (`OrderBooked`
+  6018), exposes `order_booked`, and emits the order as a topic of `SubscriptionConfirmed`. Test:
+  `an_order_is_booked_once`.
+- **Smaller fixes.** `dispatch` keeps the queue shortfall back from `withdrawable` (idle less a positive deferral),
+  not `idle`, when a queue waits; the Etherfuse adapter caps `max_age` at 15 days (`MAX_PRICE_AGE`), as the
+  private-credit adapter does.
+- **Not changed.** Request, claimable and guard entries are extended only when written: archived persistent entries
+  are restored, never read as missing, so no check is bypassed.

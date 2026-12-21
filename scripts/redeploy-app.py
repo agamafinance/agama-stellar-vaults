@@ -6,7 +6,8 @@
 1. Deploys vault, engine, oracle (FSHARE feed), the private-credit adapter and the
    Etherfuse adapter with `deploy-testnet.sh`: 100% to the partner, Etherfuse
    registered at 0% (the owner raises it), reserve floor 0, the guardian set on
-   vault, engine and oracle and made the oracle's confirmer (docs/NAV_PROTECTION.md), dispatch burns USDC through CCTP to the treasury
+   vault, engine and oracle and made the oracle's confirmer (docs/NAV_PROTECTION.md), the keeper's
+   caller key (`agv-keeper`) set as the vault's settler, dispatch burns USDC through CCTP to the treasury
    Safe on Ethereum Sepolia. The CCTP settings
    (messenger, domain, recipient, messageTransmitter) and the `partner` section
    come from the current deployment file.
@@ -28,7 +29,8 @@ already on-chain (feed open, vault seeded, pool funded).
 
 Roles (stellar-cli identities): agama = deployer (owner until step 5),
 agv-owner = multisig owner, agv-ms1..3 its signers, agv-curator, agv-operator,
-agv-reporter, agv-guardian, agv-ef-operator (the Etherfuse adapter's own operator). The USDC is Circle's testnet USDC.
+agv-reporter, agv-guardian, agv-keeper (the vault's settler: the keeper's caller key pays the queue),
+agv-ef-operator (the Etherfuse adapter's own operator). The USDC is Circle's testnet USDC.
 """
 import argparse
 import base64
@@ -136,7 +138,7 @@ if partial:
                CANCEL_DELAY="12", OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
                CCTP_DOMAIN=str(BR["domain"]), CCTP_RECIPIENT=BR["recipient"],
                CCTP_TRANSMITTER=BR["messageTransmitter"], PARTNER_JSON=json.dumps(PARTNER),
-               GUARDIAN=addr("agv-guardian"), BOND=CETES, BOND_CAP_BPS="0",
+               GUARDIAN=addr("agv-guardian"), SETTLER=addr("agv-keeper"), BOND=CETES, BOND_CAP_BPS="0",
                BOND_OPERATOR=addr("agv-ef-operator"))
     log("deploying" + (" (resuming)" if os.path.exists(tmp) else ""))
     print(sh(["./scripts/deploy-testnet.sh"], env=env))

@@ -368,7 +368,9 @@ twice. The two Stellar writes are sent at most once: before `confirm_subscriptio
 set reads the adapter's `subscription_confirmed` / `redemption_received` events (Soroban RPC, 7 days kept) before
 sending again. If the RPC cannot answer, nothing is sent and 🔴 `partner.booking` asks for a check by hand: read
 the adapter's events from that ledger, and if the write landed set `confirmed` (order) or `received` (redeem) to
-`true` in `/data/cycle-state.json`. A fill is booked only when the engine's `OrderFilled` events for the order add up
+`true` in `/data/cycle-state.json`. The adapter also keys bookings by the fund order hash
+(`confirm_subscription --order <hash>`, `OrderBooked` 6018 on a second try): the cycle reads `order_booked` first and
+records an order already booked without sending. A fill is booked only when the engine's `OrderFilled` events for the order add up
 to the whole order (the engine can fill in parts). It needs `PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the
 secret the CI step is skipped. It refuses to run on mainnet, where the window, the
 matching and the NAV belong to the partner. Costs: about 1 bp per swap and 1 bp of
@@ -413,11 +415,14 @@ view $PARTNER deferred                                        # fill differences
    ```sh
    stellar contract invoke --network $NET --source $CURATOR --id $ENGINE -- deallocate --adapter $PARTNER --amount <USDC_7DP>
    ```
-3. **Anyone** (the keeper, every round, `--max 20`) processes the queue; each call pays at most 40, loop until it
-   returns 0 or head = tail:
+3. **The settler** (the keeper's caller key `agv-keeper`, every round, `--max 20`; the owner when no settler is
+   set) processes the queue; each call pays at most 40, loop until it returns 0 or head = tail:
    ```sh
-   stellar contract invoke --network $NET --source $VIEWER --id $VAULT -- process_redeems --max 40
+   stellar contract invoke --network $NET --source $SETTLER --id $VAULT -- process_redeems --max 40
    ```
+   If the keeper is down, **anyone** pays the requests at least `open_after` old (default 3 days) with
+   `process_overdue --max 40`; younger ones wait for the settler. To pay at once without the keeper, the owner sets
+   another settler (`set_settler --settler '"G…"'`).
 4. **Holders** `claim --owner <G>` (works while paused).
 
 Do not `allocate` while the queue waits: `release` refuses capital owed to the queue (`RedemptionsPending` 3003).
@@ -549,7 +554,8 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 1. Deploy and wire vault, engine, oracle and adapter as `scripts/deploy-testnet.sh` does (with the production
    network, multisig owner and dedicated role accounts): `set_reporter`, `add_feed` (30 bps, 604800 s; oracle `resolution` 172800),
    adapter config (`max_age` 1209600, `max_slippage_bps` 100), `set_bridge`, `set_transmitter`, `set_engine`,
-   `set_cancel_delay`, `register_adapter`, `set_reserve_floor`, `set_guardian` on vault, engine and oracle, and
+   `set_cancel_delay`, `set_settler` on the vault (the keeper's caller key: without it only the owner pays the queue),
+   `register_adapter`, `set_reserve_floor`, `set_guardian` on vault, engine and oracle, and
    the oracle's `set_confirmer` (the guardian watchdog's address: without a confirmer no rise ever applies). The
    oracle guard and the vault limits start at their defaults (docs/NAV_PROTECTION.md); `set_guard` / `set_limits`
    only to change them.
@@ -586,6 +592,7 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 | 3013 | NotGuardian | `guardian_pause` from an address that is not the guardian |
 | 3014 | InvalidLimits | `set_limits` outside its bounds (ages 0 or above 15 days) |
 | 3015 | QueueOnly | `withdraw` / `redeem`: exits go through `request_redeem` |
+| 3016 | InvalidOpenAfter | `set_open_after` outside 1 hour..15 days |
 
 A `deposit`, `redeem` or `withdraw` that reverts with the adapter's `StalePrice` (6004, 7xxx for Etherfuse) while
 `total_assets` still reads is the vault's freshness gate (docs/NAV_PROTECTION.md): the last confirmed price is older
@@ -658,6 +665,7 @@ against the fund's NAV; the keeper logs `proposed`, the watchdog `confirm: rise 
 | 6015 | ExceedsUnbooked | `book_received` above `unbooked`, `hold_received` above idle |
 | 6016 | LossBudgetExceeded | fill would take the fill loss of this window and the previous one past `loss_budget_bps` of value |
 | 6017 | VaultPaused | `dispatch` while the vault is paused |
+| 6018 | OrderBooked | `confirm_subscription` for a fund order already booked (a retried booking; check `order_booked --order <hash>`) |
 
 ### OpenZeppelin Stellar Contracts 0.8
 

@@ -575,7 +575,7 @@ impl<'a> W<'a> {
             partner.dispatch(&seed_units);
             let p = oracle.lastprice(&fshare()).unwrap().price;
             let units = seed_units * 1_000_000 / p;
-            partner.confirm_subscription(&val(units, p), &units);
+            partner.confirm_subscription(&val(units, p), &units, &crate::oid(&partner.env));
             let back = seed_units - val(units, p);
             if back > 0 {
                 sac.mint(&operator, &back);
@@ -1143,7 +1143,8 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             let model = model_fill(w, &pre, usdc, units, Fill::Subscription);
             let r = rec(
                 "confirm_subscription",
-                w.partner.try_confirm_subscription(&usdc, &units),
+                w.partner
+                    .try_confirm_subscription(&usdc, &units, &crate::oid(&w.partner.env)),
             );
             let pc = usdc > 0 && units > 0 && usdc <= pre.in_transit;
             fill_outcome(
@@ -1565,7 +1566,9 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 9 => ("claim", w.vault.try_claim(&u).is_ok()),
                 10 => (
                     "confirm_subscription",
-                    w.partner.try_confirm_subscription(&1, &1).is_ok(),
+                    w.partner
+                        .try_confirm_subscription(&1, &1, &crate::oid(&w.partner.env))
+                        .is_ok(),
                 ),
                 11 => (
                     "set_loss_budget",
@@ -2286,8 +2289,11 @@ fn regression_f1_redemption_fill_during_unlock_is_deferred() {
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     w.engine.allocate(&w.partner.address, &(1_000_000 * USDC));
     w.partner.dispatch(&(1_000_000 * USDC));
-    w.partner
-        .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * 1_000_000));
+    w.partner.confirm_subscription(
+        &(1_000_000 * USDC),
+        &(1_000_000 * 1_000_000),
+        &crate::oid(&w.partner.env),
+    );
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     // weekly NAV step +0.4%, visible on Ethereum first
@@ -2328,8 +2334,11 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
     w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
     w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
     w.partner.dispatch(&(2_000_000 * USDC));
-    w.partner
-        .confirm_subscription(&(2_000_000 * USDC), &(2_000_000 * 1_000_000));
+    w.partner.confirm_subscription(
+        &(2_000_000 * USDC),
+        &(2_000_000 * 1_000_000),
+        &crate::oid(&w.partner.env),
+    );
     let shares = w.vault.balance(&bob);
     w.vault.request_redeem(&shares, &bob);
     // three weekly +0.4% steps, each fully unlocked
@@ -2389,8 +2398,11 @@ fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     w.engine.allocate(&w.partner.address, &(1_000_000 * USDC));
     w.partner.dispatch(&(1_000_000 * USDC));
-    w.partner
-        .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * 1_000_000));
+    w.partner.confirm_subscription(
+        &(1_000_000 * USDC),
+        &(1_000_000 * 1_000_000),
+        &crate::oid(&w.partner.env),
+    );
     let t = w.now() + 600;
     w.e.ledger().set_timestamp(t);
     // +0.4% NAV step, being released over 7 days
@@ -2435,7 +2447,8 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let raw = ONE * 1004 / 1000;
     w.oracle.push(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
-    w.partner.confirm_subscription(&val(units, raw), &units);
+    w.partner
+        .confirm_subscription(&val(units, raw), &units, &crate::oid(&w.partner.env));
     let deferred0 = w.partner.deferred();
     // a day later the NAV falls 1%, below everything released
     let t = w.now() + DAY;
@@ -2483,7 +2496,8 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let raw = ONE * 1004 / 1000;
     w.oracle.push(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
-    w.partner.confirm_subscription(&val(units, raw), &units);
+    w.partner
+        .confirm_subscription(&val(units, raw), &units, &crate::oid(&w.partner.env));
     // a day later the NAV falls 1%: the value is capped at units x raw
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
@@ -2528,8 +2542,11 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
     w.vault.deposit(&(50_000 * USDC), &bob, &bob, &bob);
     w.engine.allocate(&w.partner.address, &(1_950_000 * USDC));
     w.partner.dispatch(&(1_950_000 * USDC));
-    w.partner
-        .confirm_subscription(&(1_950_000 * USDC), &(1_950_000 * 1_000_000));
+    w.partner.confirm_subscription(
+        &(1_950_000 * USDC),
+        &(1_950_000 * 1_000_000),
+        &crate::oid(&w.partner.env),
+    );
     let shares = w.vault.balance(&alice);
     w.vault.request_redeem(&shares, &alice);
     // two weekly +0.4% steps while she waits, each fully released
@@ -2615,7 +2632,8 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     let raw = ONE * 1004 / 1000;
     w.oracle.push(&w.reporter, &fshare(), &raw, &t);
     let units = 2_000_000 * USDC * 1_000_000 / raw;
-    w.partner.confirm_subscription(&val(units, raw), &units);
+    w.partner
+        .confirm_subscription(&val(units, raw), &units, &crate::oid(&w.partner.env));
     // a day later the NAV is revised to +0.2%: lower, but above the
     // released price, so not a fall
     let t = w.now() + DAY;

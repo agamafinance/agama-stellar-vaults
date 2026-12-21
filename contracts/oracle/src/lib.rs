@@ -220,6 +220,8 @@ enum DataKey {
     Unlock(Asset),
     /// Ledger time the feed's target last dropped.
     LastFall(Asset),
+    /// Drops of the target (and owner restores) so far: `fall_count`.
+    Falls(Asset),
     /// The feed's [`Guard`] (defaults when unset).
     Guard(Asset),
     /// A reporter's rise waiting for the confirmer: (price, source timestamp).
@@ -449,6 +451,18 @@ fn within_bound(price: i128, anchor: i128, bps: u32) -> bool {
     }
 }
 
+/// Dates a drop of the target and counts it (`last_fall`, `fall_count`).
+fn record_fall(e: &Env, asset: &Asset, now: u64) {
+    let p = e.storage().persistent();
+    let last = DataKey::LastFall(asset.clone());
+    p.set(&last, &now);
+    p.extend_ttl(&last, TTL_THRESHOLD, TTL_EXTEND_TO);
+    let falls = DataKey::Falls(asset.clone());
+    let n: u64 = p.get(&falls).unwrap_or(0);
+    p.set(&falls, &(n + 1));
+    p.extend_ttl(&falls, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
 fn unlock_state(e: &Env, asset: &Asset) -> Option<Unlock> {
     e.storage()
         .persistent()
@@ -489,14 +503,7 @@ fn record_unlock(e: &Env, asset: &Asset, price: i128, secs: u64) {
             // released: a partial retracement also leaves less to release
             // than a subscription's deferral assumed (stateful fuzz F-E).
             if price < u.target {
-                e.storage()
-                    .persistent()
-                    .set(&DataKey::LastFall(asset.clone()), &now);
-                e.storage().persistent().extend_ttl(
-                    &DataKey::LastFall(asset.clone()),
-                    TTL_THRESHOLD,
-                    TTL_EXTEND_TO,
-                );
+                record_fall(e, asset, now);
             }
             if price < cur {
                 // a fall below what is released applies at once
@@ -1012,6 +1019,10 @@ impl AgamaOracle {
             panic_with_error!(e, OracleError::NotHalted);
         }
         write(e, &asset, price, timestamp, true);
+        // Counted as a fall whatever its direction: the restored price
+        // replaces the release a subscription's deferral was measured
+        // against, so that deferral must not survive into the next rise.
+        record_fall(e, &asset, e.ledger().timestamp());
         let secs = feed(e, &asset).unlock_secs;
         set_unlock_state(
             e,
@@ -1117,6 +1128,13 @@ impl UnlockedPrice for AgamaOracle {
         e.storage()
             .persistent()
             .get(&DataKey::LastFall(asset))
+            .unwrap_or(0)
+    }
+
+    fn fall_count(e: Env, asset: Asset) -> u64 {
+        e.storage()
+            .persistent()
+            .get(&DataKey::Falls(asset))
             .unwrap_or(0)
     }
 

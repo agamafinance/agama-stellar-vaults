@@ -155,7 +155,8 @@ fn deposit_allocate_earn_queue_and_exit() {
 
     // 3. Operator bridges to the partner and books the fund share units.
     s.partner.dispatch(&(900 * USDC));
-    s.partner.confirm_subscription(&(900 * USDC), &(900 * TK));
+    s.partner
+        .confirm_subscription(&(900 * USDC), &(900 * TK), &crate::oid(&s.partner.env));
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
     // 4. A week passes: fund share +0.3%.
@@ -201,7 +202,8 @@ fn stale_credit_price_freezes_the_vault_until_refreshed() {
     s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
     s.engine.allocate(&s.partner.address, &(50 * USDC));
     s.partner.dispatch(&(50 * USDC));
-    s.partner.confirm_subscription(&(50 * USDC), &(50 * TK));
+    s.partner
+        .confirm_subscription(&(50 * USDC), &(50 * TK), &crate::oid(&s.partner.env));
 
     s.at(100 * DAY + 15 * DAY);
     let bob = s.user(10 * USDC);
@@ -225,7 +227,8 @@ fn credit_write_down_hits_every_holder_pro_rata() {
     s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
     s.engine.allocate(&s.partner.address, &(50 * USDC));
     s.partner.dispatch(&(50 * USDC));
-    s.partner.confirm_subscription(&(50 * USDC), &(50 * TK));
+    s.partner
+        .confirm_subscription(&(50 * USDC), &(50 * TK), &crate::oid(&s.partner.env));
 
     s.at(101 * DAY);
     s.oracle.force_price(&fshare(), &(ONE / 2), &(101 * DAY));
@@ -294,7 +297,7 @@ fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
     s.engine.allocate(&s.partner.address, &(1_900 * USDC));
     s.partner.dispatch(&(1_900 * USDC));
     s.partner
-        .confirm_subscription(&(1_900 * USDC), &(1_900 * TK));
+        .confirm_subscription(&(1_900 * USDC), &(1_900 * TK), &crate::oid(&s.partner.env));
     s.at(100 * DAY + 600);
     s.oracle
         .push(&s.reporter, &fshare(), &(ONE * 8 / 10), &(100 * DAY + 600));
@@ -336,8 +339,11 @@ fn fully_invested<'a>(unlock: u64) -> System<'a> {
     s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
     s.engine.allocate(&s.partner.address, &(1_000_000 * USDC));
     s.partner.dispatch(&(1_000_000 * USDC));
-    s.partner
-        .confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * TK));
+    s.partner.confirm_subscription(
+        &(1_000_000 * USDC),
+        &(1_000_000 * TK),
+        &crate::oid(&s.partner.env),
+    );
     s
 }
 
@@ -488,7 +494,8 @@ fn a_fall_after_a_subscription_reaches_the_value_at_once() {
     rise_at(&s, 4, T_PUSH);
     s.at(T_PUSH + 60);
     let units = 1_000_000 * TK * 1000 / 1004;
-    s.partner.confirm_subscription(&(1_000_000 * USDC), &units);
+    s.partner
+        .confirm_subscription(&(1_000_000 * USDC), &units, &crate::oid(&s.partner.env));
     s.at(T_PUSH + DAY);
     s.oracle.push(&s.reporter, &fshare(), &ONE, &(T_PUSH + DAY));
     let fair = s.partner.units() * USDC / TK; // units × 1.000
@@ -507,7 +514,8 @@ fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     rise_at(&s, 4, T_PUSH);
     s.at(T_PUSH + 60);
     let units = 2_000_000 * TK * 1000 / 1004;
-    s.partner.confirm_subscription(&(2_000_000 * USDC), &units);
+    s.partner
+        .confirm_subscription(&(2_000_000 * USDC), &units, &crate::oid(&s.partner.env));
     s.at(T_PUSH + DAY);
     s.oracle
         .push(&s.reporter, &fshare(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
@@ -539,7 +547,8 @@ fn an_unconfirmed_fall_is_paid_by_exits_not_by_deposits() {
     s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
     s.engine.allocate(&s.partner.address, &(900 * USDC));
     s.partner.dispatch(&(900 * USDC));
-    s.partner.confirm_subscription(&(900 * USDC), &(900 * TK));
+    s.partner
+        .confirm_subscription(&(900 * USDC), &(900 * TK), &crate::oid(&s.partner.env));
 
     // the reporter pushes -1%: exits see it at once
     s.at(100 * DAY + 600);

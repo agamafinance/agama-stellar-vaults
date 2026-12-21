@@ -143,7 +143,7 @@ fn full_cycle_keeps_value_continuous() {
     assert_eq!(s.a.in_transit(), 100 * USDC);
     assert_eq!(s.a.total_value(), 100 * USDC);
 
-    s.a.confirm_subscription(&(100 * USDC), &(100 * TK));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK), &crate::oid(&s.a.env));
     assert_eq!(s.a.in_transit(), 0);
     assert_eq!(s.a.units(), 100 * TK);
     assert_eq!(s.a.total_value(), 100 * USDC);
@@ -166,11 +166,35 @@ fn full_cycle_keeps_value_continuous() {
 }
 
 #[test]
+fn an_order_is_booked_once() {
+    let s = setup();
+    s.fund(200 * USDC);
+    s.a.dispatch(&(200 * USDC));
+    let order = crate::oid(&s.e);
+    assert!(!s.a.order_booked(&order));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK), &order);
+    assert!(s.a.order_booked(&order));
+    // a retry after a crash, with in-transit USDC left to cover it: refused
+    assert_eq!(
+        s.a.try_confirm_subscription(&(100 * USDC), &(100 * TK), &order)
+            .err()
+            .unwrap()
+            .unwrap(),
+        crate::AdapterError::OrderBooked.into()
+    );
+    assert_eq!(s.a.units(), 100 * TK);
+    assert_eq!(s.a.in_transit(), 100 * USDC);
+    // another order books normally
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK), &crate::oid(&s.e));
+    assert_eq!(s.a.units(), 200 * TK);
+}
+
+#[test]
 fn stale_or_missing_price_stops_valuation() {
     let s = setup();
     s.fund(10 * USDC);
     s.a.dispatch(&(10 * USDC));
-    s.a.confirm_subscription(&(10 * USDC), &(10 * TK));
+    s.a.confirm_subscription(&(10 * USDC), &(10 * TK), &crate::oid(&s.a.env));
     s.e.ledger().set_timestamp(100 * DAY + 14 * DAY + 1);
     assert!(s.a.try_total_value().is_err());
     // fresh price restores it
@@ -189,10 +213,10 @@ fn fills_must_match_the_oracle_price() {
     // 100 USDC for 95 units at price 1.0 = 5% off, above 1%
     assert!(s
         .a
-        .try_confirm_subscription(&(100 * USDC), &(95 * TK))
+        .try_confirm_subscription(&(100 * USDC), &(95 * TK), &crate::oid(&s.a.env))
         .is_err());
-    s.a.confirm_subscription(&(100 * USDC), &(99_500_000)); // 0.5% off
-                                                            // redemption paying far below fair value is refused
+    s.a.confirm_subscription(&(100 * USDC), &(99_500_000), &crate::oid(&s.a.env)); // 0.5% off
+                                                                                   // redemption paying far below fair value is refused
     s.mint.mint(&s.operator, &(100 * USDC));
     assert!(s.a.try_settle_redemption(&(50 * TK), &(40 * USDC)).is_err());
 }
@@ -205,13 +229,13 @@ fn buckets_cannot_go_negative() {
     s.a.dispatch(&(10 * USDC));
     assert!(s
         .a
-        .try_confirm_subscription(&(11 * USDC), &(11 * TK))
+        .try_confirm_subscription(&(11 * USDC), &(11 * TK), &crate::oid(&s.a.env))
         .is_err());
     assert!(s.a.try_cancel_transit(&(11 * USDC)).is_err());
     s.a.cancel_transit(&(4 * USDC));
     assert_eq!(s.a.available(), 4 * USDC);
     assert_eq!(s.a.total_value(), 10 * USDC);
-    s.a.confirm_subscription(&(6 * USDC), &(6 * TK));
+    s.a.confirm_subscription(&(6 * USDC), &(6 * TK), &crate::oid(&s.a.env));
     assert!(s.a.try_settle_redemption(&(7 * TK), &(7 * USDC)).is_err());
     assert!(s.a.try_withdraw(&(5 * USDC), &s.engine).is_err());
 }
@@ -221,7 +245,7 @@ fn write_down_flows_into_value() {
     let s = setup();
     s.fund(100 * USDC);
     s.a.dispatch(&(100 * USDC));
-    s.a.confirm_subscription(&(100 * USDC), &(100 * TK));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK), &crate::oid(&s.a.env));
     // a default marks the fund down 20%: beyond the 5% feed bound, the
     // oracle owner forces it
     s.e.ledger().set_timestamp(101 * DAY);
@@ -382,7 +406,7 @@ fn bridged_dispatch_burns_to_the_configured_account() {
 
     // Circle kept nothing: 600 arrived and bought 600 TK. The operator books
     // the in-transit amount; the fee held back returns as value.
-    s.a.confirm_subscription(&(600 * USDC - fee), &(600 * TK));
+    s.a.confirm_subscription(&(600 * USDC - fee), &(600 * TK), &crate::oid(&s.a.env));
     assert_eq!(s.a.in_transit(), 0);
     assert_eq!(s.a.total_value(), 1_000 * USDC);
     s.mint.mint(&s.operator, &(600 * USDC));
@@ -635,7 +659,7 @@ fn ok(e: &Env) -> Bytes {
 fn with_units(s: &S) -> MockTransmitterClient<'static> {
     s.fund(100 * USDC);
     s.a.dispatch(&(100 * USDC));
-    s.a.confirm_subscription(&(100 * USDC), &(100 * TK));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK), &crate::oid(&s.a.env));
     let id = s.e.register(MockTransmitter, (s.usdc.address.clone(),));
     s.mint.mint(&id, &(1_000 * USDC));
     s.a.set_transmitter(&Some(id.clone()));
@@ -844,7 +868,7 @@ fn the_valuation_unlocks_a_rise_fills_use_the_raw_price() {
     s.oracle.set_unlock_secs(&feed(), &WEEK);
     s.fund(100 * USDC);
     s.a.dispatch(&(100 * USDC));
-    s.a.confirm_subscription(&(100 * USDC), &(100 * TK));
+    s.a.confirm_subscription(&(100 * USDC), &(100 * TK), &crate::oid(&s.a.env));
     // the weekly NAV step, +0.1%: not in the value at once
     s.price(PRICE_ONE * 1001 / 1000, 101 * DAY);
     assert_eq!(s.a.total_value(), 100 * USDC);
@@ -873,7 +897,11 @@ fn the_valuation_unlocks_a_rise_fills_use_the_raw_price() {
 fn big(s: &S) {
     s.fund(1_000_000 * USDC);
     s.a.dispatch(&(1_000_000 * USDC));
-    s.a.confirm_subscription(&(1_000_000 * USDC), &(1_000_000 * TK));
+    s.a.confirm_subscription(
+        &(1_000_000 * USDC),
+        &(1_000_000 * TK),
+        &crate::oid(&s.a.env),
+    );
     s.mint.mint(&s.operator, &(2_000_000 * USDC));
 }
 
@@ -891,7 +919,10 @@ fn cycle_until_refused(s: &S) -> i128 {
         s.a.dispatch(&usdc);
         // 1% fewer units than the USDC buys
         let short = 98_020 * TK;
-        match s.a.try_confirm_subscription(&usdc, &short) {
+        match s
+            .a
+            .try_confirm_subscription(&usdc, &short, &crate::oid(&s.a.env))
+        {
             Ok(_) => {}
             Err(err) => {
                 assert_eq!(err, Ok(crate::AdapterError::LossBudgetExceeded.into()));
@@ -960,7 +991,7 @@ fn gains_count_against_the_budget() {
     let s = setup();
     s.fund(1_000 * USDC);
     s.a.dispatch(&(1_000 * USDC));
-    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK), &crate::oid(&s.a.env));
     s.mint.mint(&s.operator, &(1_000 * USDC));
     // a redemption 0.5 USDC above fair: charged like a loss
     s.a.settle_redemption(&(100 * TK), &(100 * USDC + USDC / 2));
@@ -986,7 +1017,7 @@ fn an_operator_cannot_mint_value_with_generous_fills() {
         s.fund(100_000 * USDC);
         s.a.dispatch(&(100_000 * USDC));
         if s.a
-            .try_confirm_subscription(&(100_000 * USDC), &(100_990 * TK))
+            .try_confirm_subscription(&(100_000 * USDC), &(100_990 * TK), &crate::oid(&s.a.env))
             .is_ok()
         {
             booked += 1;
@@ -1005,7 +1036,7 @@ fn owner_writes_off_units_the_safe_does_not_hold() {
     let s = setup();
     s.fund(1_000 * USDC);
     s.a.dispatch(&(1_000 * USDC));
-    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK), &crate::oid(&s.a.env));
     assert!(
         s.a.try_write_off_units(&(10 * TK)).is_err(),
         "vault not paused"
@@ -1026,7 +1057,7 @@ fn only_owner_writes_off_units() {
     let s = setup();
     s.fund(1_000 * USDC);
     s.a.dispatch(&(1_000 * USDC));
-    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK), &crate::oid(&s.a.env));
     s.vault.set_paused(&true);
     s.e.set_auths(&[]);
     s.a.write_off_units(&(10 * TK));
@@ -1149,7 +1180,7 @@ fn a_fill_during_an_unlock_does_not_move_the_value() {
     s.oracle.set_unlock_secs(&feed(), &WEEK);
     s.fund(1_000 * USDC);
     s.a.dispatch(&(1_000 * USDC));
-    s.a.confirm_subscription(&(500 * USDC), &(500 * TK));
+    s.a.confirm_subscription(&(500 * USDC), &(500 * TK), &crate::oid(&s.a.env));
     s.price(PRICE_ONE * 1004 / 1000, 101 * DAY); // +0.4%
     s.e.ledger().set_timestamp(101 * DAY + 60);
     s.mint.mint(&s.operator, &(1_000 * USDC));
@@ -1159,7 +1190,7 @@ fn a_fill_during_an_unlock_does_not_move_the_value() {
     assert!((s.a.total_value() - v0).abs() <= 1);
     // subscribe again at the raw price
     let v1 = s.a.total_value();
-    s.a.confirm_subscription(&(251 * USDC), &(250 * TK));
+    s.a.confirm_subscription(&(251 * USDC), &(250 * TK), &crate::oid(&s.a.env));
     assert!((s.a.total_value() - v1).abs() <= 2 * USDC / 1000 + 1);
     // the difference is released on the oracle's schedule
     s.e.ledger().set_timestamp(101 * DAY + WEEK);
@@ -1173,7 +1204,7 @@ fn a_carried_loss_is_judged_on_its_own_base() {
     let s = setup();
     s.fund(1_000 * USDC);
     s.a.dispatch(&(1_000 * USDC));
-    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK));
+    s.a.confirm_subscription(&(1_000 * USDC), &(1_000 * TK), &crate::oid(&s.a.env));
     s.mint.mint(&s.operator, &(1_000 * USDC));
     let paid = 900 * USDC - 8 * USDC / 10;
     s.a.settle_redemption(&(900 * TK), &paid);
@@ -1205,13 +1236,13 @@ fn a_zero_loss_budget_refuses_even_a_fill_at_nav() {
     s.a.set_loss_budget(&0);
     for units in [at_nav, after_swap] {
         assert_eq!(
-            s.a.try_confirm_subscription(&(50_000 * USDC), &units),
+            s.a.try_confirm_subscription(&(50_000 * USDC), &units, &crate::oid(&s.a.env)),
             Err(Ok(crate::AdapterError::LossBudgetExceeded.into()))
         );
     }
 
     s.a.set_loss_budget(&crate::DEFAULT_LOSS_BUDGET_BPS);
-    s.a.confirm_subscription(&(50_000 * USDC), &at_nav);
-    s.a.confirm_subscription(&(50_000 * USDC), &after_swap);
+    s.a.confirm_subscription(&(50_000 * USDC), &at_nav, &crate::oid(&s.a.env));
+    s.a.confirm_subscription(&(50_000 * USDC), &after_swap, &crate::oid(&s.a.env));
     assert_eq!(s.a.in_transit(), 0);
 }

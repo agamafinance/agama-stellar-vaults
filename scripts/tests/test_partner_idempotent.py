@@ -19,13 +19,17 @@ def fill_log(bid, ask, assets, shares, tx="0xt"):
     return {"topics": [pc.ORDER_FILLED], "data": "0x" + "".join(words), "transactionHash": tx}
 
 
-def cycle(events=None, events_error=None):
-    """A Cycle with the Stellar calls recorded and the adapter's events given."""
+def cycle(events=None, events_error=None, booked=False):
+    """A Cycle with the Stellar calls recorded and the adapter's events given. `booked`: the adapter's
+    `order_booked` view."""
     c = object.__new__(pc.Cycle)
-    c.sent, c.saves = [], 0
+    c.sent, c.args, c.saves = [], [], 0
 
     def stellar(fn, *args, send=True):
+        if fn == "order_booked":
+            return "true" if booked else "false"
         c.sent.append((fn, send))
+        c.args.append(args)
         return ""
 
     def adapter_events(kind, start):
@@ -80,6 +84,15 @@ class Subscription(unittest.TestCase):
         self.assertEqual(o["confirmFrom"], 1234)
         self.assertTrue(o["confirmed"])
         self.assertGreaterEqual(c.saves, 1)
+        # the order hash is the adapter's replay key
+        self.assertEqual(c.args[-1][-2:], ("--order", HASH.removeprefix("0x")))
+
+    def test_booked_order_is_not_sent_again(self):
+        c, o = cycle(booked=True), self.order()
+        with mock.patch.object(pc, "log"):
+            c.book_subscription(o)
+        self.assertEqual(c.sent, [])
+        self.assertTrue(o["confirmed"])
 
     def test_landed_unrecorded_is_not_sent_again(self):
         o = self.order(confirmFrom=1000)

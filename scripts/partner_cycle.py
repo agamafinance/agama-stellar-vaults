@@ -22,7 +22,7 @@ the mainnet pool).
 
 Subscription (adapter `in_transit` > 0, the CCTP USDC has landed):
   swap USDC -> AUSD, funded BID at NAV (price 10000), fresh NAV, SETTLING,
-  `matchOrders(bid, none)`, PRE_WINDOW, `confirm_subscription --usdc --units`
+  `matchOrders(bid, none)`, PRE_WINDOW, `confirm_subscription --usdc --units --order`
   with the shares read from `OrderFilled`.
 
 Redemption (the vault queue needs more USDC than the adapter holds idle):
@@ -595,18 +595,25 @@ class Cycle:
     def book_subscription(self, o):
         """confirm_subscription, sent at most once: the ledger before sending is saved first (`confirmFrom`)."""
         if not o["confirmed"] and o.get("confirmFrom") is not None:
-            # sent before and not recorded (the CLI gave up, the machine was killed): the contract has no replay
-            # key, so a second confirm_subscription would book the units twice. The adapter's events decide.
+            # sent before and not recorded (the CLI gave up, the machine was killed). The adapter refuses an order
+            # twice (`order_booked`, below); the events also tell, for an adapter deployed before that key.
             if self.landed("subscription_confirmed", o["confirmFrom"],
                            lambda v: int(v["usdc"]) == o["usdc7"] and int(v["units"]) == o["shares"]):
                 o["confirmed"] = True
                 self.save()
                 log("INFO", f"partner: confirm_subscription of {o['hash'][:10]} had landed; recorded")
+        order = o["hash"].removeprefix("0x")
+        if not o["confirmed"] and str(self.stellar("order_booked", "--order", order, send=False)).strip() == "true":
+            # the adapter keys bookings by order hash and refuses one twice (#6018): it is booked
+            o["confirmed"] = True
+            self.save()
+            log("INFO", f"partner: order {o['hash'][:10]} already booked on Stellar; recorded")
         if not o["confirmed"]:
-            self.stellar("confirm_subscription", "--usdc", o["usdc7"], "--units", o["shares"], send=False)
+            args = ("--usdc", o["usdc7"], "--units", o["shares"], "--order", order)
+            self.stellar("confirm_subscription", *args, send=False)
             o["confirmFrom"] = self.ledger()
             self.save()
-            self.stellar("confirm_subscription", "--usdc", o["usdc7"], "--units", o["shares"])
+            self.stellar("confirm_subscription", *args)
             o["confirmed"] = True
             log("INFO", f"partner: booked {o['shares'] / 1e6:,.6f} units for {o['usdc7'] / 1e7:,.7f} USDC")
 
