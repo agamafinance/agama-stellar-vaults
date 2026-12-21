@@ -24,8 +24,8 @@ and the fork tests check it.
 | USDC | `approve` | spender = the swap router or CCTP's TokenMessengerV2, **amount ≤ `approveMax`** |
 | AUSD | `approve` | spender = the swap router or the fund's matching engine, amount ≤ `approveMax` |
 | fund shares | `approve` | spender = the matching engine, amount ≤ `approveMax` |
-| SwapRouter02 | `exactInputSingle` | USDC ↔ AUSD only, fee tier fixed, recipient = the Safe, `amountIn` within the daily swap allowance, **`amountOutMinimum` ≥ `amountIn` − 10 bps** (custom condition) |
-| matching engine | `postOrder`, `cancelOrder` | instrument = the fund, tranche 0, **price = NAV (10000 bps)**, payer = receiver = the Safe, no ERC-3009 funding; a posted `amount` draws on the daily order allowance |
+| SwapRouter02 | `exactInputSingle` | USDC → AUSD or AUSD → USDC only, fee tier fixed, recipient = the Safe, `amountIn` within that direction's daily allowance (`swapIn`, `swapOut`), **`amountOutMinimum` ≥ `amountIn` − 10 bps** (custom condition) |
+| matching engine | `postOrder`, `cancelOrder` | instrument = the fund, tranche 0, **price = NAV (10000 bps)**, payer = receiver = the Safe, no ERC-3009 funding; a posted `amount` draws on its side's daily allowance (`bid`, `ask`); cancelling draws on none |
 | TokenMessengerV2 | `depositForBurn` | domain = Stellar (27), `mintRecipient` = `destinationCaller` = **the Agama adapter**, token = USDC, `amount` within the daily burn allowance, **`maxFee` ≤ 3 bps of `amount`** (custom condition) |
 
 Everything else is refused by Roles before it reaches the Safe: transfers, approvals to anyone else, any other
@@ -44,7 +44,15 @@ minimum amounts are free can be made to sell at any price, so every economic par
 order price, CCTP fee, daily volumes, approval amounts (the spenders are upgradeable: a standing unlimited approval
 would turn an upgrade gone wrong into a loss of the whole balance).
 
-Testnet values: 10 bps per swap, 3 bps CCTP fee, 10,000 a day of swaps, burns and orders, approvals up to 10,000.
+**One allowance per direction.** Money going into the fund (USDC → AUSD swaps, bids) and money coming out of it
+(asks, AUSD → USDC swaps, burns to Stellar) draw on separate daily allowances. Before 2026-12-21 they shared one: a
+day of subscriptions used it up, and a 50 USDC exit waited about 11 hours for the refill although the partner would
+have filled it. With separate allowances a subscription can never hold an exit back. It is not a reserve: no money is
+set aside, only counted apart. The bot can do nothing it could not do before; what doubles is the most it can swap
+in a day (each direction has its own cap), so its worst case is about twice the old one (below).
+
+Testnet values: 10 bps per swap, 3 bps CCTP fee, 10,000 a day in each direction (swaps in and out, bids, asks) and
+of burns, approvals up to 10,000.
 To change them, the owners re-apply the policy: [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol), one
 Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17).
 
@@ -52,12 +60,12 @@ Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17).
 
 | Key | Can | Cannot |
 |---|---|---|
-| bot | swap USDC ↔ AUSD at ≥ 1:1 − 10 bps, post orders at NAV for the Safe, burn USDC to the Agama adapter on Stellar, up to 10,000 a day each | move anything anywhere else, change the policy, approve anyone else or above the cap |
+| bot | swap USDC ↔ AUSD at ≥ 1:1 − 10 bps, post orders at NAV for the Safe, burn USDC to the Agama adapter on Stellar, up to 10,000 a day per allowance (swaps and orders: one per direction) | move anything anywhere else, change the policy, approve anyone else or above the cap |
 | one Safe owner | nothing alone (threshold 2) | |
 | two Safe owners | everything (that is the multisig) | |
 
-The bot's worst case is a bounded cost (10 bps per swap within the daily allowance, about 10 USDC a day on
-testnet), never theft. Selling every share or burning USDC nobody books is a nuisance the daily allowances bound and
+The bot's worst case is a bounded cost (10 bps per swap within the daily allowances, at most 20,000 swapped a day
+on testnet, 10,000 each way: about 20 USDC a day), never theft. Selling every share or burning USDC nobody books is a nuisance the daily allowances bound and
 the Stellar-side reconciliation catches. The owners can
 remove the bot (`assignRoles`), lower the allowances or disable the module at any time.
 
