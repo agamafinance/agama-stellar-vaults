@@ -955,9 +955,6 @@ class Keeper:
             if pending <= 0:
                 del asks[h]  # cancelled unfilled: the shares are back in the Safe
                 continue
-            if a.pop("boot", False) and status == ST_FILLED:
-                boot.append((h, a))
-                continue
             if status in (ST_FILLED, ST_CANCELLED):
                 hit = next((r for r in receipts if r["units"] in (a["units"], pending)
                             and r["time"] >= a["posted"]), None)
@@ -967,6 +964,9 @@ class Keeper:
                     self.log("INFO", f"reconcile: ask {h[:10]} of {a['units'] / 10 ** self.share_dec:,.6f} units "
                                      f"received on Stellar")
                     continue
+            if a.pop("boot", False) and status == ST_FILLED:
+                boot.append((h, a))
+                continue
             if now > a["expiry"] + IN_FLIGHT_MAX:
                 self.alert("recon.flight", f"reconcile: ask {h[:10]} of {pending / 10 ** self.share_dec:,.6f} units "
                                            f"(status {status}) is still in flight {(now - a['expiry']) // 3600} h "
