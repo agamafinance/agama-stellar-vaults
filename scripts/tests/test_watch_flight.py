@@ -200,17 +200,28 @@ class InFlight(unittest.TestCase):
         self.assertIn("recon.flight", k.codes)
         self.assertEqual(k.s["recon"], 0)  # still counted: the gap is in flight, reported, not frozen on
 
-    def test_first_scan_drops_old_filled_asks(self):
-        # filled long ago (receipt older than the RPC's event window): history; a recent one still counts
-        self.chain.logs = [posted(1, kp.ORDER_ASK, 100_000_000, expiry=1_000),
-                           posted(2, kp.ORDER_ASK, 50_000_000, expiry=int(kp.time.time()))]
+    def test_first_scan_keeps_only_what_the_gap_explains(self):
+        # three asks found filled by the first scan, receipts out of view; the Safe is short of exactly the newest
+        self.chain.logs = [posted(1, kp.ORDER_ASK, 100_000_000), posted(2, kp.ORDER_ASK, 50_000_000),
+                           posted(3, kp.ORDER_ASK, 70_000_000)]
         self.chain.orders[1] = (500, kp.ST_FILLED, 0)
-        self.chain.orders[2] = (600, kp.ST_FILLED, 0)
+        self.chain.orders[2] = (700, kp.ST_FILLED, 0)
+        self.chain.orders[3] = (600, kp.ST_FILLED, 0)
         k = self.k(950_000_000)
         k.reconcile()
         self.assertEqual(list(k.s["asks"]), ["0x" + W(2)])
         self.assertEqual((k.s["recon"], k.s["recon_small"]), (0, 0))
+        self.assertNotIn("boot", k.s["asks"]["0x" + W(2)])
+        # later passes count it normally until its receipt
+        k.reconcile()
+        self.assertEqual(list(k.s["asks"]), ["0x" + W(2)])
 
+    def test_first_scan_with_no_gap_is_all_history(self):
+        self.chain.logs = [posted(1, kp.ORDER_ASK, 100_000_000)]
+        self.chain.orders[1] = (500, kp.ST_FILLED, 0)
+        k = self.k(1_000_000_000)
+        k.reconcile()
+        self.assertEqual(k.s["asks"], {})
 
 class Majority(unittest.TestCase):
     def k(self, answers, watch=True):
