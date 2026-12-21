@@ -37,8 +37,11 @@ way picks up at the step it reached instead of paying twice. On mainnet the
 window, the matching and the NAV belong to the partner: this script refuses to
 run there.
 """
-import argparse, base64, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, hashlib, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
 from decimal import Decimal, ROUND_CEILING
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import activity  # noqa: E402  (Soroban RPC getEvents and ScVal decoding)
 
 NAV_PRICE = 10_000
 ZERO = "0x" + "00" * 20
@@ -52,6 +55,14 @@ BID, ASK = 0, 1
 
 def log(level, msg):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level:5} {msg}", flush=True)
+
+
+class Coded(RuntimeError):
+    """A failure with its own alert code (scripts/alert.py) instead of the leg's."""
+
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
 
 
 # Zodiac Roles v2 Status
@@ -100,6 +111,7 @@ USDC_ETH = {"testnet": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
 # weekly window when the partner does (mainnet).
 ORDER_TTL = {True: 3600, False: 8 * 86_400}
 LOG_CHUNK = 5_000  # blocks per eth_getLogs request (public RPCs cap the range)
+SOROBAN_RPC = activity.RPC  # Soroban RPC per network: the adapter's events say what already landed
 
 
 def get(url):
@@ -144,6 +156,19 @@ def filled(tx, engine, order_hash, side):
             if "0x" + w[side] == order_hash.lower():
                 return int(w[2], 16), int(w[3], 16)
     raise RuntimeError(f"no OrderFilled for {order_hash[:10]} in {tx['transactionHash']}")
+
+
+def fill_sum(logs, order_hash, side):
+    """(assets, shares, last tx) over every OrderFilled log naming `order_hash` on `side`; tx None if none."""
+    assets = shares = 0
+    tx = None
+    for lg in logs:
+        if lg["topics"][0] != ORDER_FILLED:
+            continue
+        w = [lg["data"][2 + 64 * i: 2 + 64 * (i + 1)] for i in range(5)]
+        if "0x" + w[side] == order_hash.lower():
+            assets, shares, tx = assets + int(w[2], 16), shares + int(w[3], 16), lg["transactionHash"]
+    return assets, shares, tx
 
 
 class Cycle:
@@ -310,6 +335,28 @@ class Cycle:
     def stellar(self, fn, *args, send=True):
         return self.soroban(self.adapter, fn, *args, send=send)
 
+    def ledger(self):
+        return int(activity.rpc(SOROBAN_RPC[self.net], "getLatestLedger", {})["sequence"])
+
+    def adapter_events(self, kind, start):
+        """Fields of the adapter's `kind` events from ledger `start` on (None: the oldest the RPC keeps)."""
+        url = SOROBAN_RPC[self.net]
+        if start is None:
+            start = int(activity.rpc(url, "getHealth", {})["oldestLedger"])
+        raw, _, _ = activity.fetch(url, self.adapter, int(start))
+        return event_fields(raw, kind)
+
+    def landed(self, kind, start, match):
+        """Whether an adapter event `kind` matching `match` was published since ledger `start`. An answer the RPC
+        cannot give (the ledger is past its retention, the RPC fails) stops the leg with its own alert: nothing is
+        sent twice on a guess."""
+        try:
+            return any(match(v) for v in self.adapter_events(kind, start))
+        except Exception as e:  # noqa: BLE001 - any failure here is "unknown", never "not sent"
+            raise Coded("partner.booking", f"cannot tell whether {kind} already landed (from ledger {start}): "
+                                           f"{str(e)[:160]}; check the adapter's events, then set the leg's "
+                                           "confirmed/received flag by hand") from e
+
     def window(self, target):
         if int(self.call(self.p["matchingEngine"], "engineState()(uint8)")) != target:
             self.send(self.p["matchingEngine"], "setEngineState()")
@@ -371,20 +418,27 @@ class Cycle:
         return self.find_fill(side, o)
 
     def find_fill(self, side, o):
-        """OrderFilled for our order, searched from the block it was posted at."""
+        """Every OrderFilled for our order since the block it was posted at, summed: the engine can fill one order
+        in parts (matchOrders takes a fill amount of its own). The sum must be the whole order (AUSD for a bid,
+        shares for an ask), or the fill is not booked."""
         start = o.get("postBlock") or int(run("cast", "block-number", "--rpc-url", self.rpc)) - 60_000
         head = int(run("cast", "block-number", "--rpc-url", self.rpc))
+        logs = []
         for a in range(start, head + 1, LOG_CHUNK):
             b = min(a + LOG_CHUNK - 1, head)
-            logs = json.loads(run("cast", "logs", "--json", "--from-block", str(a), "--to-block", str(b),
-                                  "--address", self.p["matchingEngine"], ORDER_FILLED, "--rpc-url", self.rpc))
-            for lg in logs:
-                w = [lg["data"][2 + 64 * i: 2 + 64 * (i + 1)] for i in range(5)]
-                if "0x" + w[side] == o["hash"].lower():
-                    o["fillTx"] = lg["transactionHash"]
-                    self.save()
-                    return int(w[2], 16), int(w[3], 16)
-        raise RuntimeError(f"order {o['hash'][:10]} filled but no OrderFilled found since block {start}")
+            logs += json.loads(run("cast", "logs", "--json", "--from-block", str(a), "--to-block", str(b),
+                                   "--address", self.p["matchingEngine"], ORDER_FILLED, "--rpc-url", self.rpc))
+        assets, shares, tx = fill_sum(logs, o["hash"], side)
+        if tx is None:
+            raise RuntimeError(f"order {o['hash'][:10]} filled but no OrderFilled found since block {start}")
+        want = o["ausd"] if side == BID else o["units"]
+        got = assets if side == BID else shares
+        if got != want:
+            raise RuntimeError(f"order {o['hash'][:10]}: fills found since block {start} add up to {got}, the order is "
+                               f"{want}: check its fills on Etherscan and book it by hand")
+        o["fillTx"] = tx
+        self.save()
+        return assets, shares
 
     def match(self, side, o, signed):
         """Fresh NAV, SETTLING, primary match of our order, PRE_WINDOW. Returns (assets, shares)."""
@@ -414,6 +468,7 @@ class Cycle:
                 log("INFO", "partner: the matching window is not open for orders; next round")
                 return None, signed
             o["postBlock"] = int(run("cast", "block-number", "--rpc-url", self.rpc))
+            self.save()  # the hash and expiry it was posted with: a run killed mid-post finds the same order again
             self.send(token, "approve(address,uint256)", p["matchingEngine"], amount, via="treasury")
             self.send(p["matchingEngine"], f"postOrder({SIGNED_T},bool)", signed, "true", via="treasury")
             st = POSTED
@@ -512,8 +567,8 @@ class Cycle:
             return
         if o["ausd"] is None:
             o["ausd"] = self.swap(self.usdc, p["asset"], o["usdc"], o)
+            o["expiry"] = int(time.time()) + self.ttl  # saved with the AUSD: the order hash depends on it
             self.save()
-            o["expiry"] = int(time.time()) + self.ttl
             log("INFO", f"partner: swapped {o['usdc'] / 1e6:,.6f} USDC for {o['ausd'] / 1e6:,.6f} AUSD")
         status, signed = self.post(BID, o, p["asset"], o["ausd"])
         if status == FILLED and not o.get("shares") and o.get("fillTx"):
@@ -532,12 +587,27 @@ class Cycle:
         if status != FILLED or not o.get("shares"):
             raise RuntimeError(f"order {o['hash'][:10]} status {status}, shares unknown: book it by hand")
         if not o["confirmed"]:
+            self.book_subscription(o)
+        st.setdefault("done", []).append(st.pop("order"))
+        st["done"] = st["done"][-100:]
+
+    def book_subscription(self, o):
+        """confirm_subscription, sent at most once: the ledger before sending is saved first (`confirmFrom`)."""
+        if not o["confirmed"] and o.get("confirmFrom") is not None:
+            # sent before and not recorded (the CLI gave up, the machine was killed): the contract has no replay
+            # key, so a second confirm_subscription would book the units twice. The adapter's events decide.
+            if self.landed("subscription_confirmed", o["confirmFrom"],
+                           lambda v: int(v["usdc"]) == o["usdc7"] and int(v["units"]) == o["shares"]):
+                o["confirmed"] = True
+                self.save()
+                log("INFO", f"partner: confirm_subscription of {o['hash'][:10]} had landed; recorded")
+        if not o["confirmed"]:
             self.stellar("confirm_subscription", "--usdc", o["usdc7"], "--units", o["shares"], send=False)
+            o["confirmFrom"] = self.ledger()
+            self.save()
             self.stellar("confirm_subscription", "--usdc", o["usdc7"], "--units", o["shares"])
             o["confirmed"] = True
             log("INFO", f"partner: booked {o['shares'] / 1e6:,.6f} units for {o['usdc7'] / 1e7:,.7f} USDC")
-        st.setdefault("done", []).append(st.pop("order"))
-        st["done"] = st["done"][-100:]
 
     # ------------------------------------------------------------ redemption
 
@@ -658,15 +728,45 @@ class Cycle:
             if m is None:
                 log("INFO", f"partner: burn {r['burnTx'][:10]} waiting for Circle's attestation; next run")
                 return
-            args = ("--units", r["units"], "--message", m["message"][2:], "--attestation", m["attestation"][2:])
-            self.stellar("receive_redemption", *args, send=False)
-            self.stellar("receive_redemption", *args)
+            self.receive(r, m)
             r["received"] = True
             self.save()
             log("INFO", f"partner: redemption received, {r['units'] / 1e6:,.6f} units for "
                         f"{r['usdc'] / 1e6:,.6f} USDC burned")
         st.setdefault("done", []).append(st.pop("redeem"))
         st["done"] = st["done"][-100:]
+
+    def receive(self, r, m):
+        """receive_redemption, sent at most once: CCTP refuses a used nonce, but a send that landed unrecorded
+        would otherwise fail every round; the adapter's RedemptionReceived (by message hash) decides."""
+        args = ("--units", r["units"], "--message", m["message"][2:], "--attestation", m["attestation"][2:])
+        digest = hashlib.sha256(bytes.fromhex(m["message"][2:])).hexdigest()
+        mine = lambda v: str(v["message_hash"]).lower() == digest  # noqa: E731
+        if r.get("receiveFrom") is not None and self.landed("redemption_received", r["receiveFrom"], mine):
+            log("INFO", f"partner: receive_redemption of burn {r['burnTx'][:10]} had landed; recorded")
+        else:
+            try:
+                self.stellar("receive_redemption", *args, send=False)
+            except RuntimeError:
+                # a state from before the marker, or CCTP's nonce already used: received if the adapter
+                # published it (anything else is a real refusal)
+                if r.get("receiveFrom") is not None or not self.landed("redemption_received", None, mine):
+                    raise
+                log("INFO", f"partner: burn {r['burnTx'][:10]} was already received on Stellar; recorded")
+            else:
+                r["receiveFrom"] = self.ledger()
+                self.save()
+                self.stellar("receive_redemption", *args)
+
+
+def event_fields(raw, kind):
+    """Raw Soroban events -> {field: value} of those whose first topic is `kind` (a #[contractevent] name)."""
+    if not raw:
+        return []
+    vals = activity.decode([e["topic"][0] for e in raw] + [e["value"] for e in raw])
+    n = len(raw)
+    return [{kv["key"]["symbol"]: next(iter(kv["val"].values())) for kv in vals[n + i].get("map", [])}
+            for i in range(n) if vals[i].get("symbol") == kind]
 
 
 def write_state(path, st):
@@ -718,10 +818,16 @@ def main():
     for leg in legs:  # exits first: the queue is waiting on them
         try:
             leg(st)
-        except RuntimeError as e:
+        except Exception as e:  # noqa: BLE001 - an HTTP or decoding error must not skip the other leg
             failed = 1
-            code = "partner.allowance" if "allowance exceeded" in str(e) else f"partner.{leg.__name__}"
-            log("ALERT", f"[{code}] partner/{leg.__name__}: {e}")
+            if isinstance(e, Coded):
+                code = e.code
+            elif "allowance exceeded" in str(e):
+                code = "partner.allowance"
+            else:
+                code = f"partner.{leg.__name__}"
+            what = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {str(e)[:200]}"
+            log("ALERT", f"[{code}] partner/{leg.__name__}: {what}")
         finally:
             c.save()
     return failed
