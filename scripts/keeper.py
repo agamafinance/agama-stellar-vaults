@@ -100,7 +100,8 @@ SEL_POSTED_ORDERS = "1b27607f"  # postedOrders(bytes32) -> (poster, uint40 times
 ORDER_ASK = 1
 ST_NULL, ST_POSTED, ST_FILLED, ST_CANCELLED = 0, 1, 2, 3  # the engine's OrderStatus
 ASK_LOOKBACK_BLOCKS = 80_000  # first scan: ~11 days of blocks, longer than any order's life (8 days on mainnet)
-LOG_CHUNK = 5_000  # blocks per eth_getLogs request (public RPCs cap the range)
+LOG_CHUNK = 1_000  # blocks per eth_getLogs request when catching up: public RPCs cap it (tenderly, thirdweb: 1,000)
+LOG_CHUNK_LIVE = 50  # once caught up (25 blocks a 5-min round): small enough for every free RPC (nodies: 50)
 RECEIPT_KEEP = 14 * 86_400  # unmatched redemption receipts are forgotten after this
 WATCH_BLIND_ROUNDS = 6  # watch rounds in a row with no reconciliation or NAV verdict before watch.blind (30 min)
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
@@ -914,18 +915,30 @@ class Keeper:
         asks = self.s.setdefault("asks", {})
         last = self.s.get("ask_block")
         start = max(0, number - ASK_LOOKBACK_BLOCKS) if last is None else last + 1
+        missed = {u: 0 for u in urls}
         while start <= number:
-            end = min(number, start + LOG_CHUNK - 1)
-            logs, _ = self.quorum("eth_getLogs", [{"address": eng, "fromBlock": hex(start), "toBlock": hex(end),
-                                                   "topics": [ORDER_POSTED, topic]}], urls,
-                                  project=lambda r: sorted([lg["transactionHash"], lg["logIndex"], lg["data"]]
-                                                           for lg in r))
+            end = min(number, start + (LOG_CHUNK_LIVE if number - start < LOG_CHUNK_LIVE else LOG_CHUNK) - 1)
+            # an RPC that refuses the range (drpc free: 100 blocks, nodies: 50) or keeps failing drops out after two
+            # missed chunks; the rest must still be at least min_rpcs and agree
+            ask = [u for u in urls if missed[u] < 2]
+            q = [{"address": eng, "fromBlock": hex(start), "toBlock": hex(end), "topics": [ORDER_POSTED, topic]}]
+            proj = lambda r: sorted([lg["transactionHash"], lg["logIndex"], lg["data"]] for lg in r)  # noqa: E731
+            try:
+                logs, got = self.quorum("eth_getLogs", q, ask, project=proj)
+            except Disagreement:  # free RPCs rate-limit bursts: once more after a pause, with every RPC
+                time.sleep(PIN_RETRY_SECS)
+                ask = list(urls)
+                logs, got = self.quorum("eth_getLogs", q, ask, project=proj)
+            for u in ask:
+                missed[u] = 0 if u in got else missed[u] + 1
             for _, _, data in logs:
                 w = [int(data[2 + 64 * i:2 + 64 * (i + 1)], 16) for i in range((len(data) - 2) // 64)]
                 if len(w) >= 10 and w[1] == ORDER_ASK:
-                    asks.setdefault("0x%064x" % w[0], {"units": w[4], "expiry": w[8]})
+                    asks.setdefault("0x%064x" % w[0], {"units": w[4], "expiry": w[8],
+                                                       "boot": not self.s.get("ask_boot_done")})
             self.s["ask_block"] = end  # saved per chunk: a failed chunk is read again next round
             start = end + 1
+        self.s["ask_boot_done"] = True
         total, receipts = 0, self.s.setdefault("receipts", [])
         for h, a in sorted(asks.items(), key=lambda kv: kv[1].get("posted", 0)):
             out = self.eth_call(eng, "0x" + SEL_POSTED_ORDERS + h[2:], hex(number), urls)
@@ -935,6 +948,12 @@ class Keeper:
             pending = a["units"] - remaining if status == ST_CANCELLED else a["units"]
             if pending <= 0:
                 del asks[h]  # cancelled unfilled: the shares are back in the Safe
+                continue
+            if a.get("boot") and status == ST_FILLED and now > a["expiry"] + IN_FLIGHT_MAX:
+                # found by the first scan, filled long ago: its receipt can predate the Soroban RPC's 7-day event
+                # window or belong to a retired adapter. History, not in flight.
+                del asks[h]
+                self.log("INFO", f"reconcile: ask {h[:10]} filled before this watchdog's first scan: history")
                 continue
             if status in (ST_FILLED, ST_CANCELLED):
                 hit = next((r for r in receipts if r["units"] in (a["units"], pending)
