@@ -52,8 +52,11 @@ ask the Safe posted on the matching engine (`OrderPosted`, scanned incrementally
 full while it is open, filled or part-filled, until the adapter's `redemption_received` for its units shows on
 Stellar. An ask held for days by the partner's weekly window is therefore never a gap. If that read fails, the round
 gives no verdict (never a count of 0, which would be a false freeze); 6 such rounds in a row raise `watch.blind`.
-The first deploy scans back ~11 days (80,000 blocks in 1,000-block chunks, a few minutes); asks it finds filled
-more than 48 h past their expiry are history (their receipt may predate the Soroban RPC's 7-day event window).
+The first deploy scans back ~11 days (80,000 blocks in 1,000-block chunks: 10 to 15 minutes on free RPCs, once).
+Asks it finds already filled, with no receipt in view (older than the Soroban RPC's 7-day event window, or settled
+by a retired adapter), count only as far as the Safe/adapter gap seen then explains them, newest first; the rest are
+history. After a migration to a new adapter, delete `asks`, `ask_block`, `ask_boot_done`, `receipts` and
+`receipt_cursor` from `watch-state.json` so the watchdog starts this way again.
 The watchdog also goes with a clear majority of its RPCs (at least `minRpcs`, more than half) and names the odd one,
 where the keeper's price relay needs them all; it caches the partner's decimals so one RPC hiccup at start-up does
 not cost the round.
