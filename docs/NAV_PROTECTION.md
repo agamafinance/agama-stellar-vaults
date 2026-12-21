@@ -143,8 +143,14 @@ paid `min(quote at request, value at processing)`.**
   stale or halted feed, a fall the oracle refused (its `min_interval`, or any `set_price` error: the higher price
   would still be in force), or any Safe/adapter gap (`recon.*`) holds the queue for that round; held for more than an
   hour it alerts (`queue.held`). The contract keeps its own outer bound (`queue_max_age`, 24 h), so a keeper that
-  skips the check still cannot pay on an older price. This hold is the keeper's: `process_redeems` is open to anyone, so a
-  third party can still process during a held round (bounded by the price error and `queue_max_age`).
+  skips the check still cannot pay on an older price. The hold is enforced on-chain (audit 2026-12-21): only the
+  vault's **settler** (the keeper's caller key, `set_settler`; the owner when none is set) can call `process_redeems`,
+  so nobody else can pay the queue in a round the keeper holds. Liveness does not depend on the keeper:
+  `process_overdue` is open to anyone, but pays only requests at least `open_after` old (default 3 days, owner-set
+  between 1 hour and 15 days) and stops at the first younger one, so the order stays strict. Three days: the keeper
+  pays within 15 minutes and a hold lasts a round or a few (an hour or so for an RPC outage), so three days is far
+  above any honest hold, leaves the multisig a weekend to react (pause) when the keeper holds for a real reason, and
+  caps how long a dead or hostile settler can keep a holder waiting. `queue_max_age` still applies to both paths.
 - **Cadence.** One keeper round every 15 min serves the queue; investing is decided once an hour (1,000 USDC
   minimum; no cash reserve, `reserve_floor_bps` 0). The same on testnet and mainnet (`deploy/fly/fly.toml`, `fly.mainnet.toml`).
   Paying exits hourly would only delay holders: processing costs a Stellar fee, and the NAV is checked each round.
@@ -155,7 +161,8 @@ paid `min(quote at request, value at processing)`.**
 |---|---|
 | oracle | `set_confirmer`, `confirmer`, `confirm_price`, `set_guard` (with `confirm` per feed), `guard`, `pending_price`, `entry_floor`, `entry_price` (trait `EntryPrice`); errors 4015 `StaleSource`, 4016 `TooSoon`, 4017 `NotConfirmer`, 4018 `NothingToConfirm`, 4019 `InvalidGuard`; events `PriceProposed`, `FallAccepted`, `GuardSet`, `ConfirmerSet` |
 | adapters, engine | `value_for(side, max_age)` (`Side::Entry`/`Side::Exit`) |
-| vault | `set_limits`, `limits` (freshness gates); error 3014 `InvalidLimits`, 3015 `QueueOnly`; event `LimitsSet` |
+| vault | `set_limits`, `limits` (freshness gates); error 3014 `InvalidLimits`, 3015 `QueueOnly`; event `LimitsSet`. 2026-12-21: `set_settler`, `settler`, `set_open_after`, `open_after`, `process_overdue`; `process_redeems` needs the settler; deposits priced gross of the held queue surplus; error 3016 `InvalidOpenAfter`; events `SettlerSet`, `OpenAfterSet` |
+| oracle (2026-12-21) | `fall_count` (trait `UnlockedPrice`): drops of the target and owner restores, so a subscription deferral is voided by a fall in its own ledger |
 
 All of it needs new contracts (Soroban Wasm here is not upgradeable): a redeploy and a migration, docs/RUNBOOK.md.
 
@@ -164,6 +171,7 @@ All of it needs new contracts (Soroban Wasm here is not upgradeable): a redeploy
 | Key | Can | Cannot |
 |---|---|---|
 | reporter (keeper) | propose rises, apply falls (exits only) and refreshes | raise any price alone |
+| settler (keeper caller key) | pay the queue (`process_redeems`) | pay a request when the keeper holds; anyone pays a request `open_after` old |
 | confirmer (guardian machine) | confirm the pending rise, accept a fall for entries; halt, pause | set a price of its own |
 | owner (2 of 3) | force/restore a price, set limits, unpause | — |
 
