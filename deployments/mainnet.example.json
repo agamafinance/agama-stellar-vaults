@@ -28,6 +28,7 @@
     "swap": {
       "pool": "0xbAFeAd7c60Ea473758ED6c6021505E8BBd7e8E5d",
       "router": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+      "quoter": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
       "fee": 100
     }
   },

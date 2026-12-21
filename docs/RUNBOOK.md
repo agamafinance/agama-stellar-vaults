@@ -348,6 +348,15 @@ OPERATOR role. USDC <-> AUSD goes through a Uniswap V3 pool (`partner.swap`: on
 Sepolia a USDC / mock AUSD pool, fee 100, that Agama seeded with 20,000 of each)
 with a minimum output 10 bps under 1:1.
 
+Swaps are sized to the pool's depth: before each swap the cycle quotes it with Uniswap's QuoterV2
+(`partner.swap.quoter`, an `eth_call`) and, if the whole amount would lose more than 10 bps, cuts it to the largest
+multiple of 100 that does not (the Safe's policy would refuse the rest, and a refused swap burns gas every round).
+A subscription is cut like the daily limit cuts it: the order books only the USDC swapped (`confirm_subscription
+--usdc`), the rest stays in transit for the next rounds. A redemption swaps its AUSD in parts (`part`, `ausdLeft`,
+`usdcGot` in the state, each part with its own `swapTx`), then one burn and one `receive_redemption` for all its
+units: the adapter books units against the USDC received in one message, so the burn waits for the last part. When
+not even 100 fits, nothing is sent and 🟠 `partner.depth` says so until the pool recovers.
+
 - **Subscription** (adapter `in_transit` > 0 and the USDC has landed): swap USDC to
   AUSD, funded BID at NAV, fresh NAV if the oracle week has none, `matchOrders(bid,
   none)`, back to PRE_WINDOW, `confirm_subscription` with the shares from
