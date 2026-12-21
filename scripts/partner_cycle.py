@@ -102,6 +102,7 @@ IN, OUT = "in", "out"
 LEGS = {IN: ("swapIn", "bid"), OUT: ("ask", "swapOut", "burn")}
 SPENT = {IN: "spent", OUT: "spentOut"}  # local record of what each side sent in the last 24 h
 MIN_ORDER = 1_000_000  # 1 USDC (6 dp): smaller orders wait for the daily limit to refill
+DEPTH_STEP = 100_000_000  # 100 USDC / AUSD (6 dp): a swap the pool cannot take in full is cut to these steps
 REDEEM_MARGIN_BPS = 30  # extra units sold so swap and CCTP fees still cover the shortfall
 IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
 TOKEN_MESSENGER = {"testnet": "0x8FE6B999Dc680CCFDD5Bf7EB0974218be2542DAA",
@@ -389,6 +390,38 @@ class Cycle:
                   h, "--rpc-url", self.rpc).split("\n")
         return int(out[2].split()[0])
 
+    def quote(self, token_in, token_out, amount):
+        """What the pool gives for `amount` now (QuoterV2, an eth_call: nothing is sent)."""
+        sw = self.p["swap"]
+        out = run("cast", "call", sw["quoter"],
+                  "quoteExactInputSingle((address,address,uint256,uint24,uint160))(uint256,uint160,uint32,uint256)",
+                  f"({token_in},{token_out},{amount},{sw['fee']},0)", "--rpc-url", self.rpc)
+        return int(out.split("\n")[0].split()[0])
+
+    def depth(self, token_in, token_out, amount):
+        """The most of `amount` the pool swaps within SLIPPAGE_BPS of 1:1 right now: all of it, else the largest
+        multiple of DEPTH_STEP that fits (0 if none). The Roles policy refuses a swap under that bound, so sending
+        more only burns gas every round. Without a quoter in the deployment, `amount` (the min-out still guards)."""
+        if not self.p["swap"].get("quoter"):
+            return amount
+
+        def fits(x):
+            return self.quote(token_in, token_out, x) * 10_000 >= x * (10_000 - SLIPPAGE_BPS)
+        if amount <= 0 or fits(amount):
+            return max(amount, 0)
+        lo, hi = 0, (amount - 1) // DEPTH_STEP  # in steps, each under `amount` (which does not fit)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid * DEPTH_STEP):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo * DEPTH_STEP
+
+    def depth_alert(self, what, amount, token):
+        log("ALERT", f"[partner.depth] partner: the {token} pool cannot take {amount / 1e6:,.2f} {what} within "
+                     f"{SLIPPAGE_BPS} bps of 1:1, not even {DEPTH_STEP / 1e6:,.0f}; nothing swapped, next round")
+
     def swap(self, token_in, token_out, amount, rec):
         """Exact-input swap through the configured pool, at most SLIPPAGE_BPS under 1:1 (both 6 dp).
         Returns what was received, from the receipt. The hash goes in rec["swapTx"]."""
@@ -535,6 +568,14 @@ class Cycle:
                 log("INFO", f"partner: {usdc / 1e6:,.2f} USDC in transit, {left / 1e6:,.2f} within today's limit: "
                             "the rest goes in the next orders")
                 usdc = left
+            fit = self.depth(self.usdc, p["asset"], usdc)
+            if fit <= 0:
+                self.depth_alert("USDC", usdc, "USDC/AUSD")
+                return
+            if fit < usdc:
+                log("INFO", f"partner: {usdc / 1e6:,.2f} USDC to subscribe, the pool takes {fit / 1e6:,.2f} within "
+                            f"{SLIPPAGE_BPS} bps: the rest stays in transit for the next rounds")
+                usdc = fit
             log("INFO", f"partner: subscribe {usdc / 1e6:,.6f} USDC in transit")
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
@@ -566,6 +607,20 @@ class Cycle:
         if self.dry:
             log("INFO", f"partner: DRY-RUN, subscription in progress {o}")
             return
+        if o["ausd"] is None and not o.get("swapTx"):
+            # the pool may have moved since the order was sized: cut it again (nothing sent for it yet)
+            fit = self.depth(self.usdc, p["asset"], o["usdc"])
+            if fit <= 0:
+                self.depth_alert("USDC", o["usdc"], "USDC/AUSD")
+                return
+            if fit < o["usdc"]:
+                log("INFO", f"partner: order of {o['usdc'] / 1e6:,.2f} USDC cut to {fit / 1e6:,.2f} by the pool's depth; "
+                            "the rest stays in transit")
+                for x in st.get("spent", []):
+                    if x[0] == o.get("spentAt"):
+                        x[1] = fit
+                o["usdc"], o["usdc7"] = fit, fit * 10
+                self.save()
         if o["ausd"] is None:
             o["ausd"] = self.swap(self.usdc, p["asset"], o["usdc"], o)
             o["expiry"] = int(time.time()) + self.ttl  # saved with the AUSD: the order hash depends on it
@@ -707,10 +762,8 @@ class Cycle:
                 raise RuntimeError(f"ask {r['hash'][:10]} filled but proceeds unknown: set them in the state")
             self.save()
             log("INFO", f"partner: sold {r['units'] / 1e6:,.6f} units for {r['ausd'] / 1e6:,.6f} AUSD")
-        if r["usdc"] is None:
-            r["usdc"] = self.swap(p["asset"], self.usdc, r["ausd"], r)
-            self.save()
-            log("INFO", f"partner: swapped to {r['usdc'] / 1e6:,.6f} USDC")
+        if r["usdc"] is None and not self.swap_out(r):
+            return
         if not r.get("burnOk"):
             if not r.get("burnTx"):
                 fees = get(f"{IRIS[self.net]}/v2/burn/USDC/fees/0/{STELLAR_DOMAIN}")
@@ -743,6 +796,45 @@ class Cycle:
                         f"{r['usdc'] / 1e6:,.6f} USDC burned")
         st.setdefault("done", []).append(st.pop("redeem"))
         st["done"] = st["done"][-100:]
+
+    def swap_out(self, r):
+        """AUSD -> USDC for an ask, in parts when the pool cannot take it all within SLIPPAGE_BPS: each part is a
+        record of its own (`part`, with its swapTx) so a restart neither repeats nor loses one. One burn and one
+        receive_redemption follow, for every unit of the ask, once all its AUSD is USDC (the adapter books the
+        units against the USDC received; parts would each need a CCTP message and a share of the units).
+        Returns True when r["usdc"] is set."""
+        p = self.p
+        if "ausdLeft" not in r and r.get("swapTx"):
+            # an ask whose single swap was sent by the previous version: resume it as the one part
+            r["part"] = {"ausd": r["ausd"], "swapTx": r.pop("swapTx")}
+        r.setdefault("ausdLeft", r["ausd"])
+        r.setdefault("usdcGot", 0)
+        while r["ausdLeft"] > 0:
+            part = r.get("part")
+            if part is None:
+                fit = self.depth(p["asset"], self.usdc, r["ausdLeft"])
+                if fit <= 0:
+                    self.depth_alert("AUSD", r["ausdLeft"], "AUSD/USDC")
+                    self.save()
+                    return False
+                if fit < r["ausdLeft"]:
+                    log("INFO", f"partner: {r['ausdLeft'] / 1e6:,.2f} AUSD to swap, the pool takes {fit / 1e6:,.2f} "
+                                f"within {SLIPPAGE_BPS} bps: swapping in parts")
+                part = r["part"] = {"ausd": fit}
+                self.save()
+            got = self.swap(p["asset"], self.usdc, part["ausd"], part)
+            r["usdcGot"] += got
+            r["ausdLeft"] -= part["ausd"]
+            r.setdefault("swapTxs", []).append(part.get("swapTx"))
+            r.pop("part")
+            self.save()
+            if r["ausdLeft"] > 0:
+                log("INFO", f"partner: swapped {part['ausd'] / 1e6:,.6f} AUSD to {got / 1e6:,.6f} USDC; "
+                            f"{r['ausdLeft'] / 1e6:,.6f} AUSD left")
+        r["usdc"] = r["usdcGot"]
+        self.save()
+        log("INFO", f"partner: swapped to {r['usdc'] / 1e6:,.6f} USDC")
+        return True
 
     def receive(self, r, m):
         """receive_redemption, sent at most once: CCTP refuses a used nonce, but a send that landed unrecorded
