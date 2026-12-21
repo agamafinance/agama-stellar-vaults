@@ -88,7 +88,8 @@ expiry on each message (about a day of Stellar ledgers on testnet): past it, the
 `settle_redemption` (the operator pays in and books in one call) stays for the no-bridge path, and
 `cancel_transit` for USDC never subscribed.
 
-**Current allocation: 100% to the partner.** The testnet app deployment runs one adapter, the partner's, with a 100% cap and a 0%
+**Current allocation: 100% to the partner.** The testnet app deployment runs two adapters: the partner's with a 100% cap, and
+Etherfuse's registered with a 0% cap (its price feed is relayed, it holds nothing), with a 0%
 reserve floor (`scripts/migrate-fund-only.py`). The curator allocates all the vault's cash and the adapter burns
 it to Ethereum. Exits go through the redeem queue (paid when the partner redemptions come back through CCTP, at
 the partner's weekly matching window on mainnet) or, at market price, the Soroswap pool.
