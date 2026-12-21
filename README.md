@@ -9,12 +9,37 @@ token in the protocol: yield shows up as a rising share price. There is no 1:1 d
 
 ```mermaid
 flowchart LR
-    U[User] -- "USDC deposit / agUSD redeem (SEP-56)" --> V["agUSD Vault<br/>SEP-56 + SEP-41<br/>FIFO redemption queue"]
-    V -- "total_value()" --> E["Allocation Engine<br/>reserve floor · caps"]
+    U[User]
+    subgraph Stellar
+        V["agUSD Vault<br/>SEP-56 + SEP-41<br/>FIFO redemption queue"]
+        E["Allocation Engine<br/>reserve floor · caps"]
+        PC["Private credit adapter<br/>cap 100%"]
+        EF["Etherfuse adapter<br/>Stablebonds · cap 0%"]
+        O["Agama Oracle · SEP-40<br/>fund share + bond feeds"]
+        P["Soroswap pool<br/>agUSD / USDC"]
+    end
+    subgraph Ethereum
+        S["Agama Safe<br/>Zodiac Roles"]
+        F["Partner fund<br/>tokenized private credit"]
+    end
+    subgraph Off-chain
+        K["Keeper<br/>(reporter, curator, operator)"]
+        G["Guardian watchdog"]
+    end
+    U -- "deposit · request_redeem · claim" --> V
+    U -. "sell agUSD at market" .-> P
+    V -- "total_value()" --> E
     E -- "release / allocate" --> V
-    E --> PC["Private credit adapter<br/>fund share (Ethereum, via CCTP)"]
-    PC -- "lastprice (SEP-40)" --> O["Agama Oracle<br/>SEP-40 · FSHARE feed"]
-    R[Reporters] -- "set_price" --> O
+    E --> PC
+    E --> EF
+    PC -- "USDC via CCTP" --> S
+    S -- "USDC back via CCTP" --> PC
+    S -- "subscribe / redeem" --> F
+    PC -- "lastprice" --> O
+    EF -- "lastprice" --> O
+    K -- "fund NAV (Ethereum RPC quorum) · bond price (Etherfuse sources)" --> O
+    K -- "process_redeems · allocate · dispatch · partner orders" --> V
+    G -- "checks NAV and Safe = adapter · can freeze" --> O
 ```
 
 | Contract | Path | Standards |
