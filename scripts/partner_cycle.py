@@ -193,11 +193,11 @@ class Cycle:
         now = now or time.time()
         k = SPENT[side]
         st[k] = [x for x in st.get(k, []) if now - x[0] < DAY]
-        left = max(self.cap - sum(x[1] for x in st[k]), 0)
+        local = max(self.cap - sum(x[1] for x in st[k]), 0)
+        left, self.next_refill = local, None  # None: the local record binds, refill_in reads it
         chain = self.allowance_left(LEGS[side], now)
-        if chain is not None:
-            left = min(left, chain[0] * 99 // 100)
-            self.next_refill = chain[1]
+        if chain is not None and chain[0] * 99 // 100 < local:  # the on-chain allowance binds
+            left, self.next_refill = chain[0] * 99 // 100, chain[1]
         return left
 
     def allowance_left(self, legs, now):
@@ -230,7 +230,8 @@ class Cycle:
         return t
 
     def refill_in(self, st, side=IN):
-        """Seconds until more can be sent: the on-chain refill, else the oldest local spend leaving the window."""
+        """Seconds until more can be sent: the on-chain refill when the allowance is what binds, else the oldest
+        local spend leaving the 24 h window."""
         if getattr(self, "next_refill", None):
             return max(int(self.next_refill - time.time()), 0)
         k = SPENT[side]
