@@ -133,6 +133,12 @@ CATALOG = {
     "oracle.reporter": (URGENT, "La clé du keeper n'est plus autorisée à publier",
                         "Le compte reporter n'est pas dans la liste de l'oracle : plus aucun prix ne sera publié.",
                         "Le multisig ajoute le reporter, ou corriger le secret AGV_REPORTER_TOML.", True),
+    "watch.blind": (URGENT, "Le watchdog ne voit plus rien",
+                    "Depuis 30 min, le watchdog n'arrive plus à rendre de verdict sur le Safe ou sur la NAV (RPC en "
+                    "désaccord ou en panne, ordres de rachat illisibles, démarrage sans décimales) : il ne pourrait "
+                    "pas geler en cas de problème.",
+                    "Lire les WARN du watchdog (fly logs -a agama-guardian-testnet) : remplacer les RPC en cause "
+                    "dans WATCH_RPCS, ou vérifier partner.matchingEngine dans le fichier de déploiement.", True),
     "rpc.low": (URGENT, "Presque plus de RPC Ethereum",
                 "Il reste juste le minimum de RPC Ethereum qui répondent (ou moins) : un de plus qui tombe et la "
                 "NAV n'est plus lue, donc plus de prix relayé ni de rachats payés.",
