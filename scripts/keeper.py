@@ -891,7 +891,8 @@ class Keeper:
             vals = activity.decode([e["topic"][0] for e in raw] + [e["value"] for e in raw])
             n = len(raw)
             for i, ev in enumerate(raw):
-                if vals[i].get("symbol") != "redemption_received":
+                # receive_redemption (CCTP) or settle_redemption (the operator pays in): units leave the adapter
+                if vals[i].get("symbol") not in ("redemption_received", "redemption_settled"):
                     continue
                 f = {kv["key"]["symbol"]: next(iter(kv["val"].values())) for kv in vals[n + i].get("map", [])}
                 when = calendar.timegm(time.strptime(ev["ledgerClosedAt"], "%Y-%m-%dT%H:%M:%SZ"))
@@ -900,13 +901,18 @@ class Keeper:
         now = int(time.time())
         self.s["receipts"] = [r for r in got if now - r["time"] < RECEIPT_KEEP]
 
-    def chain_in_flight(self, number, urls, now=None):
+    def chain_in_flight(self, number, urls, now=None, raw_gap=0):
         """Units out of the Safe for asks whose USDC has not reached the adapter, read from Ethereum: the
         watchdog's view (it cannot see the keeper's cycle state). Every ask the Safe posted (OrderPosted, scanned
         incrementally up to the pinned block) counts in full while it is open (the shares sit in the engine's
         escrow), filled (AUSD, USDC or a CCTP burn on the way) or cancelled after a part fill (the filled part),
         until the adapter's redemption_received for its units, later than the post, is seen. Raises when any read
-        fails: no verdict rather than a count of 0 (a false freeze) or a guess."""
+        fails: no verdict rather than a count of 0 (a false freeze) or a guess.
+
+        The first scan finds past asks too, some received before the Soroban RPC's 7-day event window or by a
+        retired adapter. On that first pass, filled asks with no receipt in view count only as far as the
+        Safe/adapter gap seen now (`raw_gap`, units less shares) explains them, newest first; the rest are
+        history."""
         now = now or int(time.time())
         eng = self.t.get("engine")
         if not eng:
@@ -939,7 +945,7 @@ class Keeper:
             self.s["ask_block"] = end  # saved per chunk: a failed chunk is read again next round
             start = end + 1
         self.s["ask_boot_done"] = True
-        total, receipts = 0, self.s.setdefault("receipts", [])
+        total, receipts, boot = 0, self.s.setdefault("receipts", []), []
         for h, a in sorted(asks.items(), key=lambda kv: kv[1].get("posted", 0)):
             out = self.eth_call(eng, "0x" + SEL_POSTED_ORDERS + h[2:], hex(number), urls)
             w = [int(out[2 + 64 * i:2 + 64 * (i + 1)], 16) for i in range(4)]
@@ -949,11 +955,8 @@ class Keeper:
             if pending <= 0:
                 del asks[h]  # cancelled unfilled: the shares are back in the Safe
                 continue
-            if a.get("boot") and status == ST_FILLED and now > a["expiry"] + IN_FLIGHT_MAX:
-                # found by the first scan, filled long ago: its receipt can predate the Soroban RPC's 7-day event
-                # window or belong to a retired adapter. History, not in flight.
-                del asks[h]
-                self.log("INFO", f"reconcile: ask {h[:10]} filled before this watchdog's first scan: history")
+            if a.pop("boot", False) and status == ST_FILLED:
+                boot.append((h, a))
                 continue
             if status in (ST_FILLED, ST_CANCELLED):
                 hit = next((r for r in receipts if r["units"] in (a["units"], pending)
@@ -969,15 +972,24 @@ class Keeper:
                                            f"(status {status}) is still in flight {(now - a['expiry']) // 3600} h "
                                            "past its expiry: check the order and the CCTP return")
             total += pending
+        left = raw_gap - total
+        for h, a in sorted(boot, key=lambda x: -x[1]["posted"]):
+            if a["units"] <= left + 1:
+                left -= a["units"]
+                total += a["units"]
+                self.log("INFO", f"reconcile: ask {h[:10]} filled before the first scan, not received yet: in flight")
+            else:
+                del asks[h]
+                self.log("INFO", f"reconcile: ask {h[:10]} filled before the first scan and already settled: history")
         return total
 
-    def in_flight(self, number, urls):
+    def in_flight(self, number, urls, raw_gap=0):
         """Units counted in flight: the keeper's cycle state when it has one (cross-checked against Ethereum),
         else (the watchdog) the asks read from Ethereum."""
         has_file = bool(self.cycle_state and os.path.exists(self.cycle_state))
         chain = None
         try:
-            chain = self.chain_in_flight(number, urls)
+            chain = self.chain_in_flight(number, urls, raw_gap=raw_gap)
         except Exception as e:
             if not has_file:
                 raise
@@ -1013,7 +1025,7 @@ class Keeper:
         data = "0x" + SEL_BALANCE_OF + safe[2:].lower().rjust(64, "0")
         shares = int(self.eth_call(self.t["master_vault"], data, hex(number), urls), 16)
         try:
-            flight = self.in_flight(number, urls)
+            flight = self.in_flight(number, urls, raw_gap=units - shares)
         except Exception as e:
             # an ask not counted would look like a gap (a false freeze): no verdict this round
             self.log("WARN", f"reconcile: asks in flight unknown ({str(e)[:200]}); no verdict this round")
