@@ -9,10 +9,16 @@ kill_timeout = 60
   cmd = ["/app/watch.sh"]
 
 [env]
+  DATA = "/data"
   DEP = "deployments/mainnet.json"
   INTERVAL = "300"
   # WATCH_RPCS is a Fly secret on mainnet: paid providers (keys in the URLs), other companies than the
   # keeper's (deployments/mainnet.json partner.rpcs). docs/MAINNET.md.
+
+# the watchdog's round and alert state (the freeze counter: 24 rounds of a lasting gap) survives a restart
+[mounts]
+  source = "guardian_state_mainnet"
+  destination = "/data"
 
 [[restart]]
   policy = "always"
