@@ -363,7 +363,13 @@ with a minimum output 10 bps under 1:1.
 
 Each leg is a state machine in `cycle-state.json`: a run that stops half way
 resumes at the step it reached (posted order, swap done, burn sent) and never pays
-twice. It needs `PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the
+twice. The two Stellar writes are sent at most once: before `confirm_subscription` or
+`receive_redemption` the cycle saves the current ledger (`confirmFrom`, `receiveFrom`), and a run that finds it
+set reads the adapter's `subscription_confirmed` / `redemption_received` events (Soroban RPC, 7 days kept) before
+sending again. If the RPC cannot answer, nothing is sent and 🔴 `partner.booking` asks for a check by hand: read
+the adapter's events from that ledger, and if the write landed set `confirmed` (order) or `received` (redeem) to
+`true` in `/data/cycle-state.json`. A fill is booked only when the engine's `OrderFilled` events for the order add up
+to the whole order (the engine can fill in parts). It needs `PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the
 secret the CI step is skipped. It refuses to run on mainnet, where the window, the
 matching and the NAV belong to the partner. Costs: about 1 bp per swap and 1 bp of
 CCTP fast fee on exits, shared by all holders and bounded by the loss budget; NAV
