@@ -79,8 +79,9 @@ The code paths for mainnet:
 5. **Hand over.** Every contract to the multisig (`transfer_ownership`, the multisig accepts); check `get_owner`.
 6. **Burn target.** `treasury.adapter32` = the new adapter; `forge script script/SetBurnTarget.s.sol --rpc-url
    $MAINNET_RPC` writes `evm/safe-tx/set-burn-target.json`; two owners sign it in the Safe interface.
-7. **Machines.** `fly apps create agama-keeper-mainnet` and `agama-guardian-mainnet`, volume
-   `keeper_state_mainnet`, secrets (`AGV_*_TOML`, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
+7. **Machines.** `fly apps create agama-keeper-mainnet` and `agama-guardian-mainnet`, volumes
+   `keeper_state_mainnet` (keeper, fra) and `guardian_state_mainnet` (watchdog, lhr: its freeze counter must survive a
+   restart), secrets (`AGV_*_TOML`, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
    `ALERT_TELEGRAM_*`, `HEALTHCHECK_URL`), deploy both, watch the first rounds: reconcile ok, NAV check ok, price
    pushed, watchdog alive.
 8. **First money.** A small deposit by the team, swept (curator `allocate`, operator `dispatch`: 1,000 USDC minimum

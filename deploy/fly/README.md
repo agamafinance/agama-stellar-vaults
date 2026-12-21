@@ -42,8 +42,13 @@ Token: create a bot with @BotFather. Chat id: send the bot a message, then read 
 `agama-guardian-testnet` (London) runs [`watch.sh`](watch.sh) from the same image with only `AGV_GUARDIAN_TOML`,
 the Telegram secrets and its own `HEALTHCHECK_URL`: Safe/adapter reconciliation with the power to freeze (24 rounds
 of 5 min, 2 h) and keeper liveness (fund share price older than 3 h). The keeper machine has no guardian key.
+Its state (`watch-state.json` with the freeze counter, `alert-state.json`) lives on the `guardian_state` volume at
+`/data`, so a redeploy neither restarts the 2 h count nor repeats or loses an alert. Like the keeper, the machine is
+then tied to its host: if the host dies, healthchecks.io reports the missing pings and the machine is recreated by
+hand (`fly volumes create guardian_state -a agama-guardian-testnet -r lhr -s 1`, then deploy).
 
 ```sh
+fly volumes create guardian_state -a agama-guardian-testnet -r lhr -s 1 -y   # once
 fly deploy . --config deploy/fly/watch.toml --dockerfile deploy/fly/Dockerfile --ha=false
 { printf 'AGV_GUARDIAN_TOML="""\n'; cat ~/.config/stellar/identity/agv-guardian.toml; printf '"""\n'; } \
   | fly secrets import -a agama-guardian-testnet      # multi-line secrets: triple quotes
