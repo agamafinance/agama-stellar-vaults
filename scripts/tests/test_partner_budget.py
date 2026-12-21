@@ -107,5 +107,18 @@ class Directions(unittest.TestCase):
         self.assertEqual(c.budget(st, now=int(pc.time.time()), side=pc.OUT), 6_900 * E6)
 
 
+    def test_the_wait_follows_whichever_limit_binds(self):
+        now = int(pc.time.time())
+        # on-chain allowance full (just refilled), local record of the day full: the local record binds
+        c = cycle(chain=(10_000 * E6, now + 86_000))
+        st = {"spent": [[now - 80_000, 9_900 * E6]]}
+        self.assertEqual(c.budget(st, now=now), 0)
+        self.assertAlmostEqual(c.refill_in(st), pc.DAY - 80_000, delta=5)
+        # on-chain allowance empty, nothing spent locally: the on-chain refill binds
+        c = cycle(chain=(0, now + 3_600))
+        self.assertEqual(c.budget({}, now=now), 0)
+        self.assertAlmostEqual(c.refill_in({}), 3_600, delta=5)
+
+
 if __name__ == "__main__":
     unittest.main()
