@@ -54,7 +54,9 @@ in a day (each direction has its own cap), so its worst case is about twice the 
 Testnet values: 10 bps per swap, 3 bps CCTP fee, 10,000 a day in each direction (swaps in and out, bids, asks) and
 of burns, approvals up to 10,000.
 To change them, the owners re-apply the policy: [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol), one
-Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17).
+Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17; per-direction allowances applied
+2026-12-21, 18 calls, Safe nonce 40 after them). The first keeper round after it paid the 50 USDC exit that had
+waited all morning while the subscription side was still at its limit.
 
 ## If a key leaks
 
