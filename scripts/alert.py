@@ -212,6 +212,13 @@ CATALOG = {
                         "Lire les événements de l'adaptateur (stellar.expert) depuis le ledger indiqué ; si "
                         "l'écriture est passée, mettre confirmed/received à true dans /data/cycle-state.json.",
                         True),
+    "partner.depth": (WATCH, "La pool AUSD/USDC est trop peu profonde pour convertir",
+                      "Même 100 USDC (ou AUSD) perdraient plus de 0,1 % dans la pool Uniswap : la politique du Safe "
+                      "refuserait la conversion. Rien n'est envoyé ; le keeper réessaie à chaque tour, et convertit "
+                      "par morceaux dès que la pool le permet. Les USDC attendent dans le Safe (souscription) ou les "
+                      "AUSD (sortie).",
+                      "Regarder la pool (prix, liquidité) ; si ça dure, prévenir le partenaire ou ajouter de la "
+                      "liquidité. Ne pas relever la tolérance de 10 bps sans décision.", True),
     "partner.order_expired": (WATCH, "Un ordre chez le partenaire a expiré sans être exécuté",
                               "Il faut l'annuler et le retirer de l'état du cycle.",
                               "Runbook, section cycle partenaire.", False),
