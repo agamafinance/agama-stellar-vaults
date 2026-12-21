@@ -109,15 +109,17 @@ The code paths for mainnet:
   more (`SWEEP_EVERY`, `SWEEP_MIN` on the Fly app); less waits for the next hour. Batching saves the Ethereum
   transactions each investment costs (mint, approve, swap, order); the partner fills orders on its own schedule
   anyway, so investing faster earns nothing.
-- **Daily cap**: the Safe's Roles policy bounds what is swapped, ordered and burned per day (50,000 USDC); larger
-  flows are spread over the following days, exits first.
+- **Daily cap**: the Safe's Roles policy bounds what is swapped, ordered and burned per day, 50,000 USDC in each
+  direction: subscriptions (USDC → AUSD swaps, bids) and exits (asks, AUSD → USDC swaps, burns) have separate
+  allowances, so a day of subscriptions never holds an exit back (docs/TREASURY.md). Larger flows are spread over
+  the following days.
 - **What the cap costs**: the keeper orders at most 99% of what the policy has left over a rolling 24 h
-  (`partner_cycle.py`, the "daily limit is used, next order in …" line). Above that, USDC waits in transit at the Safe
+  (`partner_cycle.py`, the "daily subscription limit is used, next order in …" line). Above that, USDC waits in transit at the Safe
   and earns nothing until the allowance refills: a 200,000 USDC launch week day takes four days to be fully
   subscribed, about 4 × 8% / 365 ≈ 0.09% of yield lost on the excess. Seen on testnet on 2026-12-20: 7.5k of deposits
   on top of 10.3k in transit against a 10k testnet cap waited 2 h 38 for the refill.
-- **Raising it before launch**: if the expected first-week inflow is above 50,000 a day, raise the swap, order and
-  burn allowances together (`evm/script/UpdatePolicy.s.sol`, Safe Transaction Builder, owners sign). The cap is the
+- **Raising it before launch**: if the expected first-week inflow is above 50,000 a day, raise the subscription
+  side (swap and bid allowances; the policy sets both directions from the same `swapPerDay` / `orderPerDay`) (`evm/script/UpdatePolicy.s.sol`, Safe Transaction Builder, owners sign). The cap is the
   most one compromised bot key can move per day, so size it to the expected flow, not higher: 2 × the expected daily
-  inflow is a sensible ceiling, lowered again once deposits settle. Exits are never slower than the cap: the queue
-  is served first.
+  inflow is a sensible ceiling, lowered again once deposits settle. Exits have their own allowances and are served
+  first, so the subscription cap never delays them.
