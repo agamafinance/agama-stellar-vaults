@@ -168,6 +168,12 @@ def load_partner(d):
     if d.get("network") in ("mainnet", "pubnet", "public") and chain != 1:
         sys.exit(f"network is {d['network']} but partner.evmChainId is {chain}, not 1: refusing to start")
     min_rpcs = int(t.get("minRpcs", 3))
+    rpcs, seen = [], set()
+    for u in t["rpcs"]:  # one provider listed twice must not count twice toward the quorum
+        if host(u).split("@")[-1].lower() not in seen:
+            seen.add(host(u).split("@")[-1].lower())
+            rpcs.append(u)
+    t["rpcs"] = rpcs
     if min_rpcs < 3 or len(t["rpcs"]) < min_rpcs:
         sys.exit(f"partner.rpcs lists {len(t['rpcs'])} RPCs, needs at least max(3, minRpcs={min_rpcs})")
     return {"chain": chain, "rpcs": list(t["rpcs"]), "min_rpcs": min_rpcs,

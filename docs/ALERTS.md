@@ -127,9 +127,10 @@ vault) et les transferts d'agUSD entre personnes. Les seuils se changent sans re
 
 ## Testnet : le plafond journalier du Safe
 
-Le Safe n'autorise le bot qu'à un montant par jour (Zodiac Roles : 10 000 USDC sur Sepolia). Les jours de gros
-tests (e2e, batterie), le plafond est atteint et le cycle partenaire s'arrête jusqu'au lendemain : c'est l'alerte
-🟠 `partner.allowance`. C'est normal, sauf si des rachats attendent.
+Le Safe n'autorise le bot qu'à un montant par jour et par sens (Zodiac Roles : 500 000 USDC pour les achats,
+500 000 pour les sorties, sur Sepolia comme sur le mainnet). Si un sens atteint son plafond, ce sens du cycle
+partenaire attend que le plafond se recharge : c'est l'alerte 🟠 `partner.allowance`. Les achats n'empêchent jamais
+une sortie.
 
 ## Les RPC Ethereum
 
@@ -148,6 +149,10 @@ Le message liste les RPC en panne et depuis combien de temps ; « Résolu » par
 Quand les RPC répondent mais pas pareil (un nœud en retard d'un bloc ou sur une branche courte), le keeper relit
 une fois 15 s plus tard. Si le désaccord reste, c'est 🟠 `nav.read`, et le détail regroupe les RPC par réponse
 (`hash 0x86ab…: publicnode, tenderly, …; hash 0x1f00…: drpc`) pour voir lequel est à part.
+
+Les RPC payants ont leur clé dans l'URL. Les messages et les logs ne gardent que le nom du fournisseur
+(`https://eth-mainnet.g.alchemy.com/…`), jamais la clé. Un même fournisseur listé deux fois ne compte qu'une fois
+pour le minimum de 3.
 
 ## Catalogue
 

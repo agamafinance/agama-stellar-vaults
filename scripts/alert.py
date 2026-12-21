@@ -226,6 +226,13 @@ TRANSIENT = re.compile(r"retry later|queue full|timed? ?out|rate limit|(?<![\d.,
 PENDING_SECS = 3600  # a transient alert seen again within this window is real
 ALERT_LINE = re.compile(r"(?:^|\s)ALERT\s+(.*)")
 CODED = re.compile(r"^\[([a-z_.]+)\]\s*(.*)$", re.S)
+# Paid RPC providers carry their API key in the URL (path, query or user info): an error quoting a URL keeps only
+# its scheme and host, in the logs and in Telegram.
+URL = re.compile(r"\b(https?|wss?)://(?:[^/\s@]+@)?([A-Za-z0-9.-]+)(?::\d+)?([^\s'\"<>)\]]*)")
+
+
+def redact(text):
+    return URL.sub(lambda m: f"{m.group(1)}://{m.group(2)}" + ("/…" if m.group(3) not in ("", "/") else ""), text)
 
 
 def env(k, default=""):
@@ -375,6 +382,7 @@ def tee(source):
     seen, sent_any, held, crashed = set(), False, False, False
     tail = []
     for line in sys.stdin:
+        line = redact(line)
         sys.stdout.write(line)
         sys.stdout.flush()
         m = ALERT_LINE.search(line)

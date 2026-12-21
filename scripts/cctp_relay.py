@@ -21,7 +21,11 @@ The relayer needs no role: the burns name no destination caller, so any funded
 account can complete them, and the USDC always goes to the burn's recipient.
 Keep it a dedicated key with a little ETH, never the Agama account's key.
 """
-import argparse, json, os, subprocess, sys, time, urllib.request
+import argparse, json, os, subprocess, sys, time, urllib.error, urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from alert import redact  # noqa: E402  (RPC URLs carry provider keys)
+from partner_cycle import one_per_host  # noqa: E402
 
 IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
 TRANSMITTER = {"testnet": "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275",
@@ -49,7 +53,7 @@ def get(url):
         except Exception as e:
             err = e
         time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"{url}: {err}")
+    raise RuntimeError(redact(f"{url}: {err}"))
 
 
 def cast(*args):
@@ -58,7 +62,7 @@ def cast(*args):
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"cast {args[0]} timed out after 300 s")
     if p.returncode:
-        raise RuntimeError(p.stderr.strip()[-300:])
+        raise RuntimeError(redact(p.stderr.strip())[-300:])
     return p.stdout.strip()
 
 
@@ -73,6 +77,14 @@ def write_state(path, st):
 
 
 def main():
+    try:
+        return relay()
+    except Exception as e:  # noqa: BLE001 - Horizon, Iris or an RPC failing: one coded alert, not a traceback
+        log("ALERT", f"[cctp.failed] cctp: relay stopped: {redact(f'{type(e).__name__}: {e}')[:300]}")
+        return 1
+
+
+def relay():
     ap = argparse.ArgumentParser()
     ap.add_argument("--deployment", required=True)
     ap.add_argument("--state")
@@ -83,6 +95,7 @@ def main():
     # PARTNER_RPCS (comma-separated, a secret on mainnet: paid providers carry keys in their URLs)
     if os.environ.get("PARTNER_RPCS"):
         d["partner"]["rpcs"] = [u.strip() for u in os.environ["PARTNER_RPCS"].split(",") if u.strip()]
+    d["partner"]["rpcs"] = one_per_host(d["partner"]["rpcs"])
     net = d["network"]
     rpc = d["partner"]["rpcs"][0]
     recipient = d["partnerBridge"]["recipient"].lower()
