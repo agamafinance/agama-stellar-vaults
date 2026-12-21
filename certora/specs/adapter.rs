@@ -198,19 +198,19 @@ pub fn withdraw_never_spends_unbooked(e: Env) {
 // ------------------------------------------------------------ deferral
 
 /// A subscription (negative) deferral is void for good once the feed's
-/// target dropped after it was made (`last_fall > start`), and every
-/// deferral is void once its span ended.
+/// target dropped after it was made (the oracle's `fall_count` moved from the
+/// one stored with it), and every deferral is void once its span ended.
 #[rule]
 pub fn deferred_void_after_fall_or_end(e: Env) {
     let c = config(&e);
-    let stored: Option<(i128, u64, u64)> = e.storage().instance().get(&DataKey::Deferred);
+    let stored: Option<(i128, u64, u64, u64)> = e.storage().instance().get(&DataKey::Deferred);
     cvlr_assume!(stored.is_some());
-    let (amount, start, end) = stored.unwrap();
+    let (amount, start, end, falls) = stored.unwrap();
     cvlr_assume!(start <= e.ledger().timestamp()); // written at `start`
-    let fall = UnlockedPriceClient::new(&e, &c.oracle).last_fall(&c.feed);
+    let fall_count = UnlockedPriceClient::new(&e, &c.oracle).fall_count(&c.feed);
     let d = deferred(&e);
     let now = e.ledger().timestamp();
-    if now >= end || (amount < 0 && fall > start) {
+    if now >= end || (amount < 0 && fall_count != falls) {
         cvlr_assert!(d == 0);
     }
     // otherwise never more than the stored amount, same sign

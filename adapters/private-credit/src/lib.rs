@@ -49,6 +49,17 @@ pub mod certora_spec;
 #[cfg(test)]
 mod test;
 
+/// A fresh fund order id for each test booking (`confirm_subscription`
+/// refuses an order twice).
+#[cfg(test)]
+pub(crate) fn oid(e: &soroban_sdk::Env) -> soroban_sdk::BytesN<32> {
+    static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    let mut b = [0u8; 32];
+    b[24..].copy_from_slice(&n.to_be_bytes());
+    soroban_sdk::BytesN::from_array(e, &b)
+}
+
 use agama_interfaces::{
     value_of, Asset, EntryPriceClient, PriceData, Sep40OracleClient, Side, StrategyAdapter,
     StrategyAdapterClient, UnlockedPriceClient, BPS,
@@ -94,6 +105,8 @@ pub enum AdapterError {
     LossBudgetExceeded = 6016,
     /// `dispatch` refused while the vault is paused.
     VaultPaused = 6017,
+    /// `confirm_subscription` for an order already booked.
+    OrderBooked = 6018,
 }
 
 #[contracttype]
@@ -211,9 +224,12 @@ enum DataKey {
     LossBudget,
     /// The current loss window: (start, loss booked in it).
     LossWindow,
-    /// (amount, start, end): fill gains or losses against the unlocked
-    /// valuation, released linearly until `end`.
+    /// (amount, start, end, falls): fill gains or losses against the
+    /// unlocked valuation, released linearly until `end`; `falls` is the
+    /// oracle's `fall_count` when it was stored.
     Deferred,
+    /// An order booked by `confirm_subscription`: booked once only.
+    Order(BytesN<32>),
 }
 
 /// Length of the fill-loss window.
@@ -290,6 +306,8 @@ pub struct TransitCancelled {
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionConfirmed {
+    #[topic]
+    pub order: BytesN<32>,
     pub usdc: i128,
     pub units: i128,
 }
@@ -507,11 +525,14 @@ fn deferred(e: &Env) -> i128 {
 /// units' raw value the unlocked price has not reached yet. A fall after the
 /// fill makes the unlocked price snap to the raw one, so it is void from then
 /// on, for good (stateful fuzz F-C: kept, a later rise released it at once).
+/// "After" is told by the oracle's fall count, not by time: a fall in the
+/// fill's own ledger has the same timestamp and still voids it (audit
+/// 2026-12-21).
 fn deferred_for(e: &Env, c: &Config) -> i128 {
-    let Some((amount, start, end)) = e
+    let Some((amount, start, end, falls)) = e
         .storage()
         .instance()
-        .get::<_, (i128, u64, u64)>(&DataKey::Deferred)
+        .get::<_, (i128, u64, u64, u64)>(&DataKey::Deferred)
     else {
         return 0;
     };
@@ -519,7 +540,7 @@ fn deferred_for(e: &Env, c: &Config) -> i128 {
     if now >= end || end <= start {
         return 0;
     }
-    if amount < 0 && UnlockedPriceClient::new(e, &c.oracle).last_fall(&c.feed) > start {
+    if amount < 0 && UnlockedPriceClient::new(e, &c.oracle).fall_count(&c.feed) != falls {
         return 0;
     }
     // remaining fraction of the span
@@ -553,7 +574,7 @@ fn defer(e: &Env, c: &Config, units: i128, fill: Fill) {
     let stored = e
         .storage()
         .instance()
-        .get::<_, (i128, u64, u64)>(&DataKey::Deferred);
+        .get::<_, (i128, u64, u64, u64)>(&DataKey::Deferred);
     if stored.is_none() && signed == 0 {
         return;
     }
@@ -575,9 +596,10 @@ fn defer(e: &Env, c: &Config, units: i128, fill: Fill) {
         e.storage().instance().remove(&DataKey::Deferred);
         return;
     }
+    let falls = UnlockedPriceClient::new(e, &c.oracle).fall_count(&c.feed);
     e.storage()
         .instance()
-        .set(&DataKey::Deferred, &(amount, now, end));
+        .set(&DataKey::Deferred, &(amount, now, end, falls));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -840,7 +862,11 @@ impl PrivateCreditAdapter {
             }
         }
         let shortfall = VaultQueueClient::new(e, &engine.vault()).queue_shortfall_given(&deployed);
-        if idle(e, &c) - amount < shortfall {
+        // Kept back from what the curator can actually take back: a positive
+        // deferral is idle cash that cannot be deallocated yet, so leaving
+        // only `shortfall` idle could still leave the queue waiting (audit
+        // 2026-12-21).
+        if shortfall > 0 && withdrawable(e, &c) - amount < shortfall {
             panic_with_error!(e, AdapterError::QueueWaiting);
         }
         let token = token::Client::new(e, &c.asset);
@@ -907,12 +933,19 @@ impl PrivateCreditAdapter {
         TransitCancelled { amount }.publish(e);
     }
 
-    /// Books `units` received for `usdc` of the in-transit amount.
-    pub fn confirm_subscription(e: &Env, usdc: i128, units: i128) {
+    /// Books `units` received for `usdc` of the in-transit amount, for the
+    /// fund order `order` (its hash on Ethereum). An order is booked once:
+    /// a retried booking after a crash cannot add units with nothing behind
+    /// them (`OrderBooked`).
+    pub fn confirm_subscription(e: &Env, usdc: i128, units: i128, order: BytesN<32>) {
         let c = config(e);
         c.operator.require_auth();
         positive(e, usdc);
         positive(e, units);
+        let key = DataKey::Order(order.clone());
+        if e.storage().persistent().has(&key) {
+            panic_with_error!(e, AdapterError::OrderBooked);
+        }
         let in_transit = get(e, &DataKey::InTransit);
         if usdc > in_transit {
             panic_with_error!(e, AdapterError::ExceedsInTransit);
@@ -920,7 +953,18 @@ impl PrivateCreditAdapter {
         check_fill(e, &c, usdc, units, Fill::Subscription, 0);
         put(e, &DataKey::InTransit, in_transit - usdc);
         put(e, &DataKey::Units, get(e, &DataKey::Units) + units);
-        SubscriptionConfirmed { usdc, units }.publish(e);
+        // Kept (and extended) like the other persistent entries: an archived
+        // entry is restored, never read as missing.
+        e.storage().persistent().set(&key, &true);
+        e.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        SubscriptionConfirmed { order, usdc, units }.publish(e);
+    }
+
+    /// Whether `order` was booked by `confirm_subscription`.
+    pub fn order_booked(e: &Env, order: BytesN<32>) -> bool {
+        e.storage().persistent().has(&DataKey::Order(order))
     }
 
     /// Pays `usdc` from the operator into the adapter and removes the `units`

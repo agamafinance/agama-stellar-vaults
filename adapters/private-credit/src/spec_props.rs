@@ -163,7 +163,9 @@ impl Model {
                     return;
                 }
                 Self::fill(s, amount, units, false, 0, || {
-                    err(s.a.try_confirm_subscription(&amount, &units))
+                    err(s
+                        .a
+                        .try_confirm_subscription(&amount, &units, &crate::oid(&s.a.env)))
                 });
             }
             Op::Receive(pct, off, halt) => {
