@@ -42,6 +42,7 @@ from decimal import Decimal, ROUND_CEILING
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import activity  # noqa: E402  (Soroban RPC getEvents and ScVal decoding)
+from alert import redact  # noqa: E402  (RPC URLs carry provider keys)
 
 NAV_PRICE = 10_000
 ZERO = "0x" + "00" * 20
@@ -82,7 +83,7 @@ def run(*args, timeout=300):
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{args[0]} {args[1] if len(args) > 1 else ''} timed out after {timeout} s")
     if p.returncode:
-        err = (p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
+        err = redact(p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
         # Zodiac Roles refusal: ConditionViolation(uint8 status, bytes32 info)
         m = re.search(r"0x(?:0x)?d0a9bf58([0-9a-fA-F]{64})", err.replace("data: ", ""))
         if m:
@@ -769,6 +770,17 @@ def event_fields(raw, kind):
             for i in range(n) if vals[i].get("symbol") == kind]
 
 
+def one_per_host(urls):
+    """The first URL of each provider (host): one provider listed twice is still one."""
+    seen, out = set(), []
+    for u in urls:
+        h = u.split("//", 1)[-1].split("/", 1)[0].split("@")[-1].lower()
+        if h not in seen:
+            seen.add(h)
+            out.append(u)
+    return out
+
+
 def write_state(path, st):
     """Atomic: a crash mid-write leaves the previous state, never a truncated file."""
     tmp = path + ".tmp"
@@ -791,6 +803,7 @@ def main():
     # PARTNER_RPCS (comma-separated, a secret on mainnet: paid providers carry keys in their URLs)
     if os.environ.get("PARTNER_RPCS"):
         d["partner"]["rpcs"] = [u.strip() for u in os.environ["PARTNER_RPCS"].split(",") if u.strip()]
+    d["partner"]["rpcs"] = one_per_host(d["partner"]["rpcs"])
     partner_key = os.environ.get("PARTNER_OPERATOR_KEY")
     if partner_key and (d["network"] != "testnet" or not d["partner"].get("dedicatedSet")):
         log("ALERT", "[config.secret] PARTNER_OPERATOR_KEY plays the partner: testnet dedicated set only")
