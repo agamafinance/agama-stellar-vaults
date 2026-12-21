@@ -92,7 +92,8 @@ IN_FLIGHT_MAX = 48 * 3600  # a redemption in flight longer than this is reported
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
 RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one round can be a read race
 # Exits are paid only in a round whose NAV read and Safe reconciliation passed (Keeper.settle_hold): these codes
-# hold the queue, as does any recon.* code. Held longer than SETTLE_HOLD_ROUNDS rounds (1 h at 15 min), it alerts.
+# hold the queue, as does any recon.* code and a fall the oracle refused (Keeper.price_hold). Held longer than
+# SETTLE_HOLD_ROUNDS rounds (1 h at 15 min), it alerts.
 SETTLE_HOLD = {"nav.read", "nav.stale", "price.held", "price.source_old", "feed.halted", "feed.empty"}
 SETTLE_HOLD_ROUNDS = 4
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
@@ -211,6 +212,7 @@ class Keeper:
         self.caller = a.caller
         self.refresh = a.refresh
         self.codes, self.failed, self.recon_checked = set(), set(), False  # this round's alerts, failed steps
+        self.price_hold = None  # this round's fall that did not reach the oracle (Keeper.push)
         self.allow_stale_nav = a.allow_stale_nav
         if a.allow_stale_nav and self.net != "testnet":
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
@@ -511,12 +513,17 @@ class Keeper:
             self.call(self.reporter_key, oracle, "set_price", "--reporter", self.reporter,
                       "--asset", feed, "--price", price, "--timestamp", ts)
         except Exception as err:
+            if price < lp:
+                # the price in force is above the NAV just read: exits must not be paid on it this round
+                self.price_hold = (f"{name} fall to {price / ONE:.7f} not on the oracle yet "
+                                   f"(in force {lp / ONE:.7f})")
             if "#4009" in str(err):
                 self.alert("feed.halted", f"{name}: feed is halted; the vault is frozen until the owner "
                                   "confirms a price with force_price")
                 return
             if "#4016" in str(err):
-                self.log("INFO", f"{name}: last push too recent for the oracle's min_interval; next round")
+                self.log("INFO", f"{name}: last push too recent for the oracle's min_interval; next round"
+                         + ("; the queue waits for it" if price < lp else ""))
                 return
             if "#4015" in str(err):
                 self.alert("price.source_old", f"{name}: source timestamp {ts} older than the oracle's max_source_age "
@@ -542,12 +549,13 @@ class Keeper:
         pending = int(self.view(self.c["vault"], "pending_shares"))
         self.status["queue_shares"] = pending / ONE
         if pending == 0:
-            self.s["stall"] = 0
+            self.s["stall"] = self.s["held"] = 0  # emptied by cancellations or another caller: nothing held
             self.log("INFO", "queue: empty")
             return
         n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20, send=False))
         if n == 0:
             head, tail = self.view(self.c["vault"], "queue_bounds")
+            self.s["held"] = 0  # nothing payable, so nothing held: the hold count restarts when cash comes
             self.s["stall"] += 1
             msg = (f"queue: {pending} shares pending in {tail - head} requests, waiting for "
                    f"liquidity for {self.s['stall']} rounds")
@@ -1062,7 +1070,7 @@ class Keeper:
 
     def round(self):
         self.s["round"] += 1
-        self.codes, self.failed = set(), set()
+        self.codes, self.failed, self.price_hold = set(), set(), None
         steps = (self.reconcile, self.price_check, self.liveness) if self.watch else (
             self.reconcile, self.partner, self.bond_relay, self.unwind, self.queue, self.sweep, self.health, self.ttl)
         for step in steps:
@@ -1080,6 +1088,8 @@ class Keeper:
         failed = self.failed & {"reconcile", "partner"}
         if failed:
             return f"{', '.join(sorted(failed))} failed this round"
+        if getattr(self, "price_hold", None):
+            return self.price_hold
         held = sorted(c for c in self.codes if c in SETTLE_HOLD or c.startswith("recon."))
         if held:
             return "this round raised " + ", ".join(held)

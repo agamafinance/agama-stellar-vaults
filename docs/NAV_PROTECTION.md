@@ -140,9 +140,11 @@ paid `min(quote at request, value at processing)`.**
   (`Keeper.settle_hold`, `scripts/keeper.py`): the queue is paid only in a round whose own steps passed, in this
   order, (1) the reconciliation of the Safe's fund shares against the adapter's units at a pinned block and (2) the
   fund NAV read by the 6-RPC quorum. A fall being confirmed (`price.held`), an RPC disagreement (`nav.read`), a
-  stale or halted feed, or any Safe/adapter gap (`recon.*`) holds the queue for that round; held for more than an
+  stale or halted feed, a fall the oracle refused (its `min_interval`, or any `set_price` error: the higher price
+  would still be in force), or any Safe/adapter gap (`recon.*`) holds the queue for that round; held for more than an
   hour it alerts (`queue.held`). The contract keeps its own outer bound (`queue_max_age`, 24 h), so a keeper that
-  skips the check still cannot pay on an older price.
+  skips the check still cannot pay on an older price. This hold is the keeper's: `process_redeems` is open to anyone, so a
+  third party can still process during a held round (bounded by the price error and `queue_max_age`).
 - **Cadence.** One keeper round every 15 min serves the queue; investing is decided once an hour (1,000 USDC
   minimum; no cash reserve, `reserve_floor_bps` 0). The same on testnet and mainnet (`deploy/fly/fly.toml`, `fly.mainnet.toml`).
   Paying exits hourly would only delay holders: processing costs a Stellar fee, and the NAV is checked each round.
