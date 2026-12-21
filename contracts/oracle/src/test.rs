@@ -611,6 +611,29 @@ fn a_fall_is_dated() {
     assert_eq!(c.last_fall(&fshare()), T0 + 20);
 }
 
+#[test]
+fn falls_are_counted_and_a_restore_counts_as_one() {
+    // Audit 2026-12-21: a deferral compared `last_fall` with its own start,
+    // so a fall in the same second did not void it. A count tells them apart.
+    let (e, rep, c) = unlocking();
+    assert_eq!(c.fall_count(&fshare()), 0);
+    push(&e, &c, &rep, ONE * 1002 / 1000, T0 + 10);
+    assert_eq!(c.fall_count(&fshare()), 0);
+    push(&e, &c, &rep, ONE * 999 / 1000, T0 + 20);
+    assert_eq!(c.fall_count(&fshare()), 1);
+    // re-pushing the same target is no fall
+    push(&e, &c, &rep, ONE * 999 / 1000, T0 + 30);
+    assert_eq!(c.fall_count(&fshare()), 1);
+    // an owner restore replaces the release: counted, whatever its direction
+    let g = Address::generate(&e);
+    c.set_guardian(&Some(g.clone()));
+    c.halt(&g, &fshare());
+    e.ledger().set_timestamp(T0 + 40);
+    c.restore_price(&fshare(), &ONE, &(T0 + 40));
+    assert_eq!(c.fall_count(&fshare()), 2);
+    assert_eq!(c.last_fall(&fshare()), T0 + 40);
+}
+
 // ---------------------------------------------------------------- guardian
 
 #[test]
