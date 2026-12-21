@@ -225,8 +225,16 @@ fn balance(e: &Env, token_id: &Address) -> i128 {
 /// Hard ceiling on the fill tolerance the owner can configure.
 pub const MAX_SLIPPAGE_BPS: u32 = 500;
 
+/// Ceiling on `max_age`: 15 days, as the private-credit adapter (audit
+/// 2026-12-21: without it, valuations could use an arbitrarily old price).
+pub const MAX_PRICE_AGE: u64 = 15 * 86_400;
+
 fn validate(e: &Env, c: &Config) {
-    if c.max_age == 0 || c.max_slippage_bps > MAX_SLIPPAGE_BPS || c.bond == c.asset {
+    if c.max_age == 0
+        || c.max_age > MAX_PRICE_AGE
+        || c.max_slippage_bps > MAX_SLIPPAGE_BPS
+        || c.bond == c.asset
+    {
         panic_with_error!(e, AdapterError::InvalidConfig);
     }
 }
