@@ -64,43 +64,44 @@ jour = le keeper est arrêté** (healthchecks.io prévient aussi par mail quand 
 En plus des alertes, le keeper suit les événements du vault ([`scripts/activity.py`](../scripts/activity.py), à
 chaque tour, donc toutes les 15 min au plus) :
 
-- **tout de suite, avec son** : un dépôt ou une demande de rachat de 1 000 USDC ou plus (`ACTIVITY_BIG_USDC`). Pour une demande de rachat, le message dit si elle est déjà payée (assez d'USDC en caisse, payée dans le même tour) ou si elle attend la caisse ;
+- **tout de suite, avec son** : une demande de dépôt ou de rachat de 1 000 USDC ou plus (`ACTIVITY_BIG_USDC`) ;
 
 ```
-💰 Dépôt · Agama testnet
-50 000.00 USDC déposés par GALI…BBBB
-(49 900.00 agUSD reçus)
+💰 Demande de dépôt · Agama testnet
+50 000.00 USDC par GALI…BBBB
+Les agUSD seront remis au prochain règlement (24 h au plus en temps normal).
 https://stellar.expert/explorer/testnet/tx/…
 ```
 
 - **toutes les heures, sans son, seulement s'il s'est passé quelque chose** (`ACTIVITY_DIGEST_SECS`) : le
-  résumé de la période, avec les dépôts et les demandes de rachat par adresse (les 5 plus gros), les rachats
-  payés, les USDC réclamés, les entrées et sorties, et la valeur du vault.
+  résumé de la période, avec les demandes de dépôt et de rachat par adresse (les 5 plus grosses), les annulations, ce
+  qui a été réglé, ce qui attend encore et la valeur du vault.
 
 ```
 📊 Activité · Agama testnet
 Période : 1 h 00
 
-Dépôts : 2, total 50 200.00 USDC
+Demandes de dépôt : 2, total 50 200.00 USDC
   • GALI…BBBB : 50 000.00 USDC
   • GBOB…CCCC : 200.00 USDC
 Demandes de rachat : 1, total 150.00 agUSD
   • GBOB…CCCC : 150.00 agUSD
-Rachats traités : 1, total 151.00 USDC
+Rachats réglés : 1, total 151.00 USDC
 
-Entrées 50 200.00 USDC, demandes de sortie ≈ 150.00 USDC
+Demandes d'entrée 50 200.00 USDC, de sortie ≈ 150.00 USDC
 Valeur du vault maintenant : 50 100.00 USDC
+En attente de règlement : 200.00 USDC de dépôts, 0.00 agUSD de rachats
 ```
 
 - **une fois par 24 h, sans son, même un jour calme** (`ACTIVITY_DAY_SECS`) : le récap de la journée. Ce qui est
-  entré, ce qui est sorti (rachats payés), le solde net, et la variation de la valeur du vault séparée en flux
+  entré, ce qui est sorti (compté au règlement, pas à la demande), le solde net, et la variation de la valeur du vault séparée en flux
   (entrées moins sorties) et rendement (ce que le fonds a rapporté).
 
 ```
 🗓️ Récap 1 j 0 h · Agama testnet
 
-Entré : 50 200.00 USDC (2 dépôts, 2 déposants)
-Sorti : 151.00 USDC (1 rachat payé)
+Entré : 50 200.00 USDC (2 demandes, 2 déposants)
+Sorti : 151.00 USDC (1 règlement)
 Solde net : +50 049.00 USDC
 Demandes de rachat : 1, ≈ 150.00 USDC
 
@@ -109,8 +110,9 @@ Valeur du vault : 1 000.00 USDC → 51 060.00 USDC (+50 060.00 USDC)
 Prix de l'agUSD : 1.000000 → 1.003143 (+31.4 bp)
 ```
 
-Ce qui n'y figure pas : les achats et ventes d'agUSD dans la pool agUSD/USDC (ce ne sont pas des événements du
-vault) et les transferts d'agUSD entre personnes. Les seuils se changent sans redéployer le code :
+Ce qui n'y figure pas : la remise des agUSD et des USDC réglés (déjà comptés au règlement), les dépôts
+et rachats synchrones (fermés au lancement), les achats et ventes d'agUSD dans la pool agUSD/USDC (ce ne sont pas des
+événements du vault) et les transferts d'agUSD entre personnes. Les seuils se changent sans redéployer le code :
 `fly secrets set ACTIVITY_BIG_USDC=5000 -a agama-keeper-testnet`.
 
 ## Ce qui ne déclenche pas d'alerte, et pourquoi
@@ -145,9 +147,13 @@ publiée par le partenaire, et ne règle que si les deux concordent à 10 bps pr
 | Le vault la refuse pour une autre raison (garde-fous, pause) | 🔴 `valuation.refused` |
 | Proposée depuis plus d'1 h et toujours pas réglée (`SETTLE_DELAY`) | 🔴 `valuation.pending` |
 | Le watchdog n'a pas pu vérifier, ou sa transaction est refusée | 🟠 `settle.failed` |
+| Proposition remplacée plus de 3 fois sans règlement (nouvelles NAV) | 🟠 `valuation.replaced` |
 | Une valorisation est due mais le keeper la retient depuis plus d'1 h | 🟠 `valuation.held` |
 | Un rachat attend des USDC depuis plus de 3 jours (8 sur le mainnet, `REDEEM_WAIT_DAYS`) | 🟠 `redeem.waiting` |
 | Un versement à un déposant échoue deux tours de suite | 🟠 `claim.failed` |
+
+Si le partenaire publie sa NAV entre la proposition et la vérification, le watchdog refuse (`valuation.mismatch`) et le
+keeper propose le nouveau chiffre à son tour suivant, sans intervention.
 
 `valuation.mismatch` et `settle.failed` viennent du watchdog, les autres du keeper. Un rachat payé en partie n'est pas
 une alerte : le reste est payé aux règlements suivants, les plus anciens d'abord.
@@ -223,7 +229,8 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `ttl.failed` | À surveiller | La prolongation d'un contrat a échoué | Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend). |
 | `loss.budget` | À surveiller | Le budget de pertes est presque épuisé | Vérifier les derniers achats et ventes (prix, slippage). |
 | `valuation.pending` | URGENT | Une valorisation proposée n'est pas réglée | Lire les alertes du watchdog (règlement refusé, écart de valorisation) et vérifier qu'il tourne ; sinon le multisig règle lui-même (docs/RUNBOOK.md, section 7). |
-| `valuation.mismatch` | URGENT | La valorisation proposée ne correspond pas à celle du watchdog | Comparer les deux chiffres du détail avec la NAV sur Ethereum. Si la proposition est fausse, changer la clé du keeper ; si elle est juste, le multisig règle (docs/RUNBOOK.md, section 7). |
+| `valuation.mismatch` | URGENT | La valorisation proposée ne correspond pas à celle du watchdog | Si ça dure plus de 30 min : comparer les deux chiffres du détail avec la NAV sur Ethereum. Si la proposition est fausse, changer la clé du keeper ; si elle est juste, le multisig règle (docs/RUNBOOK.md, section 7). |
+| `valuation.replaced` | À surveiller | Une valorisation est reproposée sans cesse | Regarder pourquoi le watchdog ne règle pas (ses alertes, ses logs) et si la NAV du partenaire bouge vraiment aussi souvent. |
 | `valuation.gap` | URGENT | Valorisation refusée : trop loin de la valeur calculée par le vault | Vérifier la NAV sur Ethereum et le prix sur Stellar. Une forte hausse se résorbe en 7 jours (lissage de l'oracle) ; si la NAV est juste, le multisig peut relever la borne avec set_max_nav_gap_bps. |
 | `valuation.refused` | URGENT | Valorisation refusée par le vault | Lire le code d'erreur du détail. Si la variation est réelle (perte de crédit), le multisig propose avec owner_propose_valuation. |
 | `valuation.held` | À surveiller | Une valorisation est due mais retenue | Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur, valorisation encore valide que le watchdog doit expirer). |

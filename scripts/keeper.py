@@ -29,7 +29,8 @@ Each round:
    to the vault for the redemptions (--curator) and writes in the state what the partner cycle must still
    redeem; claims every settled request for its controller; proposes a valuation (free USDC + adapter
    positions at the partner's published NAV) when that NAV is newer than the last settlement or a request
-   waits for more than `--propose-every`. The watchdog settles it.
+   waits for more than `--propose-every`, and replaces it if a new NAV overtakes it before the
+   watchdog settles it.
 3. Health: valuation, halted feed, price age against the adapter's max_age,
    fill-loss budget use, unbooked USDC, in_transit unchanged for 20 h,
    reporter XLM balance. Each check is independent.
@@ -238,7 +239,7 @@ class Keeper(epochs.Epochs):
         self.proposal_open = True  # a valuation is proposed, or not known: nothing is invested meanwhile
         self.propose_every, self.settle_delay = a.propose_every, a.settle_delay
         self.redeem_wait_days, self.tolerance_bps = a.redeem_wait_days, a.tolerance_bps
-        self.settler = a.settler
+        self.repropose_every, self.settler, self.max_picks = a.repropose_every, a.settler, a.max_picks
         self.allow_stale_nav = a.allow_stale_nav
         if a.allow_stale_nav and self.net != "testnet":
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
@@ -1337,6 +1338,8 @@ def main():
     ap.add_argument("--status", help="JSON file the round's key figures are written to (daily report)")
     ap.add_argument("--propose-every", type=int, default=86_400,
                     help="propose a valuation when a request has waited this many seconds since the last settlement")
+    ap.add_argument("--repropose-every", type=int, default=900,
+                    help="least seconds between two proposals when a new NAV overtakes the pending one")
     ap.add_argument("--settle-delay", type=int, default=3600,
                     help="alert when a proposed valuation is not settled after this many seconds")
     ap.add_argument("--redeem-wait-days", type=float, default=3,
@@ -1355,8 +1358,11 @@ def main():
     ap.add_argument("--sweep-floor", type=float, default=10.0,
                     help="USDC under which nothing leaves, however long it waits (dust)")
     ap.add_argument("--settler", help="watch: identity of the vault's settler; settles the valuations it can verify")
+    ap.add_argument("--max-picks", type=int, default=epochs.MAX_PICKS,
+                    help="watch: most redemptions paid by one settlement")
     ap.add_argument("--tolerance-bps", type=float, default=10,
-                    help="watch: largest gap between a proposed valuation and the one computed here")
+                    help="largest gap between a proposed valuation and the one computed here: past it the watchdog "
+                         "does not settle, and the keeper replaces its proposal")
     ap.add_argument("--guardian", help="identity of the guardian: freezes on a Safe/adapter gap")
     ap.add_argument("--cycle-state", default="cycle-state.json",
                     help="partner_cycle state file (a redemption in flight is not a gap)")

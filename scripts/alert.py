@@ -188,11 +188,16 @@ CATALOG = {
                           f"tourne ; sinon le multisig règle lui-même ({RUNBOOK}, section 7).", True),
     "valuation.mismatch": (URGENT, "La valorisation proposée ne correspond pas à celle du watchdog",
                            "Le watchdog a recalculé la valeur du vault avec la NAV publiée par le partenaire et trouve "
-                           "un autre chiffre. Il ne règle pas. Clé du keeper compromise, ou NAV publiée entre les deux "
-                           "lectures ?",
-                           "Comparer les deux chiffres du détail avec la NAV sur Ethereum. Si la proposition est "
+                           "un autre chiffre. Il ne règle pas. Si le partenaire vient de publier une NAV, le keeper "
+                           "repropose tout seul en 15 à 30 min ; sinon, clé du keeper compromise ?",
+                           "Si ça dure plus de 30 min : comparer les deux chiffres du détail avec la NAV sur Ethereum. Si la proposition est "
                            f"fausse, changer la clé du keeper ; si elle est juste, le multisig règle ({RUNBOOK}, "
                            "section 7).", True),
+    "valuation.replaced": (WATCH, "Une valorisation est reproposée sans cesse",
+                           "Le keeper remplace sa proposition quand la NAV change avant le règlement. Il l'a fait plus de "
+                           "3 fois sans qu'aucune ne soit réglée.",
+                           "Regarder pourquoi le watchdog ne règle pas (ses alertes, ses logs) et si la NAV du "
+                           "partenaire bouge vraiment aussi souvent.", True),
     "valuation.gap": (URGENT, "Valorisation refusée : trop loin de la valeur calculée par le vault",
                       "La valeur à la NAV publiée par le partenaire s'écarte de la valeur calculée par le vault au prix "
                       "de l'oracle de plus que la borne max_nav_gap_bps. Aucun règlement n'est possible tant que "

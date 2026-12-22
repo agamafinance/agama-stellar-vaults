@@ -43,16 +43,17 @@ class Chain:
         self.epoch = {"deposit": 1, "redeem": 2}
         self.req = {"deposit": {}, "redeem": {}}  # controller -> [[epoch, amount]]
         self.claimable = {"deposit": {}, "redeem": {}}
-        self.events, self.sent, self.refuse, self.after = [], [], {}, {}
+        self.events = []
+        self.log = {"deposit": [], "redeem": []}  # the vault's request list: sequence number -> entry or None
+        self.sent, self.refuse, self.after, self.before = [], {}, {}, {}
         self.oracle_gap = 0  # the vault's live valuation less the one at the NAV
 
     # what users do
     def request(self, side, who, amount):
-        self.req[side].setdefault(who, []).append([self.epoch[side], amount])
-        if side == "redeem":
-            pass  # the shares stay in the supply until settled
-        self.events.append({"side": side, "who": who, "id": self.epoch[side], "n": amount, "t": self.now,
-                            "key": f"{len(self.events):06d}"})
+        old = sum(n for _, n in self.req[side].get(who, []))
+        self.log[side] = [None if e and e["controller"] == who else e for e in self.log[side]]
+        self.req[side][who] = [[self.epoch[side], old + amount]]  # increased: moved to the back, no longer frozen
+        self.log[side].append({"controller": who, "epoch": self.epoch[side], "requested_at": self.now})
 
     def total(self):
         return self.liquid + self.idle - self.unbooked + self.transit + self.units * self.nav // 10 ** 6
@@ -63,6 +64,12 @@ class Chain:
     # what the scripts read
     def view(self, contract, fn, *a):
         arg = a[-1] if a else None
+        for side, log in self.log.items():
+            if fn == f"{side}_request_bounds":
+                first = next((i for i, e in enumerate(log) if e), len(log))
+                return [first, len(log)]
+            if fn == f"{side}_request_at":
+                return copy.deepcopy(log[arg])
         for kind in ("pending", "claimable"):
             for side in ("deposit", "redeem"):
                 if fn == f"{kind}_{side}_request":
@@ -86,6 +93,8 @@ class Chain:
             raise RuntimeError(self.refuse[fn])
         if not send:
             return None
+        if fn in self.before:
+            self.before.pop(fn)()  # what another machine does just before this lands
         assert once or fn in ("allocate", "dispatch"), f"{fn} must not be retried blindly"
         getattr(self, "do_" + fn)(who, kw)
         self.sent.append((who, fn, kw))
@@ -98,17 +107,18 @@ class Chain:
             raise RuntimeError("Error(Contract, #3030) fresh")
         if abs(self.oracle_gap) * 10_000 > 50 * self.total():
             raise RuntimeError("Error(Contract, #3031) gap")
-        assert self.proposal is None, "proposed twice"
         self.proposal = kw["total_assets"]
         for side in self.epoch:
             self.epoch[side] += 2
 
     def do_expire_total_assets(self, who, kw):
-        assert who == "agv-settler"
+        assert who == "agv-settler" and kw == {"caller": ME}
         self.valid = False
 
     def do_settle(self, who, kw):
-        assert who == "agv-settler" and self.proposal == kw["total_assets"]
+        assert who == "agv-settler"
+        if self.proposal != kw["total_assets"]:
+            raise RuntimeError("Error(Contract, #3033) not the proposal")
         mode, picks = json.loads(kw["mode"]), json.loads(kw["redeem_picks"])
         keys = [epochs.address_key(p[0]) for p in picks]
         assert keys == sorted(set(keys)), "picks not strictly ascending"
@@ -131,6 +141,8 @@ class Chain:
             self.claimable["redeem"][c] = self.claimable["redeem"].get(c, 0) + shares
             self.liquid -= assets
             self.supply -= shares
+            self.events.append({"topic": [json.dumps({"symbol": "redeem_picked"}), json.dumps({"address": c})],
+                                "value": json.dumps({"map": []})})
         self.settled_total, self.proposal = self.total(), None
 
     def take(self, side, who, n):
@@ -139,10 +151,17 @@ class Chain:
             r[1] -= cut
             n -= cut
         self.req[side][who] = [r for r in self.req[side].get(who, []) if r[1]]
+        left = {e for e, _ in self.req[side][who]}
+        if side == "deposit":  # stays listed until claimed
+            return
+        self.log[side] = [None if e and e["controller"] == who and e["epoch"] not in left else e
+                          for e in self.log[side]]
 
     def do_deposit(self, who, kw):
         assert kw["receiver"] == kw["from"] and kw["operator"] == ME
         assert self.claimable["deposit"].pop(kw["from"]) == kw["assets"]
+        if not self.req["deposit"].get(kw["from"]):
+            self.log["deposit"] = [None if e and e["controller"] == kw["from"] else e for e in self.log["deposit"]]
 
     def do_redeem(self, who, kw):
         assert kw["receiver"] == kw["owner"] and kw["operator"] == ME
@@ -180,6 +199,7 @@ class Machine:
         k.net, k.caller, k.curator, k.operator, k.settler = "testnet", "agv-keeper", "agv-curator", "agv-operator", None
         k.c = {"vault": "VAULT", "allocationEngine": "ENGINE", "privateCreditAdapter": "ADAPTER", "oracle": "O"}
         k.d, k.share_dec = {"usdc": "USDC"}, 6
+        k.repropose_every, k.max_picks = 900, 30
         k.propose_every, k.settle_delay, k.redeem_wait_days, k.tolerance_bps = DAY, 3600, 3, 10
         k.sweep_min, k.sweep_floor, k.sweep_every, k.sweep_max_wait = 1000 * ONE, 10 * ONE, 3600, DAY
         if self.watch:
@@ -208,14 +228,11 @@ class Base(unittest.TestCase):
     def setup(self, **kw):
         self.chain = c = Chain(**kw)
         self.keeper, self.dog = Machine(c), Machine(c, watch=True)
-
         def fetch(url, vault, cursor):
-            new = [e for i, e in enumerate(c.events) if i >= (cursor if cursor < 10 ** 6 else 0)]
-            return new, len(c.events), None
+            return c.events[0 if cursor >= 10 ** 6 else cursor:], len(c.events), None
         for p in (mock.patch.object(activity, "fetch", side_effect=fetch),
                   mock.patch.object(activity, "rpc", return_value={"oldestLedger": 10 ** 6}),
-                  mock.patch.object(epochs, "request_events", side_effect=lambda raw, vault: [
-                      (e["side"], e["who"], e["key"], {"id": e["id"], "n": e["n"], "t": e["t"]}) for e in raw]),
+                  mock.patch.object(activity, "decode", side_effect=lambda bs: [json.loads(b) for b in bs]),
                   mock.patch.object(epochs.time, "time", side_effect=lambda: c.now),
                   mock.patch.object(epochs.time, "sleep")):
             p.start()
@@ -454,7 +471,34 @@ class Settle(Base):
         c.request("redeem", ALICE, 30 * ONE)
         c.request("redeem", BOB, 10 * ONE)
         self.dog.round()
-        self.assertEqual(json.loads(c.sent[-1][2]["redeem_picks"]), [[ALICE, str(20 * ONE)]])
+        self.assertEqual(json.loads(c.sent[-1][2]["redeem_picks"]), [])  # increased: Alice waits for the next one
+        self.keeper.round()
+        c.now += DAY + 1
+        self.keeper.round()
+        self.dog.round()
+        self.assertEqual(json.loads(c.sent[-1][2]["redeem_picks"]), [[ALICE, str(50 * ONE)], [BOB, str(10 * ONE)]])
+
+    def test_a_deposit_after_the_freeze_is_not_counted_on(self):
+        c = self.setup(liquid=0, units=1000 * 10 ** 6)
+        c.request("deposit", BOB, 10 * ONE)
+        c.request("redeem", ALICE, 60 * ONE)
+        self.keeper.round()
+        c.request("deposit", BOB, 50 * ONE)
+        self.assertEqual(self.dog.round().codes, set())
+        self.assertEqual(json.loads(c.sent[-1][2]["mode"]), "None")  # Bob's increase unfroze it all
+
+    def test_requests_older_than_any_event_retention(self):
+        c = self.setup(liquid=0, units=1000 * 10 ** 6)
+        self.settled()
+        c.request("redeem", ALICE, 60 * ONE)
+        c.now += 40 * DAY
+        c.liquid = 60 * ONE
+        c.units -= 60 * 10 ** 6
+        self.keeper.disk.clear()  # and both machines start from nothing
+        self.dog.disk.clear()
+        self.keeper.round()
+        self.dog.round()
+        self.assertEqual(c.claimable["redeem"], {ALICE: 60 * ONE})
 
     def test_crash_after_settling_does_not_settle_again(self):
         c = self.setup(liquid=100 * ONE)
@@ -490,16 +534,6 @@ class Picks(unittest.TestCase):
         picks = epochs.choose_picks([(contract, 1, 1), (high, 1, 2), (low, 1, 3)], 10 * ONE, 10, 10)
         self.assertEqual([p[0] for p in picks], [low, high, contract])
 
-    def test_a_new_request_does_not_inherit_an_old_age(self):
-        ev = {"a": {"id": 1, "n": 100, "t": 10}, "b": {"id": 3, "n": 50, "t": 90}}
-        self.assertEqual(epochs.lots(50, ev), [("b", 3, 50, 90)])  # the old one was paid or cancelled
-        self.assertEqual(epochs.lots(80, ev), [("b", 3, 50, 90), ("a", 1, 30, 10)])
-        self.assertEqual(epochs.lots(170, ev)[-1], (None, None, 20, 9))
-
-    def test_a_top_up_waits_for_its_own_turn(self):
-        frozen = [(ALICE, 1 * ONE, 1), (ALICE, 90 * ONE, 3), (BOB, 50 * ONE, 2)]
-        self.assertEqual(dict(epochs.choose_picks(frozen, 60 * ONE, 10, 10)), {ALICE: 10 * ONE, BOB: 50 * ONE})
-
     def test_never_above_the_budget(self):
         for total, supply in ((1003, 1000), (999, 1000), (7 * ONE + 3, 5 * ONE)):
             for budget in (ONE, 3 * ONE + 1, 12 * ONE):
@@ -509,14 +543,15 @@ class Picks(unittest.TestCase):
     def test_batch_is_capped(self):
         frozen = [(account(n), ONE, n) for n in range(epochs.MAX_PICKS + 5)]
         self.assertEqual(len(epochs.choose_picks(frozen, 10 ** 12, 10, 10)), epochs.MAX_PICKS)
+        self.assertEqual([p[0] for p in epochs.choose_picks(frozen, 10 ** 12, 10, 10, 2)], [account(0), account(1)])
 
 
 class Claims(Base):
     def both(self):
         c = self.setup(liquid=100 * ONE)
         c.claimable = {"deposit": {ALICE: 5 * ONE}, "redeem": {BOB: 7 * ONE}}
-        for side, who in (("deposit", ALICE), ("redeem", BOB)):
-            c.events.append({"side": side, "who": who, "id": 1, "n": 1, "t": c.now - 9 * DAY, "key": who})
+        # settled: the vault no longer lists them, the keeper saw them while they were pending
+        self.keeper.disk["controllers"] = {"vault": "VAULT", "cursor": 0, "deposit": [ALICE], "redeem": [BOB]}
         self.settled()
         return c
 
@@ -524,6 +559,53 @@ class Claims(Base):
         c = self.both()
         self.keeper.round()
         self.assertEqual(c.fns(), ["deposit", "redeem"])  # do_* check receiver == controller
+
+    def paid_unseen(self):
+        """Carol asked and was paid whole between two keeper rounds: she is in no list any more."""
+        c = self.setup(liquid=100 * ONE)
+        c.request("redeem", CAROL, 5 * ONE)
+        c.proposal, c.epoch["redeem"] = 100 * ONE, 4
+        self.dog.round()
+        self.assertEqual(c.view("VAULT", "redeem_request_bounds"), [1, 1])
+        c.sent.clear()
+        return c
+
+    def test_a_redemption_paid_unseen_is_claimed_from_the_event(self):
+        c = self.paid_unseen()
+        self.settled()
+        self.keeper.round()
+        self.assertEqual(c.fns(), ["redeem"])
+        self.keeper.round()
+        self.keeper.round()
+        self.assertEqual(self.keeper.disk["controllers"]["redeem"], [])
+
+    def test_a_node_behind_does_not_make_the_keeper_forget(self):
+        c = self.paid_unseen()
+        self.settled()
+        owed, c.claimable["redeem"] = c.claimable["redeem"], {}
+        self.keeper.round()
+        c.claimable["redeem"] = owed
+        self.keeper.round()
+        self.assertEqual(c.fns(), ["redeem"])
+
+    def test_the_picked_controller_survives_a_restart_and_the_event_retention(self):
+        c = self.paid_unseen()
+        self.settled()
+        c.refuse["redeem"] = "Error(Contract, #13) trustline missing"
+        self.keeper.round()
+        c.refuse.clear()
+        c.events.clear()  # aged out
+        with mock.patch.object(activity, "fetch", side_effect=RuntimeError("startLedger must be within range")):
+            k = self.keeper.round()
+        self.assertEqual(c.fns(), ["redeem"])
+        self.assertIn("WARN", [level for level, _ in k.logs])
+
+    def test_unreadable_events_do_not_stop_the_round(self):
+        c = self.both()
+        with mock.patch.object(activity, "fetch", side_effect=RuntimeError("rpc down")):
+            k = self.keeper.round()
+        self.assertEqual((c.fns(), k.failed), (["deposit", "redeem"], set()))
+        self.assertEqual(self.keeper.disk["controllers"]["cursor"], 0)
 
     def test_crash_between_two_claims(self):
         c = self.both()
@@ -567,8 +649,14 @@ class ExitPlan(Base):
     def test_unreadable_requests_leave_no_plan_and_move_nothing(self):
         c = self.setup(liquid=5000 * ONE)
         self.keeper.disk["exit_plan"] = {"time": c.now, "missing": 5, "need": 5, "requests": {"x": 5}}
-        with mock.patch.object(activity, "fetch", side_effect=RuntimeError("rpc down")):
-            self.keeper.round()
+        real = c.view
+
+        def view(contract, fn, *a):
+            if fn == "redeem_request_bounds":
+                raise RuntimeError("rpc down")
+            return real(contract, fn, *a)
+        c.view = view
+        self.keeper.round()
         self.assertIsNone(self.keeper.disk["exit_plan"])
         self.assertEqual(c.sent, [])
 
@@ -669,6 +757,21 @@ class Unwind(Base):
         self.run_cycle()
         self.assertEqual(len(self.asks), 2)
         self.assertAlmostEqual(self.asks[1] / 1e6, 50, delta=0.5)
+
+    def test_the_same_holder_asking_again_after_a_payment(self):
+        c = self.setup_exit()
+        self.keeper.round()
+        self.run_cycle()
+        c.now += DAY + 1
+        self.keeper.round()
+        self.dog.round()
+        self.keeper.round()
+        self.run_cycle()  # paid: nothing covered any more
+        c.request("redeem", ALICE, 80 * ONE)
+        c.now += 900
+        self.keeper.round()
+        self.run_cycle()
+        self.assertEqual(len(self.asks), 2)
 
     def test_the_rest_after_the_daily_limit(self):
         c = self.setup_exit()
@@ -802,27 +905,151 @@ class WholeCycle(Base):
         self.assertEqual(self.keeper.disk["exit_plan"]["missing"], 60 * ONE)
 
 
-class Events(unittest.TestCase):
-    def test_requests_are_read_and_the_rest_ignored(self):
-        def addr(a):
-            return {"address": a}
+class Replace(Base):
+    """A NAV published between the proposal and the settlement."""
 
-        def m(**kw):
-            return {"map": [{"key": {"symbol": k}, "val": v} for k, v in kw.items()]}
+    def overtaken(self):
+        c = self.setup(units=1000 * 10 ** 6)
+        self.keeper.round()
+        c.now += 60
+        c.nav, c.nav_ts = ONE + 20_000, c.now  # +20 bps
+        self.assertIn("valuation.mismatch", self.dog.round().codes)
+        return c
 
-        def ev(i, topics, value):
-            return {"id": f"{i}", "topic": [json.dumps(t) for t in topics], "value": json.dumps(value),
-                    "ledgerClosedAt": "2026-12-22T00:00:00Z"}
-        raw = [ev(1, [{"symbol": "deposit_requested"}, addr(ALICE), addr(BOB)], m(id={"u64": "3"}, assets={"i128": "50"})),
-               ev(2, [{"symbol": "redeem_request"}, addr(ALICE)], m(request_id={"u64": 4}, shares={"i128": "7"})),
-               ev(3, [{"symbol": "redeem_request_cancelled"}, addr(ALICE)], m(shares={"i128": "7"})),
-               ev(4, [{"symbol": "transfer"}, addr(ALICE), addr("CVAULT")], {"i128": "7"})]
-        with mock.patch.object(activity, "decode", side_effect=lambda bs: [json.loads(b) for b in bs]):
-            got = epochs.request_events(raw, "CVAULT")
-        t = 1_797_897_600
-        self.assertEqual(got, [("deposit", ALICE, "1", {"id": 3, "n": 50, "t": t}),
-                               ("deposit", BOB, "1", {"id": 3, "n": 50, "t": t}),
-                               ("redeem", ALICE, "2", {"id": 4, "n": 7, "t": t})])
+    def test_replaced_then_settled_without_the_multisig(self):
+        c = self.overtaken()
+        c.now += 900
+        self.keeper.round()
+        self.assertEqual(self.dog.round().codes, set())
+        self.assertEqual(c.fns(), ["propose_valuation", "propose_valuation", "settle"])
+        self.assertEqual(c.settled_total, 1000 * (ONE + 20_000))
+        self.keeper.round()
+        self.assertEqual(len(c.sent), 3)  # the new NAV is the settled one: nothing more is due
+
+    def test_not_more_often_than_the_limit_even_after_a_restart(self):
+        c = self.overtaken()
+        for _ in range(3):  # a new Keeper from the state file each time
+            c.now += 200
+            self.keeper.round()
+        self.assertEqual(len(c.sent), 1)
+        c.now += 300
+        self.keeper.round()
+        self.assertEqual(len(c.sent), 2)
+        c.nav += 20_000
+        c.now += 800
+        self.keeper.round()
+        self.assertEqual(len(c.sent), 2)
+
+    def test_within_tolerance_it_stands(self):
+        c = self.setup(units=1000 * 10 ** 6)
+        self.keeper.round()
+        c.nav += 5_000
+        c.now += 900
+        self.keeper.round()
+        self.assertEqual(len(c.sent), 1)
+
+    def test_held_like_a_first_proposal(self):
+        c = self.overtaken()
+        c.now += 900
+        self.keeper.round(codes={"price.held"})
+        self.assertEqual(len(c.sent), 1)
+
+    def test_more_than_three_times_alerts_and_the_delay_runs_from_the_first(self):
+        c = self.overtaken()
+        for i in range(4):
+            c.now += 900
+            c.nav += 20_000
+            k = self.keeper.round()
+            self.assertEqual("valuation.replaced" in k.codes, i == 3, i)
+        self.assertEqual(len(c.sent), 5)
+        c.now += 300
+        self.assertLessEqual({"valuation.replaced", "valuation.pending"}, self.keeper.round().codes)
+        self.dog.round()
+        self.assertEqual(self.keeper.round().codes, set())
+
+    def test_the_owners_number_stands(self):
+        c = self.setup(units=1000 * 10 ** 6)
+        self.settled()
+        c.proposal = 900 * ONE  # a credit loss, by owner_propose_valuation
+        self.keeper.round()
+        c.now += 5000
+        self.keeper.round()
+        self.assertEqual(c.proposal, 900 * ONE)
+
+    def test_settled_just_before_the_replacement_lands(self):
+        c = self.overtaken()
+        c.now += 900
+        c.before["propose_valuation"] = lambda: c.do_settle("agv-settler", {
+            "total_assets": c.proposal, "mode": '"None"', "redeem_picks": "[]"})
+        k = self.keeper.round()
+        self.assertEqual(k.codes, set())
+        self.assertEqual(k.s["settled"]["total"], 1000 * ONE)
+        self.assertEqual((k.s["proposal"]["again"], k.s["proposal"]["first"]), (0, c.now))  # a proposal of its own
+        self.dog.round()
+        self.assertIsNone(c.proposal)
+
+    def test_settled_just_before_and_the_vault_refuses_ours(self):
+        c = self.overtaken()
+        c.now += 900
+
+        def settle():
+            c.do_settle("agv-settler", {"total_assets": c.proposal, "mode": '"None"', "redeem_picks": "[]"})
+            c.valid = True  # a lifespan is set: no proposal while it is fresh
+        c.before["propose_valuation"] = settle
+        k = self.keeper.round()
+        self.assertEqual(k.codes, set())
+        self.assertIsNone(k.s["proposal"])
+        self.assertEqual(k.s["settled"]["total"], 1000 * ONE)
+
+    def test_replaced_while_the_watchdog_settles(self):
+        c = self.setup(units=1000 * 10 ** 6)
+        self.keeper.round()
+        c.before["settle"] = lambda: c.do_propose_valuation("agv-keeper", {"total_assets": 1000 * ONE + 1})
+        self.assertEqual(self.dog.round().codes, set())  # refused by the vault, and no alert
+        self.dog.round()
+        self.assertIsNone(c.proposal)
+
+    def test_a_refused_replacement_leaves_the_first(self):
+        c = self.overtaken()
+        c.now += 900
+        c.oracle_gap = -10 * ONE
+        self.assertIn("valuation.gap", self.keeper.round().codes)
+        c.oracle_gap = 0
+        c.now += 900
+        self.keeper.round()
+        self.assertEqual(c.proposal, 1000 * (ONE + 20_000))
+
+    def test_crash_once_it_landed(self):
+        c = self.overtaken()
+        c.now += 900
+        c.after["propose_valuation"] = Crash()
+        with self.assertRaises(Crash):
+            self.keeper.round()
+        k = self.keeper.round()
+        self.assertEqual((len(c.sent), k.s["proposal"]["again"], k.s["proposal"]["mine"]), (2, 1, True))
+
+    def test_crash_and_it_never_landed(self):
+        c = self.overtaken()
+        c.now += 900
+        c.refuse["propose_valuation"] = "connection reset"
+        self.keeper.round()
+        c.refuse.clear()
+        c.now += 60
+        self.keeper.round()  # it can still land
+        self.assertEqual(len(c.sent), 1)
+        c.now += 900
+        self.keeper.round()
+        self.assertEqual(c.proposal, 1000 * (ONE + 20_000))
+
+    def test_crash_and_it_landed_late(self):
+        c = self.overtaken()
+        c.now += 900
+        c.refuse["propose_valuation"] = "connection reset"
+        self.keeper.round()
+        c.now += 60
+        self.keeper.round()
+        c.proposal = 1000 * (ONE + 20_000)
+        self.assertTrue(self.keeper.round().s["proposal"]["mine"])
 
 
 if __name__ == "__main__":

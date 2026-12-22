@@ -711,7 +711,8 @@ class Cycle:
         if plan["time"] <= done["at"]:
             log("INFO", "partner: exit plan already used or older than the last redemption; next round")
             return 0
-        done["requests"] = {k: n for k, n in done["requests"].items() if k in plan["requests"]}
+        # what was paid or cancelled since is no longer covered: a later request of the same holder counts as new
+        done["requests"] = {k: min(n, plan["requests"][k]) for k, n in done["requests"].items() if k in plan["requests"]}
         total = sum(plan["requests"].values())
         if plan["missing"] <= 0 or total <= 0:
             return 0
