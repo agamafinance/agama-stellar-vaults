@@ -53,7 +53,7 @@ Prix de l'agUSD : 1.000412 USDC
 Prix de la part du fonds : 1.0123000, publié il y a 12 min
 Safe 786.493487 parts, adaptateur 786.493487 unités : concordent
 Demandes en attente : 200.00 USDC de dépôts, 0.00 agUSD de rachats
-XLM du reporter : 9 812.40
+XLM le plus bas : 9 812.40 (reporter)
 ```
 
 S'il reste des problèmes en cours, le rapport commence par 🟠 et les liste. **Pas de rapport pendant plus d'un
@@ -225,7 +225,8 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `keeper.down` | URGENT | Le keeper semble arrêté | fly status puis fly logs sur l'app du keeper ; redémarrer la machine. |
 | `config.secret` | URGENT | Un secret manque : la machine ne tourne pas | fly secrets set sur l'application concernée, puis redémarrer. |
 | `config.deployment` | URGENT | Fichier de déploiement incomplet | Corriger deployments/*.json et redéployer la machine. |
-| `xlm.low` | À surveiller | Le compte reporter manque de XLM | Envoyer des XLM au compte reporter. |
+| `xlm.low` | À surveiller | Un compte de service manque de XLM | Envoyer des XLM au compte nommé dans le détail. |
+| `network.rent` | À surveiller | Le stockage devient cher sur Stellar | Recharger les comptes de service en XLM et suivre le vote des validateurs sur la cible. |
 | `ttl.failed` | À surveiller | La prolongation d'un contrat a échoué | Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend). |
 | `loss.budget` | À surveiller | Le budget de pertes est presque épuisé | Vérifier les derniers achats et ventes (prix, slippage). |
 | `valuation.pending` | URGENT | Une valorisation proposée n'est pas réglée | Lire les alertes du watchdog (règlement refusé, écart de valorisation) et vérifier qu'il tourne ; sinon le multisig règle lui-même (docs/RUNBOOK.md, section 7). |

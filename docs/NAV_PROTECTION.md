@@ -95,7 +95,7 @@ Copied from Maple (exits net of unrealized losses), Mellow (suspicious reports w
 The vault's own gates (`trade_max_age` 6 h, `queue_max_age` 24 h) are gone with the operations they protected: no
 operation is priced from the oracle any more.
 
-The keeper re-pushes an unchanged price every 2 h (`REFRESH=7200` on the Fly apps; each push costs about 0.12 XLM).
+The keeper re-pushes an unchanged price every 2 h (`REFRESH=7200` on the Fly apps; the cost is storage rent, docs/MAINNET.md, "Rent").
 
 ### 4. A reporter that cannot move the price up alone
 
