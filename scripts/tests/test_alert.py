@@ -144,7 +144,7 @@ class Tee(Base):
         self.assertEqual(len(self.posts), 1)
         self.tee("keeper", ["INFO reporter balance 100 XLM"])
         self.assertEqual(len(self.posts), 2)
-        self.assertTrue(self.posts[1][0].startswith("✅ Résolu · Agama test\nLe compte reporter manque de XLM"))
+        self.assertTrue(self.posts[1][0].startswith("✅ Résolu · Agama test\nUn compte de service manque de XLM"))
         self.tee("keeper", ["x ALERT [xlm.low] 3 XLM"])  # comes back: announced again at once
         self.assertEqual(len(self.posts), 3)
 
@@ -190,7 +190,7 @@ class Summary(Base):
         p = os.path.join(self.dir, "status.json")
         import json
         st = dict(total=1000.0, liquid=10.0, supply=990.0, price=1.0123, price_age=600, safe_shares=5.0,
-                  adapter_units=5.0, in_flight=0.0, queue_shares=20.0, pending_deposits=5.0, reporter_xlm=900.0, time=NOW - 60)
+                  adapter_units=5.0, in_flight=0.0, queue_shares=20.0, pending_deposits=5.0, xlm={"reporter": 900.0, "settler": 800.0}, time=NOW - 60)
         st.update(kw)
         with open(p, "w") as f:
             json.dump(st, f)
@@ -216,7 +216,7 @@ class Summary(Base):
         alert.summary(self.status(adapter_units=6.0), now=NOW)
         text = self.posts[-1][0]
         self.assertIn("🟠 Rapport quotidien", text)
-        self.assertIn("• Le compte reporter manque de XLM (depuis 2 h 00)", text)
+        self.assertIn("• Un compte de service manque de XLM (depuis 2 h 00)", text)
         self.assertIn("écart de 1.000000", text)
 
     def test_stale_or_missing_figures(self):

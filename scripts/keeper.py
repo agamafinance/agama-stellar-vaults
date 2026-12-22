@@ -123,6 +123,11 @@ NAV_FREEZE_BPS = 50    # either way: freeze at once (a rise past 30 bps cannot e
 NAV_GAP_SECS = 45 * 60  # how long a gap may last (two keeper rounds of 15 min plus margin)
 NAV_JUMP_BPS = 50      # the fund's own NAV moving this much between two reads: alert (bad source?)
 TTL_LEDGERS = 1_036_800  # 60 days
+TTL_DEFER = 30 * 86_400
+XLM_ROLES = ("reporter", "valuationManager", "settler", "curator", "operator", "guardian")
+RENT_FLOOR = 1000  # stroops per KB, the protocol's minimum
+RENT_HIGH = 20 * RENT_FLOOR  # twice the rate of a network exactly at its state target
+RENT_WARN_FILL = 0.9
 # Etherfuse bond price (bond_relay): Etherfuse's public lookup, one price per FX provider. The bond feed is
 # trusted (oracle guard `confirm: false`): no confirmer, but still bounded by the window and refused when stale.
 ETHERFUSE_COST = "https://api.etherfuse.com/lookup/tokens/cost/{symbol}"
@@ -244,6 +249,8 @@ class Keeper(epochs.Epochs):
         if a.allow_stale_nav and self.net != "testnet":
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
         self.min_xlm = a.min_xlm
+        self.accounts = {r: d.get(r) for r in XLM_ROLES}
+        self._rent = None
         self.state_file = a.state
         self.curator = a.curator
         self.operator = a.operator
@@ -770,7 +777,7 @@ class Keeper(epochs.Epochs):
         a = self.c["privateCreditAdapter"]
         checks = [("valuation", self.check_valuation), ("mode", self.check_mode), ("feed", self.check_feed),
                   ("loss budget", lambda: self.check_loss_budget(a)), ("unbooked", lambda: self.check_unbooked(a)),
-                  ("in transit", lambda: self.check_transit(a)), ("reporter balance", self.check_reporter_xlm)]
+                  ("in transit", lambda: self.check_transit(a)), ("XLM balances", self.check_xlm), ("network rent", self.check_rent)]
         for name, fn in checks:
             try:
                 fn()
@@ -844,14 +851,37 @@ class Keeper(epochs.Epochs):
         else:
             self.log("INFO", f"in_transit {v / ONE:.2f} USDC, unchanged for {stuck // 60} min")
 
-    def check_reporter_xlm(self):
-        out = sh(["stellar", "ledger", "entry", "fetch", "account", "--network", self.net,
-                  "--account", self.reporter])
-        bal = int(json.loads(out)["entries"][0]["val"]["account"]["balance"]) / ONE
-        self.status["reporter_xlm"] = bal
-        msg = f"reporter balance {bal:,.2f} XLM (threshold {self.min_xlm})"
-        if bal < self.min_xlm:
-            self.alert("xlm.low", msg)
+    def check_xlm(self):
+        """Every account that signs for the vault: the settler runs dry as easily as the reporter."""
+        low, seen = [], {}
+        for role in XLM_ROLES:
+            acc = self.accounts.get(role) or (self.reporter if role == "reporter" else None)
+            if not acc or acc in seen:
+                continue
+            out = sh(["stellar", "ledger", "entry", "fetch", "account", "--network", self.net, "--account", acc])
+            seen[acc] = bal = int(json.loads(out)["entries"][0]["val"]["account"]["balance"]) / ONE
+            self.status.setdefault("xlm", {})[role] = bal
+            if bal < self.min_xlm:
+                low.append(f"{role} {bal:,.2f}")
+        if low:
+            self.alert("xlm.low", f"under {self.min_xlm:,.0f} XLM: {', '.join(low)}")
+        else:
+            self.log("INFO", f"XLM balances all above {self.min_xlm:,.0f}: "
+                             + ", ".join(f"{r} {b:,.0f}" for r, b in self.status.get("xlm", {}).items()))
+
+    def rent(self):
+        """(rent in stroops per KB, network state / its target), read once per round."""
+        if self._rent is None:
+            out = sh(["stellar", "network", "settings", "--internal", "--network", self.net, "--output", "json"])
+            self._rent = rent_rate(json.loads(out))
+        return self._rent
+
+    def check_rent(self):
+        rate, fill = self.rent()
+        msg = f"network state at {fill * 100:.1f}% of its target, rent {rate:,.0f} stroops/KB ({rate / RENT_FLOOR:,.0f}x the floor)"
+        # testnet sits above its target at times: normal there, and nothing to do about it
+        if fill >= RENT_WARN_FILL and self.net != "testnet":
+            self.alert("network.rent", msg)
         else:
             self.log("INFO", msg)
 
@@ -1087,8 +1117,19 @@ class Keeper(epochs.Epochs):
                 self.alert("freeze.failed", f"freeze: {fn} on {cid[:8]} failed: {str(e).strip()[-200:]}")
 
     def ttl(self):
-        if time.time() - self.s["last_ttl"] < 86_400:
+        age = time.time() - self.s["last_ttl"]
+        if age < 86_400:
             return
+        # each pass leaves 60 days: while the network's rent is out of proportion, wait, down to 30 days left
+        if age < TTL_DEFER:
+            try:
+                rate, _ = self.rent()
+            except Exception as e:
+                self.log("WARN", f"ttl: rent unknown, extending anyway: {str(e).strip()[-120:]}")
+            else:
+                if rate > RENT_HIGH:
+                    self.log("INFO", f"ttl: rent {rate / RENT_FLOOR:,.0f}x the floor, extension put off")
+                    return
         hashes = {}
         ok = True
         for name, cid in self.c.items():
@@ -1319,6 +1360,18 @@ def host(url):
     return url.split("//", 1)[-1].split("/", 1)[0]
 
 
+def rent_rate(settings):
+    """(stroops per KB, state size / target) from `stellar network settings --internal`: linear up to the target,
+    then growth_factor times steeper, which multiplies the rent by hundreds within 1% above it."""
+    d = {k: v for e in settings["updated_entry"] for k, v in e.items()}
+    c, window = d["contract_ledger_cost_v0"], [int(x) for x in d["live_soroban_state_size_window"]]
+    low, high = int(c["rent_fee1_kb_soroban_state_size_low"]), int(c["rent_fee1_kb_soroban_state_size_high"])
+    fill = sum(window) / len(window) / int(c["soroban_state_target_size_bytes"])
+    if fill < 1:
+        return max(RENT_FLOOR, low + (high - low) * fill), fill
+    return high + (high - low) * int(c["soroban_state_rent_fee_growth_factor"]) * (fill - 1), fill
+
+
 def check_nav_layout(out, block_ts):
     """weeklyFundNav returns the static tuple (uint256 week, uint256 timestamp,
     int/uint256 nav): exactly three words, a timestamp not after the block."""
@@ -1354,7 +1407,7 @@ def main():
                     help="alert when a proposed valuation is not settled after this many seconds")
     ap.add_argument("--redeem-wait-days", type=float, default=3,
                     help="alert when a redemption has waited for liquidity for more than this many days")
-    ap.add_argument("--min-xlm", type=float, default=50.0, help="alert below this reporter XLM balance")
+    ap.add_argument("--min-xlm", type=float, default=50.0, help="alert when a signing account holds less XLM")
     ap.add_argument("--allow-stale-nav", action="store_true",
                     help="relay even when the partner's fund NAV is older than 14 days (testnet staging)")
     ap.add_argument("--curator", help="identity allowed to allocate; enables the sweep with --operator")

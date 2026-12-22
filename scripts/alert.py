@@ -170,9 +170,14 @@ CATALOG = {
     "config.deployment": (URGENT, "Fichier de déploiement incomplet",
                           "Le fichier de déploiement ne décrit pas le Safe.",
                           "Corriger deployments/*.json et redéployer la machine.", False),
-    "xlm.low": (WATCH, "Le compte reporter manque de XLM",
-                "Sans XLM, le keeper ne pourra plus payer ses transactions.",
-                "Envoyer des XLM au compte reporter.", True),
+    "xlm.low": (WATCH, "Un compte de service manque de XLM",
+                "Sans XLM, ce compte ne pourra plus payer ses transactions : prix, valorisations, règlements ou "
+                "placements s'arrêtent.",
+                "Envoyer des XLM au compte nommé dans le détail.", True),
+    "network.rent": (WATCH, "Le stockage devient cher sur Stellar",
+                     "L'état du réseau approche de sa taille cible. Au-delà, le loyer payé à chaque écriture est "
+                     "multiplié par des centaines, pour nous comme pour les déposants.",
+                     "Recharger les comptes de service en XLM et suivre le vote des validateurs sur la cible.", True),
     "ttl.failed": (WATCH, "La prolongation d'un contrat a échoué",
                    "Les contrats Soroban doivent être prolongés régulièrement ; une tentative a échoué.",
                    "Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend).", False),
@@ -503,8 +508,9 @@ def summary(path, now=None):
     if st.get("pending_deposits") is not None:
         lines.append(f"Demandes en attente : {fnum(st['pending_deposits'])} USDC de dépôts, "
                      f"{fnum(st.get('queue_shares', 0))} agUSD de rachats")
-    if st.get("reporter_xlm") is not None:
-        lines.append(f"XLM du reporter : {fnum(st['reporter_xlm'])}")
+    if st.get("xlm"):
+        role, bal = min(st["xlm"].items(), key=lambda x: x[1])
+        lines.append(f"XLM le plus bas : {fnum(bal)} ({role})")
     if not st:
         lines.append("Chiffres indisponibles : le keeper n'a pas encore écrit son état.")
     elif st.get("time") and now - st["time"] > 3 * 3600:
