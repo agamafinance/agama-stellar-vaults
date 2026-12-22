@@ -69,6 +69,10 @@ fn deploy<'a>() -> System<'a> {
             usdc_id.clone(),
             String::from_str(&e, "Agama USD"),
             String::from_str(&e, "agUSD"),
+            owner.clone(),
+            owner.clone(),
+            owner.clone(),
+            agama_vault::FeeRates::default(),
         ),
     );
     let engine_id = e.register(
@@ -127,7 +131,6 @@ fn deploy<'a>() -> System<'a> {
     );
 
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
-    vault.set_limits(&agama_vault::OPEN_LIMITS);
     vault.set_engine(&engine_id);
     let engine = AllocationEngineClient::new(&e, &engine_id);
     engine.register_adapter(
@@ -170,7 +173,7 @@ impl System<'_> {
 fn everything_goes_to_the_partner_until_the_owner_opens_etherfuse() {
     let s = deploy();
     let alice = s.user(1_000 * USDC);
-    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    crate::enter(&s.vault, &alice, 1_000 * USDC);
 
     // 0% Etherfuse: not a single unit can go there.
     assert!(s.engine.try_allocate(&s.bonds.address, &1).is_err());
@@ -190,7 +193,7 @@ fn everything_goes_to_the_partner_until_the_owner_opens_etherfuse() {
     s.bonds.dispatch(&(200 * USDC));
     s.mint_bond.mint(&s.operator, &(200 * ONE));
     s.bonds.confirm_purchase(&(200 * USDC), &(200 * ONE));
-    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
+    assert_eq!(s.vault.live_valuation(), 1_000 * USDC);
 
     // The multisig closes Etherfuse again: cap 0 blocks new money, what is
     // there can still come back.
@@ -208,7 +211,7 @@ fn everything_goes_to_the_partner_until_the_owner_opens_etherfuse() {
 fn a_week_of_yield_passes_the_weekly_bound_a_jump_halts() {
     let s = deploy();
     let alice = s.user(1_000 * USDC);
-    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    crate::enter(&s.vault, &alice, 1_000 * USDC);
     s.engine.allocate(&s.partner.address, &(1_000 * USDC));
     s.partner.dispatch(&(1_000 * USDC));
     s.partner
@@ -227,21 +230,21 @@ fn a_week_of_yield_passes_the_weekly_bound_a_jump_halts() {
     s.oracle
         .push(&s.reporter, &fshare(), &(p1 * 10_020 / 10_000), &(t + DAY));
     assert!(s.oracle.is_halted(&fshare()));
-    assert!(s.vault.try_total_assets().is_err());
+    assert!(s.vault.try_live_valuation().is_err());
 }
 
 #[test]
 fn the_guardian_freezes_everything_and_only_the_owner_resumes() {
     let s = deploy();
     let alice = s.user(1_000 * USDC);
-    s.vault.deposit(&(500 * USDC), &alice, &alice, &alice);
+    crate::enter(&s.vault, &alice, 500 * USDC);
     s.engine.allocate(&s.partner.address, &(400 * USDC));
 
     // Monitoring sees the Ethereum holdings drift from the adapter's claim.
     s.oracle.halt(&s.guardian, &fshare());
     s.engine.guardian_pause(&s.guardian);
     s.vault.guardian_pause(&s.guardian);
-    assert!(s.vault.try_deposit(&USDC, &alice, &alice, &alice).is_err());
+    assert!(s.vault.try_request_deposit(&USDC, &alice, &alice).is_err());
     assert!(s.engine.try_allocate(&s.partner.address, &1).is_err());
     // Capital can still come home.
     s.engine.deallocate(&s.partner.address, &(100 * USDC));
@@ -251,5 +254,5 @@ fn the_guardian_freezes_everything_and_only_the_owner_resumes() {
     s.oracle.force_price(&fshare(), &ONE, &(100 * DAY + 60));
     s.engine.unpause(&s.guardian); // mock_all_auths: the owner signs
     s.vault.unpause(&s.guardian);
-    s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
+    crate::enter(&s.vault, &alice, 100 * USDC);
 }

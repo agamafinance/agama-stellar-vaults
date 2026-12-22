@@ -7,22 +7,25 @@ use agama_oracle::{AgamaOracle, AgamaOracleClient};
 use agama_private_credit_adapter::{
     Config as PcConfig, PrivateCreditAdapter, PrivateCreditAdapterClient,
 };
-use agama_vault::{AgamaVaultContract, AgamaVaultContractClient};
+use agama_vault::{AgamaVaultContract, AgamaVaultContractClient, SettleMode, State, SyncMode};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String,
+    Address, Env, IntoVal, String, Val,
 };
 
 const USDC: i128 = 10_000_000;
 const ONE: i128 = 10_000_000;
 const TK: i128 = 1_000_000;
 const DAY: u64 = 86_400;
+const WEEK: u64 = 7 * DAY;
 
 struct System<'a> {
     e: Env,
     owner: Address,
+    manager: Address,
+    settler: Address,
     operator: Address,
     reporter: Address,
     usdc: TokenClient<'a>,
@@ -46,6 +49,8 @@ fn deploy<'a>() -> System<'a> {
     e.mock_all_auths();
     e.ledger().set_timestamp(100 * DAY);
     let owner = Address::generate(&e);
+    let manager = Address::generate(&e);
+    let settler = Address::generate(&e);
     let curator = Address::generate(&e);
     let operator = Address::generate(&e);
     let reporter = Address::generate(&e);
@@ -60,6 +65,10 @@ fn deploy<'a>() -> System<'a> {
             usdc_id.clone(),
             String::from_str(&e, "Agama USD"),
             String::from_str(&e, "agUSD"),
+            manager.clone(),
+            settler.clone(),
+            owner.clone(),
+            agama_vault::FeeRates::default(),
         ),
     );
     let engine_id = e.register(
@@ -100,7 +109,6 @@ fn deploy<'a>() -> System<'a> {
     );
 
     let vault = AgamaVaultContractClient::new(&e, &vault_id);
-    vault.set_limits(&agama_vault::OPEN_LIMITS);
     vault.set_engine(&engine_id);
     let engine = AllocationEngineClient::new(&e, &engine_id);
     engine.register_adapter(
@@ -109,10 +117,11 @@ fn deploy<'a>() -> System<'a> {
         &symbol_short!("LU"),
         &10_000,
     );
-    engine.set_reserve_floor(&1_000);
 
     System {
         owner,
+        manager,
+        settler,
         operator,
         reporter,
         usdc: TokenClient::new(&e, &usdc_id),
@@ -134,298 +143,472 @@ impl System<'_> {
     fn at(&self, t: u64) {
         self.e.ledger().set_timestamp(t);
     }
+    fn now(&self) -> u64 {
+        self.e.ledger().timestamp()
+    }
+    fn push(&self, price: i128) {
+        self.oracle
+            .push(&self.reporter, &fshare(), &price, &self.now());
+    }
+    fn holder(&self, usdc: i128) -> Address {
+        let u = self.user(usdc);
+        crate::enter(&self.vault, &u, usdc);
+        u
+    }
+    /// Curator, operator and partner: `usdc` becomes fund shares at `price`.
+    fn invest(&self, usdc: i128, price: i128) {
+        self.engine.allocate(&self.partner.address, &usdc);
+        self.partner.dispatch(&usdc);
+        self.partner.confirm_subscription(
+            &usdc,
+            &(usdc * TK / price),
+            &crate::oid(&self.partner.env),
+        );
+    }
+    /// The partner redeems units worth `usdc` and the USDC comes home.
+    fn unwind(&self, usdc: i128, price: i128) {
+        let units = usdc * TK / price;
+        self.mint.mint(&self.operator, &usdc);
+        self.partner.settle_redemption(&units, &usdc);
+        self.engine.deallocate(&self.partner.address, &usdc);
+    }
+    /// The valuation the keeper proposes: free USDC + units at the partner's
+    /// published NAV, not the oracle's smoothed price.
+    fn at_nav(&self, nav: i128) -> i128 {
+        self.vault.liquid_assets()
+            + self.partner.available()
+            + self.partner.in_transit()
+            + self.partner.units() * nav / TK
+    }
+    fn settle_at(&self, total: i128, mode: SettleMode, picks: &[(Address, i128)]) {
+        self.vault.propose_valuation(&total);
+        self.vault
+            .settle(&total, &mode, &crate::picks(&self.e, picks));
+    }
+    fn none(&self) -> soroban_sdk::Vec<(Address, i128)> {
+        crate::picks(&self.e, &[])
+    }
+    /// Only `who` signs, only this call.
+    fn only(&self, who: &Address, f: &str, args: soroban_sdk::Vec<Val>) {
+        self.e.mock_auths(&[MockAuth {
+            address: who,
+            invoke: &MockAuthInvoke {
+                contract: &self.vault.address,
+                fn_name: f,
+                args,
+                sub_invokes: &[],
+            },
+        }]);
+    }
 }
 
-#[test]
-fn deposit_allocate_earn_queue_and_exit() {
-    let s = deploy();
+fn close_to(a: i128, b: i128, tolerance: i128) {
+    assert!((a - b).abs() <= tolerance, "{a} vs {b}");
+}
 
-    // 1. Deposits: agUSD minted 1:1 on an empty vault.
+// ---------------------------------------------------------------- the cycle
+
+#[test]
+fn request_settle_invest_earn_unwind_and_claim() {
+    let s = deploy();
+    let keeper = Address::generate(&s.e);
+
+    // 1. Requests join the open epoch. Nothing of them can be invested.
     let alice = s.user(600 * USDC);
     let bob = s.user(400 * USDC);
-    s.vault.deposit(&(600 * USDC), &alice, &alice, &alice);
-    s.vault.deposit(&(400 * USDC), &bob, &bob, &bob);
+    assert_eq!(s.vault.request_deposit(&(600 * USDC), &alice, &alice), 1);
+    s.vault.request_deposit(&(400 * USDC), &bob, &bob);
+    assert!(s.engine.try_allocate(&s.partner.address, &1).is_err());
+
+    // 2. Proposed and settled; the keeper delivers the shares.
+    crate::settle(&s.vault, SettleMode::Deposit, &[]);
+    for u in [&alice, &bob] {
+        let a = s.vault.claimable_deposit_request(u);
+        s.vault.deposit(&a, u, u, &keeper);
+        assert_eq!(s.vault.balance(u), a);
+    }
     assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 2. Curator allocates 900 to the partner, 100 stays (floor 10%).
-    s.engine.allocate(&s.partner.address, &(900 * USDC));
-    assert!(s.engine.try_allocate(&s.partner.address, &1).is_err()); // floor
-    assert_eq!(s.vault.liquid_assets(), 100 * USDC);
-    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
+    // 3. Allocated (10% floor), dispatched, booked.
+    s.engine.set_reserve_floor(&1_000);
+    assert!(s
+        .engine
+        .try_allocate(&s.partner.address, &(900 * USDC + 1))
+        .is_err());
+    s.invest(900 * USDC, ONE);
+    assert_eq!(s.vault.live_valuation(), 1_000 * USDC);
 
-    // 3. Operator bridges to the partner and books the fund share units.
-    s.partner.dispatch(&(900 * USDC));
-    s.partner
-        .confirm_subscription(&(900 * USDC), &(900 * TK), &crate::oid(&s.partner.env));
-    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
-
-    // 4. A week passes: fund share +0.3%.
+    // 4. A week later the fund share is worth 0.3% more. The live view sees
+    //    it, the settled number waits for a settlement.
     s.at(107 * DAY);
-    s.oracle
-        .push(&s.reporter, &fshare(), &(ONE * 1003 / 1000), &(107 * DAY));
-    let expected = 100 * USDC + 900 * USDC * 1003 / 1000;
-    assert_eq!(s.vault.total_assets(), expected);
-    let alice_value = s.vault.preview_redeem(&s.vault.balance(&alice));
-    assert!(alice_value > 601 * USDC);
+    let nav = ONE * 1_003 / 1_000;
+    s.push(nav);
+    let worth = 100 * USDC + 900 * USDC * 1_003 / 1_000;
+    assert_eq!(s.vault.live_valuation(), worth);
+    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
 
-    // 5. Alice wants out entirely: exits are queue-only.
-    assert_eq!(s.vault.max_redeem(&alice), 0);
+    // 5. Alice asks to leave, Carol asks to enter: 100 USDC is on hand.
     let shares = s.vault.balance(&alice);
-    s.vault.request_redeem(&shares, &alice);
-    assert_eq!(s.vault.process_redeems(&5), 0); // not enough liquidity
+    s.vault.request_redeem(&shares, &alice, &alice);
+    let carol = s.user(50 * USDC);
+    s.vault.request_deposit(&(50 * USDC), &carol, &carol);
+    let v = s.at_nav(nav);
+    s.vault.propose_valuation(&v);
+    // Dave is late: next epoch
+    let dave = s.user(10 * USDC);
+    s.vault.request_deposit(&(10 * USDC), &dave, &dave);
+    // Alice whole is refused, and refuses everything with her
+    let whole = crate::picks(&s.e, &[(alice.clone(), shares)]);
+    assert!(s.vault.try_settle(&v, &SettleMode::Both, &whole).is_err());
+    // the deposit side settles, and what it brings pays part of her
+    let part = crate::picks(&s.e, &[(alice.clone(), 149 * USDC)]);
+    s.vault.settle(&v, &SettleMode::Both, &part);
+    let price = |x: i128| x * worth / (1_000 * USDC);
+    close_to(s.vault.max_withdraw(&alice), price(149 * USDC), 1);
+    assert!(s.vault.claimable_deposit_request(&carol) > 0);
+    assert_eq!(s.vault.claimable_deposit_request(&dave), 0);
 
-    // 6. The partner redeems part of the position; the operator bridges the USDC
-    //    back and the curator brings it home.
-    let units = 600 * TK;
-    let back = 600 * USDC * 1003 / 1000;
-    s.mint.mint(&s.operator, &back); // USDC bridged back from Ethereum
-    s.partner.settle_redemption(&units, &back);
-    s.engine.deallocate(&s.partner.address, &back);
+    // 6. The partner redeems the rest and the USDC comes home. What Alice
+    //    waits for cannot be sent out again meanwhile.
+    s.at(108 * DAY);
+    s.unwind(460 * USDC, nav);
+    assert!(s
+        .engine
+        .try_allocate(&s.partner.address, &(10 * USDC))
+        .is_err());
+    let left = s.vault.pending_redeem_request(&alice);
+    assert_eq!(left, 451 * USDC);
+    s.settle_at(s.at_nav(nav), SettleMode::Both, &[(alice.clone(), left)]);
 
-    // 7. The queue is processed and Alice claims.
-    assert_eq!(s.vault.process_redeems(&5), 1);
-    let owed = s.vault.claimable(&alice);
-    assert!(owed > 601 * USDC && owed < 602 * USDC);
-    s.vault.claim(&alice);
-    assert_eq!(s.usdc.balance(&alice), owed);
-
-    // 8. Bob's position kept its share of the yield.
-    let bob_value = s.vault.preview_redeem(&s.vault.balance(&bob));
-    assert!(bob_value > 400 * USDC && bob_value < 402 * USDC);
+    // 7. The keeper pays her, both parts at once.
+    let owed = s.vault.claimable_redeem_request(&alice);
+    s.vault.redeem(&owed, &alice, &alice, &keeper);
+    close_to(s.usdc.balance(&alice), price(600 * USDC), 3);
     assert_eq!(s.vault.pending_shares(), 0);
+    assert!(s.vault.reserved_assets() <= 3);
+
+    // 8. Bob kept his share of the yield, Dave entered at the new price.
+    close_to(
+        s.vault.convert_to_assets(&s.vault.balance(&bob)),
+        price(400 * USDC),
+        3,
+    );
+    let dave_shares = crate::claim_shares(&s.vault, &dave);
+    assert!(dave_shares < 10 * USDC);
+    close_to(s.vault.convert_to_assets(&dave_shares), 10 * USDC, 2);
+}
+
+/// Without the standby pool, too little USDC blocks the whole redeem epoch,
+/// and never the deposits.
+#[test]
+fn too_little_usdc_blocks_the_redeem_side_only() {
+    let s = deploy();
+    s.vault.set_redeem_cherry_pick(&false);
+    let alice = s.holder(1_000 * USDC);
+    s.invest(950 * USDC, ONE);
+    s.vault.request_redeem(&(500 * USDC), &alice, &alice);
+    let bob = s.user(100 * USDC);
+    s.vault.request_deposit(&(100 * USDC), &bob, &bob);
+    let v = s.vault.live_valuation();
+    s.vault.propose_valuation(&v);
+    for mode in [SettleMode::Redeem, SettleMode::Both] {
+        assert!(s.vault.try_settle(&v, &mode, &s.none()).is_err());
+    }
+    s.vault.settle(&v, &SettleMode::Deposit, &s.none());
+    assert_eq!(s.vault.claimable_deposit_request(&bob), 100 * USDC);
+    assert_eq!(s.vault.pending_redeem_request(&alice), 500 * USDC);
+    s.unwind(350 * USDC, ONE);
+    crate::settle(&s.vault, SettleMode::Redeem, &[]);
+    assert_eq!(crate::claim_assets(&s.vault, &alice), 500 * USDC);
 }
 
 #[test]
-fn stale_credit_price_freezes_the_vault_until_refreshed() {
+fn a_closing_waits_for_the_last_unit_and_pays_everyone() {
     let s = deploy();
-    let alice = s.user(100 * USDC);
-    s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.partner.address, &(50 * USDC));
-    s.partner.dispatch(&(50 * USDC));
-    s.partner
-        .confirm_subscription(&(50 * USDC), &(50 * TK), &crate::oid(&s.partner.env));
+    let alice = s.holder(600 * USDC);
+    let bob = s.holder(400 * USDC);
+    s.invest(1_000 * USDC, ONE);
+    s.vault.request_redeem(&(100 * USDC), &alice, &alice);
+    s.vault.initiate_closing();
+    s.unwind(900 * USDC, ONE);
+    assert!(s.engine.try_allocate(&s.partner.address, &USDC).is_err());
+    let v = s.vault.live_valuation();
+    s.vault.propose_valuation(&v);
+    assert!(s.vault.try_close(&v).is_err()); // 100 still with the partner
+    s.unwind(100 * USDC, ONE);
+    s.vault.close(&v);
+    assert_eq!(s.vault.state(), State::Closed);
+    s.vault.redeem(&(100 * USDC), &alice, &alice, &alice);
+    s.vault.redeem(&(500 * USDC), &alice, &alice, &alice);
+    s.vault.redeem(&(400 * USDC), &bob, &bob, &bob);
+    assert_eq!(s.usdc.balance(&alice), 600 * USDC);
+    assert_eq!(s.usdc.balance(&bob), 400 * USDC);
+}
 
-    s.at(100 * DAY + 15 * DAY);
+#[test]
+fn synchronous_paths_expire_and_can_be_given_up() {
+    let s = deploy();
+    let alice = s.holder(1_000 * USDC);
+    s.invest(500 * USDC, ONE);
+    s.vault.set_sync_mode(&SyncMode::Both);
+    s.vault.set_total_assets_lifespan(&DAY);
+    crate::settle(&s.vault, SettleMode::None, &[]);
+    let bob = s.user(100 * USDC);
+    s.vault.sync_deposit(&(40 * USDC), &bob, &bob);
+    // from the free USDC only
+    assert!(s
+        .vault
+        .try_sync_redeem(&(541 * USDC), &alice, &alice, &0)
+        .is_err());
+    s.vault.sync_redeem(&(540 * USDC), &alice, &alice, &0);
+    assert_eq!(s.vault.total_assets(), s.vault.live_valuation());
+    s.at(s.now() + DAY);
+    assert!(s.vault.try_sync_deposit(&USDC, &bob, &bob).is_err());
+    crate::settle(&s.vault, SettleMode::None, &[]);
+    s.vault.sync_deposit(&USDC, &bob, &bob);
+    s.vault.set_async_only();
+    assert!(s.vault.try_sync_deposit(&USDC, &bob, &bob).is_err());
+    assert!(s.vault.try_set_sync_mode(&SyncMode::Both).is_err());
+    // requests go on
+    s.vault.request_deposit(&USDC, &bob, &bob);
+    crate::settle(&s.vault, SettleMode::Deposit, &[]);
+    assert_eq!(s.vault.claimable_deposit_request(&bob), USDC);
+}
+
+// ---------------------------------------------------------------- one stolen key
+
+/// The valuation key proposes; it cannot settle, and what it proposes is held
+/// to the on-chain value.
+#[test]
+fn a_stolen_valuation_key_moves_nothing() {
+    let s = deploy();
+    let alice = s.holder(1_000 * USDC);
+    s.invest(900 * USDC, ONE);
+    s.at(s.now() + DAY);
+    s.push(ONE);
+    let (manager, v) = (s.manager.clone(), 1_000 * USDC);
+    for wrong in [500 * USDC, 994 * USDC, 1_006 * USDC, 5_000 * USDC] {
+        s.only(&manager, "propose_valuation", (wrong,).into_val(&s.e));
+        assert!(s.vault.try_propose_valuation(&wrong).is_err());
+    }
+    s.only(&manager, "propose_valuation", (v,).into_val(&s.e));
+    s.vault.propose_valuation(&v);
+    let args = (v, SettleMode::Both, s.none()).into_val(&s.e);
+    s.only(&manager, "settle", args);
+    assert!(s
+        .vault
+        .try_settle(&v, &SettleMode::Both, &s.none())
+        .is_err());
+    s.only(&manager, "owner_propose_valuation", (v,).into_val(&s.e));
+    assert!(s.vault.try_owner_propose_valuation(&v).is_err());
+    let args = (USDC, manager.clone(), 0i128).into_val(&s.e);
+    s.only(&manager, "release", args);
+    assert!(s.vault.try_release(&USDC, &manager, &0).is_err());
+    assert_eq!(s.vault.total_assets(), 1_000 * USDC);
+    assert_eq!(s.vault.convert_to_assets(&s.vault.balance(&alice)), v);
+}
+
+/// The settler settles what was proposed, or nothing: not another number, not
+/// an old one, and not its own redemption ahead of a request.
+#[test]
+fn a_stolen_settler_key_moves_nothing() {
+    let s = deploy();
+    s.holder(1_000 * USDC);
+    s.invest(1_000 * USDC, ONE);
+    let settler = s.settler.clone();
+    let settle = |total: i128| {
+        let args = (total, SettleMode::Both, s.none()).into_val(&s.e);
+        s.only(&settler, "settle", args);
+        let r = s.vault.try_settle(&total, &SettleMode::Both, &s.none());
+        s.e.mock_all_auths();
+        r.is_ok()
+    };
+    assert!(!settle(1_000 * USDC)); // nothing proposed
+    let v = 1_000 * USDC;
+    s.only(&settler, "propose_valuation", (v,).into_val(&s.e));
+    assert!(s.vault.try_propose_valuation(&v).is_err());
+    s.e.mock_all_auths();
+    s.vault.propose_valuation(&v);
+    assert!(!settle(v + 1));
+    assert!(!settle(v / 2));
+    // kept for the day the fund falls: refused at the old price
+    s.at(s.now() + DAY);
+    s.push(ONE * 98 / 100);
+    assert!(!settle(v));
+    assert_eq!(s.vault.total_assets(), v);
+}
+
+// ---------------------------------------------------------------- valuation
+
+/// The partner's NAV is settled, not the oracle's smoothed price: a deposit
+/// made before the weekly push, or while it is released, gains nothing.
+#[test]
+fn a_deposit_timed_around_the_nav_step_gains_nothing() {
+    let nav = ONE * 1_002 / 1_000;
+    let run = |smoothed: bool| {
+        let s = deploy();
+        s.oracle.set_unlock_secs(&fshare(), &WEEK);
+        s.engine.set_reserve_floor(&0);
+        let alice = s.holder(1_000_000 * USDC);
+        s.invest(1_000_000 * USDC, ONE);
+        s.at(s.now() + WEEK);
+        let mallory = s.user(1_000_000 * USDC);
+        s.vault
+            .request_deposit(&(1_000_000 * USDC), &mallory, &mallory);
+        s.push(nav);
+        let v = if smoothed {
+            s.vault.live_valuation()
+        } else {
+            s.at_nav(nav)
+        };
+        s.settle_at(v, SettleMode::Deposit, &[]);
+        crate::claim_shares(&s.vault, &mallory);
+        // the rise is fully released a week later, the NAV has not moved
+        s.at(s.now() + WEEK);
+        s.push(nav);
+        s.settle_at(s.at_nav(nav), SettleMode::None, &[]);
+        let worth = |u: &Address| s.vault.convert_to_assets(&s.vault.balance(u));
+        (
+            worth(&mallory) - 1_000_000 * USDC,
+            worth(&alice) - 1_000_000 * USDC,
+        )
+    };
+    let (mallory, alice) = run(false);
+    assert!(mallory <= 0 && mallory > -10, "{mallory}");
+    close_to(alice, 2_000 * USDC, 10);
+    // what settling the smoothed price would have cost alice
+    let (mallory, _) = run(true);
+    assert!(mallory > 900 * USDC, "{mallory}");
+}
+
+#[test]
+fn a_stale_credit_price_stops_valuations_not_claims_nor_requests() {
+    let s = deploy();
+    let alice = s.holder(100 * USDC);
+    s.vault.request_redeem(&(10 * USDC), &alice, &alice);
+    crate::settle(&s.vault, SettleMode::Redeem, &[(alice.clone(), 10 * USDC)]);
+    s.invest(50 * USDC, ONE);
+    s.at(115 * DAY);
+    assert!(s.vault.try_live_valuation().is_err());
+    assert!(s.vault.try_propose_valuation(&(90 * USDC)).is_err());
+    assert_eq!(s.vault.total_assets(), 90 * USDC);
+    assert_eq!(crate::claim_assets(&s.vault, &alice), 10 * USDC);
     let bob = s.user(10 * USDC);
-    assert!(s.vault.try_deposit(&(10 * USDC), &bob, &bob, &bob).is_err());
-    assert!(s.vault.try_total_assets().is_err());
-    // SEP-56 limits never revert: they read 0 while the vault cannot value.
-    assert_eq!(s.vault.max_deposit(&bob), 0);
-    assert_eq!(s.vault.max_mint(&bob), 0);
-    assert_eq!(s.vault.max_withdraw(&alice), 0);
-    assert_eq!(s.vault.max_redeem(&alice), 0);
-
-    s.oracle.push(&s.reporter, &fshare(), &ONE, &(115 * DAY));
-    s.vault.deposit(&(10 * USDC), &bob, &bob, &bob);
-    assert_eq!(s.vault.total_assets(), 110 * USDC);
+    s.vault.request_deposit(&(10 * USDC), &bob, &bob);
+    s.push(ONE);
+    crate::settle(&s.vault, SettleMode::Deposit, &[]);
+    assert_eq!(s.vault.total_assets(), 100 * USDC);
 }
 
 #[test]
-fn credit_write_down_hits_every_holder_pro_rata() {
+fn a_loss_past_the_bounds_needs_the_owner_twice() {
     let s = deploy();
-    let alice = s.user(100 * USDC);
-    s.vault.deposit(&(100 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.partner.address, &(50 * USDC));
-    s.partner.dispatch(&(50 * USDC));
-    s.partner
-        .confirm_subscription(&(50 * USDC), &(50 * TK), &crate::oid(&s.partner.env));
-
+    let alice = s.holder(1_000 * USDC);
+    let bob = s.holder(1_000 * USDC);
+    s.vault.request_redeem(&(100 * USDC), &bob, &bob);
+    crate::settle(&s.vault, SettleMode::Redeem, &[(bob.clone(), 100 * USDC)]);
+    s.invest(1_900 * USDC, ONE);
+    s.vault.request_redeem(&(100 * USDC), &alice, &alice);
     s.at(101 * DAY);
-    s.oracle.force_price(&fshare(), &(ONE / 2), &(101 * DAY));
-    assert_eq!(s.vault.total_assets(), 75 * USDC);
-    let _ = &s.owner;
-    assert_eq!(s.vault.preview_redeem(&(100 * USDC)), 75 * USDC);
+    s.push(ONE * 8 / 10);
+    // the feed halts: no valuation at all, at the old price or the new one
+    assert!(s.oracle.is_halted(&fshare()));
+    assert!(s.vault.try_propose_valuation(&(1_900 * USDC)).is_err());
+    assert!(s.vault.try_propose_valuation(&(1_520 * USDC)).is_err());
+    // what was settled stays payable
+    assert_eq!(crate::claim_assets(&s.vault, &bob), 100 * USDC);
+    // the owner confirms the price, then the loss: every holder takes it
+    s.at(101 * DAY + 100);
+    s.oracle.force_price(&fshare(), &(ONE * 8 / 10), &s.now());
+    assert!(s.vault.try_propose_valuation(&(1_520 * USDC)).is_err());
+    s.vault.owner_propose_valuation(&(1_520 * USDC));
+    s.vault
+        .settle(&(1_520 * USDC), &SettleMode::None, &s.none());
+    s.unwind(80 * USDC, ONE * 8 / 10);
+    crate::settle(&s.vault, SettleMode::Redeem, &[(alice.clone(), 100 * USDC)]);
+    close_to(crate::claim_assets(&s.vault, &alice), 80 * USDC, 1);
+}
+
+/// A stolen reporter key pushes a false fall inside the oracle's bound:
+/// nobody can enter at it.
+#[test]
+fn a_false_fall_is_not_settled() {
+    let s = deploy();
+    s.holder(1_000 * USDC);
+    s.invest(1_000 * USDC, ONE);
+    s.at(101 * DAY);
+    s.push(ONE * 99 / 100);
+    let v = s.vault.live_valuation();
+    assert_eq!(v, 990 * USDC);
+    // at the false price: too fast for the guardrails; at the true one: too
+    // far from the oracle. Everything waits for the owner.
+    assert!(s.vault.try_propose_valuation(&v).is_err());
+    assert!(s.vault.try_propose_valuation(&(1_000 * USDC)).is_err());
 }
 
 #[test]
-fn a_dust_request_holds_back_only_what_the_queue_needs() {
+fn a_rise_is_released_in_the_live_valuation_and_a_fall_applies_at_once() {
+    let s = deploy();
+    s.oracle.set_unlock_secs(&fshare(), &WEEK);
+    s.engine.set_reserve_floor(&0);
+    s.holder(1_000_000 * USDC);
+    s.invest(1_000_000 * USDC, ONE);
+    let t = s.now() + 605;
+    s.at(t);
+    s.push(ONE * 1_001 / 1_000);
+    assert_eq!(s.vault.live_valuation(), 1_000_000 * USDC);
+    s.at(t + WEEK / 2);
+    assert_eq!(s.vault.live_valuation(), 1_000_500 * USDC);
+    s.at(t + WEEK);
+    assert_eq!(s.vault.live_valuation(), 1_001_000 * USDC);
+    s.push(ONE * 999 / 1_000);
+    assert_eq!(s.vault.live_valuation(), 999_000 * USDC);
+}
+
+// ---------------------------------------------------------------- liquidity
+
+#[test]
+fn a_small_request_holds_back_only_what_it_needs() {
     // Audit case: with 0% reserve, a tiny request used to block every
-    // dispatch to the partner. Now only the queue's shortfall stays idle.
+    // dispatch to the partner. Now only what the requests need stays idle.
     let s = deploy();
     s.engine.set_reserve_floor(&0);
-    s.engine.set_adapter_cap(&s.partner.address, &10_000);
-    let alice = s.user(1_000_000 * USDC);
-    s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    let mallory = s.user(2 * USDC);
-    s.vault.deposit(&(2 * USDC), &mallory, &mallory, &mallory);
+    s.holder(1_000_000 * USDC);
+    let mallory = s.holder(2 * USDC);
     s.engine.allocate(&s.partner.address, &(1_000_002 * USDC));
-    assert_eq!(s.vault.liquid_assets(), 0);
-    s.vault.request_redeem(&USDC, &mallory);
-    assert_eq!(s.vault.process_redeems(&5), 0);
-    // the whole position cannot leave, everything but the request can
+    s.vault.request_redeem(&USDC, &mallory, &mallory);
     assert!(s.partner.try_dispatch(&(1_000_002 * USDC)).is_err());
     s.partner.dispatch(&(1_000_000 * USDC));
-    // the curator brings back what the queue needs, and it is paid
     s.engine.deallocate(&s.partner.address, &(2 * USDC));
-    assert_eq!(s.vault.process_redeems(&5), 1);
-    assert_eq!(s.vault.claimable(&mallory), USDC);
+    crate::settle(&s.vault, SettleMode::Redeem, &[(mallory.clone(), USDC)]);
+    assert_eq!(crate::claim_assets(&s.vault, &mallory), USDC);
 }
 
 #[test]
-fn the_reserve_floor_does_not_count_usdc_owed_to_the_queue() {
-    // Audit case: allocate used to count queued exits' USDC towards the floor.
-    let s = deploy(); // floor 10%
-    let alice = s.user(1_000 * USDC);
-    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
-    s.vault.request_redeem(&(300 * USDC), &alice);
+fn the_reserve_floor_does_not_count_usdc_owed_to_requests() {
+    // Audit case: allocate used to count requested exits' USDC as reserve.
+    let s = deploy();
+    s.engine.set_reserve_floor(&1_000);
+    let alice = s.holder(1_000 * USDC);
+    s.vault.request_redeem(&(300 * USDC), &alice, &alice);
     // 1000 liquid, 300 owed: 700 free, the floor needs 100 of it
     assert!(s
         .engine
         .try_allocate(&s.partner.address, &(601 * USDC))
         .is_err());
     s.engine.allocate(&s.partner.address, &(600 * USDC));
-    s.vault.process_redeems(&5);
-    assert!(
-        s.vault.liquid_assets() >= 70 * USDC,
-        "floor still holds after the queue is paid"
-    );
+    crate::settle(&s.vault, SettleMode::Redeem, &[(alice.clone(), 300 * USDC)]);
+    assert!(s.vault.liquid_assets() >= 70 * USDC);
 }
 
-#[test]
-fn a_loss_past_the_bound_freezes_the_vault_instead_of_paying_the_old_price() {
-    // Audit case: the push was refused and the vault kept paying par for up
-    // to max_age while fund share had fallen 20%.
-    let s = deploy();
-    s.engine.set_reserve_floor(&0);
-    s.engine.set_adapter_cap(&s.partner.address, &10_000);
-    let alice = s.user(1_000 * USDC);
-    let bob = s.user(1_000 * USDC);
-    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
-    s.vault.deposit(&(1_000 * USDC), &bob, &bob, &bob);
-    s.vault.request_redeem(&(100 * USDC), &bob);
-    s.vault.process_redeems(&5);
-    s.engine.allocate(&s.partner.address, &(1_900 * USDC));
-    s.partner.dispatch(&(1_900 * USDC));
-    s.partner
-        .confirm_subscription(&(1_900 * USDC), &(1_900 * TK), &crate::oid(&s.partner.env));
-    s.at(100 * DAY + 600);
-    s.oracle
-        .push(&s.reporter, &fshare(), &(ONE * 8 / 10), &(100 * DAY + 600));
-    assert!(s.oracle.is_halted(&fshare()));
-    let carol = s.user(500 * USDC);
-    assert!(
-        s.vault
-            .try_deposit(&(500 * USDC), &carol, &carol, &carol)
-            .is_err(),
-        "no entry at the old price"
-    );
-    assert!(
-        s.vault.try_redeem(&USDC, &alice, &alice, &alice).is_err(),
-        "no exit either"
-    );
-    // what was already processed stays payable
-    assert_eq!(s.vault.claim(&bob), 100 * USDC);
-    // the owner confirms the loss; the vault reopens at the new price
-    s.at(100 * DAY + 700);
-    s.oracle
-        .force_price(&fshare(), &(ONE * 8 / 10), &(100 * DAY + 700));
-    assert!(s.vault.try_deposit(&USDC, &carol, &carol, &carol).is_ok());
-}
-
-// ---------------------------------------------------------------- NAV step front-running
-
-const WEEK: u64 = 7 * DAY;
-/// When the attacker deposits; the keeper pushes the step one ledger later.
-const T_DEPOSIT: u64 = 100 * DAY + 600;
-const T_PUSH: u64 = T_DEPOSIT + 5;
-
-/// 1M USDC from Alice, all of it in the partner units, no reserve; rises released
-/// over `unlock` seconds.
-fn fully_invested<'a>(unlock: u64) -> System<'a> {
-    let s = deploy();
-    s.oracle.set_unlock_secs(&fshare(), &unlock);
-    s.engine.set_reserve_floor(&0);
-    let alice = s.user(1_000_000 * USDC);
-    s.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.partner.address, &(1_000_000 * USDC));
-    s.partner.dispatch(&(1_000_000 * USDC));
-    s.partner.confirm_subscription(
-        &(1_000_000 * USDC),
-        &(1_000_000 * TK),
-        &crate::oid(&s.partner.env),
-    );
-    s
-}
-
-/// Audit PoC: deposit `d` just before the weekly +0.1% push (visible on
-/// Ethereum first), queue the whole position `hold` seconds after it. Exits
-/// are queue-only, so the attacker cannot cash out at once (its own deposit
-/// is deployed or owed); what it can capture is the quote its request
-/// records, which the queue pays at most. Returns that quote minus `d`.
-fn front_run(s: &System, d: i128, hold: u64) -> i128 {
-    s.at(T_DEPOSIT);
-    let mallory = s.user(d);
-    s.vault.deposit(&d, &mallory, &mallory, &mallory);
-    s.at(T_PUSH);
-    s.oracle
-        .push(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
-    s.at(T_PUSH + hold);
-    assert_eq!(s.vault.max_withdraw(&mallory), 0);
-    let shares = s.vault.balance(&mallory);
-    let quote = s.vault.preview_redeem(&shares);
-    let id = s.vault.request_redeem(&shares, &mallory);
-    assert_eq!(s.vault.redeem_request(&id).unwrap().assets, quote);
-    quote - d
-}
-
-#[test]
-fn without_unlocking_a_timed_deposit_takes_half_the_step() {
-    // profit = s·T·D/(T+D) = 0.1% × 1M × 1M / 2M = 500 USDC, from Alice
-    let s = fully_invested(0);
-    let profit = front_run(&s, 1_000_000 * USDC, 5);
-    assert!(profit > 499 * USDC && profit <= 500 * USDC, "{profit}");
-}
-
-#[test]
-fn unlocking_leaves_a_timed_deposit_only_what_it_held_through() {
-    let full = 500 * USDC; // s·T·D/(T+D), the profit without unlocking
-    for hold in [5, 3_600, DAY] {
-        let s = fully_invested(WEEK);
-        let profit = front_run(&s, 1_000_000 * USDC, hold);
-        // at most the share of the step released while it held, as any holder
-        let bound = full * hold as i128 / WEEK as i128 + 1;
-        assert!(profit <= bound, "hold {hold}: profit {profit} > {bound}");
-        assert!(profit >= bound - USDC, "hold {hold}: {profit} vs {bound}");
-    }
-}
-
-#[test]
-fn after_unlock_secs_the_full_step_is_in_the_share_price() {
-    let s = fully_invested(WEEK);
-    s.at(T_PUSH);
-    s.oracle
-        .push(&s.reporter, &fshare(), &(ONE * 1001 / 1000), &T_PUSH);
-    assert_eq!(s.vault.total_assets(), 1_000_000 * USDC);
-    s.at(T_PUSH + WEEK / 2);
-    assert_eq!(s.vault.total_assets(), 1_000_500 * USDC);
-    s.at(T_PUSH + WEEK);
-    assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
-    // the keeper refreshing the same price meanwhile changes nothing
-    s.oracle.push(
-        &s.reporter,
-        &fshare(),
-        &(ONE * 1001 / 1000),
-        &(T_PUSH + WEEK),
-    );
-    assert_eq!(s.vault.total_assets(), 1_001_000 * USDC);
-}
-
-#[test]
-fn with_unlocking_a_fall_reaches_the_share_price_at_once() {
-    let s = fully_invested(WEEK);
-    s.at(T_PUSH);
-    s.oracle
-        .push(&s.reporter, &fshare(), &(ONE * 999 / 1000), &T_PUSH);
-    assert_eq!(s.vault.total_assets(), 999_000 * USDC);
-}
+// ---------------------------------------------------------------- adapter cases
 
 #[test]
 fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
     // Full review F4: unbooked USDC is outside `total_value` and `available`,
     // so removing the adapter stranded it.
     let s = deploy();
-    let alice = s.user(1_000 * USDC);
-    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
+    s.holder(1_000 * USDC);
     s.engine.allocate(&s.partner.address, &(100 * USDC));
     s.vault.pause(&s.owner);
     s.partner.hold_received(&(40 * USDC));
@@ -435,47 +618,43 @@ fn an_adapter_holding_unbooked_usdc_cannot_be_removed() {
     s.vault.pause(&s.owner);
     s.partner.release_unbooked(&(40 * USDC));
     s.vault.unpause(&s.owner);
-    let before = s.vault.total_assets();
+    let before = s.vault.live_valuation();
     s.engine.remove_adapter(&s.partner.address);
     assert_eq!(s.usdc.balance(&s.partner.address), 0);
-    assert_eq!(s.vault.total_assets(), before);
+    assert_eq!(s.vault.live_valuation(), before);
 }
 
-/// +`bp_tenths`/10 % pushed at `t`, released over a week.
-fn rise_at(s: &System, bp_tenths: i128, t: u64) {
-    s.at(t);
-    s.oracle.push(
-        &s.reporter,
-        &fshare(),
-        &(ONE * (1000 + bp_tenths) / 1000),
-        &t,
-    );
+/// 1M USDC invested, rises released over a week.
+fn fully_invested<'a>() -> System<'a> {
+    let s = deploy();
+    s.oracle.set_unlock_secs(&fshare(), &WEEK);
+    s.engine.set_reserve_floor(&0);
+    s.holder(1_000_000 * USDC);
+    s.invest(1_000_000 * USDC, ONE);
+    s
 }
+
+const T_PUSH: u64 = 100 * DAY + 605;
 
 #[test]
 fn a_full_exit_during_an_unlock_keeps_the_adapter_value_non_negative() {
     // Tenth-pass review: the deferred gain is cash on the adapter; taking it
     // all home left the adapter at minus the deferral.
-    let s = fully_invested(WEEK);
-    rise_at(&s, 4, T_PUSH);
+    let s = fully_invested();
+    s.at(T_PUSH);
+    s.push(ONE * 1_004 / 1_000);
     s.at(T_PUSH + 60);
-    let paid = 1_000_000 * USDC * 1004 / 1000;
+    let paid = 1_000_000 * USDC * 1_004 / 1_000;
     s.mint.mint(&s.operator, &paid);
     s.partner.settle_redemption(&(1_000_000 * TK), &paid);
-    let d = s.partner.deferred();
-    assert!(d > 3_900 * USDC);
+    assert!(s.partner.deferred() > 3_900 * USDC);
     s.engine
         .deallocate(&s.partner.address, &s.partner.available());
     assert!(s.partner.total_value() >= 0);
     assert!(s.partner.available() == 0);
     // released on schedule, it can then come home
     s.at(T_PUSH + WEEK + 1);
-    s.oracle.push(
-        &s.reporter,
-        &fshare(),
-        &(ONE * 1004 / 1000),
-        &(T_PUSH + WEEK + 1),
-    );
+    s.push(ONE * 1_004 / 1_000);
     assert_eq!(s.partner.deferred(), 0);
     s.engine
         .deallocate(&s.partner.address, &s.partner.available());
@@ -485,20 +664,20 @@ fn a_full_exit_during_an_unlock_keeps_the_adapter_value_non_negative() {
 #[test]
 fn a_fall_after_a_subscription_reaches_the_value_at_once() {
     // Tenth-pass review: a subscription's negative deferral kept the value
-    // above units × the new price after a fall, bleeding the rest over a week.
-    let s = fully_invested(WEEK);
-    let bob = s.user(1_000_000 * USDC);
-    s.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    // above units x the new price after a fall, bleeding the rest over a week.
+    let s = fully_invested();
+    s.holder(1_000_000 * USDC);
     s.engine.allocate(&s.partner.address, &(1_000_000 * USDC));
     s.partner.dispatch(&(1_000_000 * USDC));
-    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH);
+    s.push(ONE * 1_004 / 1_000);
     s.at(T_PUSH + 60);
-    let units = 1_000_000 * TK * 1000 / 1004;
+    let units = 1_000_000 * TK * 1_000 / 1_004;
     s.partner
         .confirm_subscription(&(1_000_000 * USDC), &units, &crate::oid(&s.partner.env));
     s.at(T_PUSH + DAY);
-    s.oracle.push(&s.reporter, &fshare(), &ONE, &(T_PUSH + DAY));
-    let fair = s.partner.units() * USDC / TK; // units × 1.000
+    s.push(ONE);
+    let fair = s.partner.units() * USDC / TK; // units x 1.000
     assert!(s.partner.total_value() <= fair + s.partner.available() + 1);
 }
 
@@ -506,86 +685,22 @@ fn a_fall_after_a_subscription_reaches_the_value_at_once() {
 fn a_rise_after_a_fall_does_not_release_a_subscription_deferral_at_once() {
     // Stateful fuzz F-C: after a fall the raw cap held the value down, and the
     // next rise lifted the cap and released the negative deferral at once.
-    let s = fully_invested(WEEK);
-    let bob = s.user(2_000_000 * USDC);
-    s.vault.deposit(&(2_000_000 * USDC), &bob, &bob, &bob);
+    let s = fully_invested();
+    s.holder(2_000_000 * USDC);
     s.engine.allocate(&s.partner.address, &(2_000_000 * USDC));
     s.partner.dispatch(&(2_000_000 * USDC));
-    rise_at(&s, 4, T_PUSH);
+    s.at(T_PUSH);
+    s.push(ONE * 1_004 / 1_000);
     s.at(T_PUSH + 60);
-    let units = 2_000_000 * TK * 1000 / 1004;
+    let units = 2_000_000 * TK * 1_000 / 1_004;
     s.partner
         .confirm_subscription(&(2_000_000 * USDC), &units, &crate::oid(&s.partner.env));
     s.at(T_PUSH + DAY);
-    s.oracle
-        .push(&s.reporter, &fshare(), &(ONE * 990 / 1000), &(T_PUSH + DAY));
-    assert_eq!(
-        s.partner.deferred(),
-        0,
-        "a fall voids the subscription deferral"
-    );
-    let before = s.vault.total_assets();
+    s.push(ONE * 990 / 1_000);
+    assert_eq!(s.partner.deferred(), 0);
+    let before = s.vault.live_valuation();
     s.at(T_PUSH + 2 * DAY);
-    s.oracle.push(
-        &s.reporter,
-        &fshare(),
-        &(ONE * 995 / 1000),
-        &(T_PUSH + 2 * DAY),
-    );
-    let after = s.vault.total_assets();
+    s.push(ONE * 995 / 1_000);
+    let after = s.vault.live_valuation();
     assert!(after - before <= USDC, "{before} -> {after}");
-}
-
-/// docs/NAV_PROTECTION.md end to end: a fall the confirmer has not accepted
-/// reaches exits at once and deposits only once confirmed; a rise reaches
-/// nobody until confirmed; stale prices stop trades.
-#[test]
-fn an_unconfirmed_fall_is_paid_by_exits_not_by_deposits() {
-    let s = deploy();
-    s.vault.set_limits(&agama_vault::DEFAULT_LIMITS);
-    let alice = s.user(1_000 * USDC);
-    s.vault.deposit(&(1_000 * USDC), &alice, &alice, &alice);
-    s.engine.allocate(&s.partner.address, &(900 * USDC));
-    s.partner.dispatch(&(900 * USDC));
-    s.partner
-        .confirm_subscription(&(900 * USDC), &(900 * TK), &crate::oid(&s.partner.env));
-
-    // the reporter pushes -1%: exits see it at once
-    s.at(100 * DAY + 600);
-    s.oracle.set_price(
-        &s.reporter,
-        &fshare(),
-        &(ONE * 99 / 100),
-        &(100 * DAY + 600),
-    );
-    let after_fall = 100 * USDC + 900 * USDC * 99 / 100;
-    assert_eq!(s.vault.total_assets(), after_fall);
-    assert_eq!(
-        s.vault.preview_redeem(&(100 * USDC)),
-        100 * USDC * after_fall / (1_000 * USDC)
-    );
-    // a deposit still pays the price before the fall: no cheap shares
-    assert_eq!(s.vault.preview_deposit(&(100 * USDC)), 100 * USDC);
-    // once the confirmer accepts the fall, deposits get it too
-    s.oracle
-        .confirm_price(&s.oracle.confirmer().unwrap(), &fshare(), &(ONE * 99 / 100));
-    assert_eq!(
-        s.vault.preview_deposit(&(100 * USDC)),
-        100 * USDC * 1_000 * USDC / after_fall
-    );
-
-    // a rise waits for the confirmer: nobody can exit at it
-    s.at(100 * DAY + 1_200);
-    s.oracle.set_price(
-        &s.reporter,
-        &fshare(),
-        &(ONE * 101 / 100),
-        &(100 * DAY + 1_200),
-    );
-    assert_eq!(s.vault.total_assets(), after_fall);
-
-    // six hours without a push: no instant exit, no deposit
-    s.at(100 * DAY + 600 + 6 * 3_600 + 1);
-    assert_eq!(s.vault.max_redeem(&alice), 0);
-    assert_eq!(s.vault.max_deposit(&alice), 0);
 }
