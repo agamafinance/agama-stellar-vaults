@@ -11,7 +11,7 @@ kill_timeout = 300
   DATA = "/data"
   # epochs (docs/RUNBOOK.md, "Epochs"): a valuation at least this often while a request waits (the watchdog needs the
   # same value), an alert when it is not settled in time or when a redemption waits this long
-  PROPOSE_EVERY = "86400"
+  PROPOSE_EVERY = "1800" # testnet: short, to test the cycle; 86400 on mainnet
   SETTLE_DELAY = "3600"
   # a pending proposal further than this from the value computed now is replaced, at most this often (TOLERANCE_BPS:
   # same value on the watchdog)

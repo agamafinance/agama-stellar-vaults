@@ -16,7 +16,7 @@ kill_timeout = 60
   TOLERANCE_BPS = "10"
   # most redemptions paid by one settlement (transaction limits); the others wait for the next one
   MAX_PICKS = "30"
-  PROPOSE_EVERY = "86400"
+  PROPOSE_EVERY = "1800" # testnet: short, to test the cycle; 86400 on mainnet
   # the watchdog's own Ethereum providers; mainnet: other companies and keys than the keeper's
   WATCH_RPCS = "https://ethereum-sepolia-rpc.publicnode.com,https://sepolia.gateway.tenderly.co,https://sepolia.rpc.thirdweb.com,https://ethereum-sepolia-public.nodies.app,https://eth-sepolia.api.onfinality.io/public,https://sepolia.drpc.org"
 
