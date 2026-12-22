@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Vault activity on Telegram (docs/ALERTS.md, "Activité"): who deposited, asked to exit, was paid, and how much.
+"""Vault activity on Telegram (docs/ALERTS.md, "Activité"): who asked to deposit or to exit, what was settled, how much.
 
     activity.py --deployment deployments/testnet-app.json --state /data/activity-state.json [--status /data/status.json]
 
 Each run reads the vault's events since the last run (Soroban RPC getEvents, paged: one request scans at most
 10,000 ledgers) and keeps them. It sends:
-  - at once, with sound: a deposit or an exit request of ACTIVITY_BIG_USDC or more (default 1,000);
+  - at once, with sound: a deposit request or an exit request of ACTIVITY_BIG_USDC or more (default 1,000);
   - every ACTIVITY_DIGEST_SECS (default 3600), silently: the summary of the period, only if something happened;
-  - every ACTIVITY_DAY_SECS (default 86400), silently, even on a quiet day: money in, money out, net, and the
-    vault's value change split into flows and performance.
+  - every ACTIVITY_DAY_SECS (default 86400), silently, even on a quiet day: money in, money out (as settled),
+    net, and the vault's value change split into flows and performance.
+Claims are left out: they only deliver what a settlement already counted. So are synchronous deposits and exits.
 The first run starts at the current ledger (no history replayed). Amounts: USDC and agUSD both have 7 decimals.
 Needs the stellar CLI (XDR decoding) and the Telegram variables of scripts/alert.py.
 """
@@ -26,7 +27,10 @@ import alert  # noqa: E402
 ONE = 10 ** 7
 RPC = {"testnet": "https://soroban-testnet.stellar.org", "mainnet": "https://mainnet.sorobanrpc.com"}
 EXPLORER = "https://stellar.expert/explorer/{net}/tx/{tx}"
-KINDS = ("deposit", "redeem_requested", "redeem_cancelled", "redeem_processed", "claimed", "burn")
+# kind -> the amounts its event carries (USDC `assets`, agUSD `shares`); a settlement is one event for the whole epoch
+KINDS = {"deposit_requested": ("assets",), "deposit_cancelled": ("assets",), "deposits_settled": ("assets",),
+         "redeem_requested": ("shares",), "redeem_cancelled": ("shares",), "redeems_settled": ("assets", "shares"),
+         "burn": ("amount",)}
 MAX_PAGES = 40
 
 
@@ -83,8 +87,8 @@ def field(v, name):
 
 
 def simplify(raw, vault=None):
-    """Raw events -> [{kind, who, usdc|agusd, tx, t}] for the kinds the digest shows. The vault burning its own
-    escrow while it pays the queue is not activity: only holders' burns are kept."""
+    """Raw events -> [{kind, who, usdc|agusd, tx, t}] for the kinds the digest shows. The vault burning the shares
+    it settles is not activity: only holders' burns are kept. An event without its amount is reported, not guessed."""
     blobs = [t for e in raw for t in e["topic"]] + [e["value"] for e in raw]
     vals = decode(blobs)
     nt = sum(len(e["topic"]) for e in raw)
@@ -96,22 +100,16 @@ def simplify(raw, vault=None):
         if kind not in KINDS:
             continue
         v = vals[nt + k]
-        who = topics[-1].get("address") if kind == "deposit" else topics[1].get("address")
+        who = next((x["address"] for x in topics[1:] if "address" in x), None) or field(v, "controller")
         if kind == "burn" and who == vault:
             continue
         ev = {"kind": kind, "who": who, "tx": e["txHash"], "t": e["ledgerClosedAt"]}
-        if kind == "deposit":
-            ev["usdc"] = int(field(v, "assets")) / ONE
-            ev["agusd"] = int(field(v, "shares")) / ONE
-        elif kind in ("redeem_requested", "redeem_cancelled"):
-            ev["agusd"] = int(field(v, "shares")) / ONE
-        elif kind == "redeem_processed":
-            ev["usdc"] = int(field(v, "assets")) / ONE
-            ev["agusd"] = int(field(v, "shares")) / ONE
-        elif kind == "claimed":
-            ev["usdc"] = int(field(v, "assets")) / ONE
-        elif kind == "burn":
-            ev["agusd"] = int(field(v, "amount")) / ONE
+        amounts = {name: field(v, name) for name in KINDS[kind]}
+        if None in amounts.values():
+            log("WARN", f"activity: {kind} event without {', '.join(k for k, x in amounts.items() if x is None)}: skipped")
+            continue
+        for name, x in amounts.items():
+            ev["usdc" if name == "assets" else "agusd"] = int(x) / ONE
         out.append(ev)
     return out
 
@@ -131,27 +129,30 @@ def value(ev, price):
     return ev.get("agusd", 0) * (price or 1)
 
 
-def paid_later(ev, events):
-    """True when the same batch already holds the processing of this exit request (same owner, same agUSD)."""
-    return any(e["kind"] == "redeem_processed" and e["who"] == ev["who"] and abs(e["agusd"] - ev["agusd"]) < 1e-6
-               for e in events)
-
-
-def big_message(ev, price, net, prefix, paid=False):
+def big_message(ev, price, net, prefix):
     link = EXPLORER.format(net=net, tx=ev["tx"])
-    if ev["kind"] == "deposit":
-        return (f"💰 Dépôt · {prefix}\n{usd(ev['usdc'])} déposés par {short(ev['who'])}\n"
-                f"({alert.fnum(ev['agusd'])} agUSD reçus)\n{link}")
+    if ev["kind"] == "deposit_requested":
+        return f"💰 Demande de dépôt · {prefix}\n{usd(ev['usdc'])} par {short(ev['who'])}\n{DEPOSIT_NEXT}\n{link}"
     return (f"📤 Demande de rachat · {prefix}\n{alert.fnum(ev['agusd'])} agUSD (≈ {usd(value(ev, price))}) "
-            f"par {short(ev['who'])}\n{PAID if paid else WAITING}\n{link}")
+            f"par {short(ev['who'])}\n{REDEEM_NEXT}\n{link}")
 
 
-PAID = "Déjà payée : les USDC attendent que le déposant les réclame."
-WAITING = "Elle sera payée dès qu'il y a assez d'USDC en caisse (au plus tard au retour des USDC du fonds)."
+DEPOSIT_NEXT = "Les agUSD seront remis au prochain règlement (24 h au plus en temps normal)."
+REDEEM_NEXT = ("Payée aux prochains règlements, les plus anciennes d'abord, avec les USDC disponibles ; le reste au retour "
+               "des USDC du fonds.")
 
 
-LABEL = {"deposit": "Dépôts", "redeem_requested": "Demandes de rachat", "redeem_cancelled": "Demandes annulées",
-         "redeem_processed": "Rachats traités", "claimed": "USDC réclamés", "burn": "agUSD brûlés"}
+LABEL = {"deposit_requested": "Demandes de dépôt", "deposit_cancelled": "Dépôts annulés",
+         "deposits_settled": "Dépôts réglés", "redeem_requested": "Demandes de rachat",
+         "redeem_cancelled": "Rachats annulés", "redeems_settled": "Rachats réglés", "burn": "agUSD brûlés"}
+TOP = ("deposit_requested", "redeem_requested", "burn")  # listed by address; the others by their total
+
+
+def waiting(status):
+    if not status.get("queue_shares") and not status.get("pending_deposits"):
+        return []
+    return [f"En attente de règlement : {usd(status.get('pending_deposits') or 0)} de dépôts, "
+            f"{alert.fnum(status.get('queue_shares') or 0)} agUSD de rachats"]
 
 
 def digest(events, since, now, price, status, prefix):
@@ -160,27 +161,22 @@ def digest(events, since, now, price, status, prefix):
         evs = [e for e in events if e["kind"] == kind]
         if not evs:
             continue
-        if kind in ("deposit", "redeem_processed", "claimed"):
-            total = usd(sum(e["usdc"] for e in evs))
-        else:
-            total = f"{alert.fnum(sum(e['agusd'] for e in evs))} agUSD"
+        in_usdc = "usdc" in evs[0]
+        total = usd(sum(e["usdc"] for e in evs)) if in_usdc else f"{alert.fnum(sum(e['agusd'] for e in evs))} agUSD"
         lines.append(f"{LABEL[kind]} : {len(evs)}, total {total}")
-        if kind not in ("deposit", "redeem_requested", "burn"):
-            continue  # the payments follow the requests: their totals are enough
+        if kind not in TOP:
+            continue
         top = sorted(evs, key=lambda e: -value(e, price))
         for e in top[:5]:
-            amount = usd(e["usdc"]) if "usdc" in e else f"{alert.fnum(e['agusd'])} agUSD"
-            lines.append(f"  • {short(e['who'])} : {amount}")
+            lines.append(f"  • {short(e['who'])} : " + (usd(e["usdc"]) if in_usdc else f"{alert.fnum(e['agusd'])} agUSD"))
         if len(top) > 5:
             lines.append(f"  • … et {len(top) - 5} autres")
-    dep = sum(e["usdc"] for e in events if e["kind"] == "deposit")
+    dep = sum(e["usdc"] for e in events if e["kind"] == "deposit_requested")
     out = sum(value(e, price) for e in events if e["kind"] == "redeem_requested")
-    lines += ["", f"Entrées {usd(dep)}, demandes de sortie ≈ {usd(out)}"]
+    lines += ["", f"Demandes d'entrée {usd(dep)}, de sortie ≈ {usd(out)}"]
     if status.get("total") is not None:
         lines.append(f"Valeur du vault maintenant : {usd(status['total'])}")
-    if status.get("queue_shares"):
-        lines.append(f"File de rachat : {alert.fnum(status['queue_shares'])} agUSD en attente")
-    return "\n".join(lines)
+    return "\n".join(lines + waiting(status))
 
 
 def new_day(now, status):
@@ -190,16 +186,18 @@ def new_day(now, status):
 
 
 def add_day(day, events, price):
+    """Money counts when it is settled: only then does it enter or leave the vault's value."""
     for e in events:
-        if e["kind"] == "deposit":
+        if e["kind"] == "deposits_settled":
             day["dep"] += e["usdc"]
+        elif e["kind"] == "deposit_requested":
             day["dep_n"] += 1
             if e["who"] not in day["who"]:
                 day["who"].append(e["who"])
         elif e["kind"] == "redeem_requested":
             day["req"] += value(e, price)
             day["req_n"] += 1
-        elif e["kind"] == "redeem_processed":
+        elif e["kind"] == "redeems_settled":
             day["paid"] += e["usdc"]
             day["paid_n"] += 1
 
@@ -212,14 +210,12 @@ def daily(day, now, status, prefix):
     """The day's money in and out, and how the vault's value moved (flows vs performance)."""
     net = day["dep"] - day["paid"]
     lines = [f"🗓️ Récap {alert.duration(now - day['since'])} · {prefix}", "",
-             f"Entré : {usd(day['dep'])} ({day['dep_n']} dépôt{'s' if day['dep_n'] > 1 else ''}, "
+             f"Entré : {usd(day['dep'])} ({day['dep_n']} demande{'s' if day['dep_n'] > 1 else ''}, "
              f"{len(day['who'])} déposant{'s' if len(day['who']) > 1 else ''})",
-             f"Sorti : {usd(day['paid'])} ({day['paid_n']} rachat{'s' if day['paid_n'] > 1 else ''} payé"
-             f"{'s' if day['paid_n'] > 1 else ''})",
+             f"Sorti : {usd(day['paid'])} ({day['paid_n']} règlement{'s' if day['paid_n'] > 1 else ''})",
              f"Solde net : {signed(net)}",
              f"Demandes de rachat : {day['req_n']}, ≈ {usd(day['req'])}"]
-    if status.get("queue_shares"):
-        lines.append(f"Encore en file : {alert.fnum(status['queue_shares'])} agUSD")
+    lines += waiting(status)
     end = status.get("total")
     if end is not None and day.get("start_total") is not None:
         change = end - day["start_total"]
@@ -251,6 +247,7 @@ def main():
         st = json.load(open(a.state))
     except (OSError, ValueError):
         st = {}
+    st["events"] = [e for e in st.get("events", []) if e["kind"] in KINDS]  # kinds of an earlier version
     if st.get("vault") != vault:  # first run, or a redeployed vault: start from now
         st = {"vault": vault, "cursor": None, "events": [], "since": time.time()}
     try:
@@ -276,8 +273,8 @@ def main():
     log("INFO", f"activity: {len(new)} new vault events, {len(st['events'])} waiting for the summary")
 
     for ev in new:
-        if ev["kind"] in ("deposit", "redeem_requested") and value(ev, price) >= big:
-            alert.post(big_message(ev, price, net, prefix, paid_later(ev, new)))
+        if ev["kind"] in ("deposit_requested", "redeem_requested") and value(ev, price) >= big:
+            alert.post(big_message(ev, price, net, prefix))
             log("INFO", f"activity: large {ev['kind']} {value(ev, price):,.2f} USDC by {ev['who']} sent")
 
     now = time.time()
