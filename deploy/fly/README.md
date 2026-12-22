@@ -27,6 +27,7 @@ Round state (`keeper-state.json`, `relay-state.json`, `cycle-state.json`) lives 
 | --- | --- | --- |
 | `PROPOSE_EVERY` | 86400 | propose a valuation when a request has waited this long (s); same value on the watchdog |
 | `SETTLE_DELAY` | 3600 | alert when a proposal is not settled after this (s) |
+| `REPROPOSE_EVERY`, `TOLERANCE_BPS` | 900, 10 | a pending proposal further than this (bps) from the value computed now is replaced, at most this often (s); same tolerance on the watchdog |
 | `REDEEM_WAIT_DAYS` | 3 (mainnet 8) | alert when a redemption has waited for USDC for this many days |
 | `SWEEP_MIN`, `SWEEP_EVERY` | 1000, 3600 | USDC invested at once, and time between two decisions (s) |
 | `SWEEP_MAX_WAIT`, `SWEEP_FLOOR` | 86400, 10 | a smaller amount leaves after this wait (s), never under the floor (USDC) |
@@ -53,7 +54,8 @@ Token: create a bot with @BotFather. Chat id: send the bot a message, then read 
 of 5 min, 2 h) and keeper liveness (fund share price older than 3 h). The keeper machine has neither key.
 It also settles valuations (docs/RUNBOOK.md, "Epochs"): `SETTLER_KEY` is the `agv-settler` identity, as an identity file
 like the others or the bare `S...` secret key; it needs a few XLM and must be the vault's `set_settler` address. Without
-it the watchdog still guards, and a proposal raises `settle.failed`. `TOLERANCE_BPS` (10) is the largest gap it accepts.
+it the watchdog still guards, and a proposal raises `settle.failed`. `TOLERANCE_BPS` (10) is the largest gap it accepts, `MAX_PICKS`
+(30) the most redemptions one settlement pays.
 Its state (`watch-state.json` with the freeze counter, `alert-state.json`) lives on the `guardian_state` volume at
 `/data`, so a redeploy neither restarts the 2 h count nor repeats or loses an alert. Like the keeper, the machine is
 then tied to its host: if the host dies, healthchecks.io reports the missing pings and the machine is recreated by

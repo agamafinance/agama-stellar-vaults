@@ -13,6 +13,10 @@ kill_timeout = 300
   # same value), an alert when it is not settled in time or when a redemption waits this long
   PROPOSE_EVERY = "86400"
   SETTLE_DELAY = "3600"
+  # a pending proposal further than this from the value computed now is replaced, at most this often (TOLERANCE_BPS:
+  # same value on the watchdog)
+  TOLERANCE_BPS = "10"
+  REPROPOSE_EVERY = "900"
   REDEEM_WAIT_DAYS = "3"
   # investing: SWEEP_MIN at once, less after SWEEP_MAX_WAIT, never under SWEEP_FLOOR (USDC, seconds)
   SWEEP_MIN = "1000"

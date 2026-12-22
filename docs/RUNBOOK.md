@@ -410,9 +410,14 @@ Specified in [ASYNC_VAULT.md](ASYNC_VAULT.md); the code is `scripts/epochs.py`. 
 - **After a restart.** The proposal is saved in the state before it is sent, then looked for on the chain: pending,
   settled or never landed (sent again after 10 min). Claims and settlements are read from the chain each time. None of
   these transactions is retried on a network error within a round.
-- **Losing a state file** costs nothing but this: controllers are found again in the vault's events, which the Soroban
-  RPC keeps about 7 days. A request older than that whose state is lost is no longer seen; its holder can still claim
-  or cancel, and a new event of the same controller brings it back.
+- **A NAV published before the settlement.** The watchdog refuses the overtaken proposal; the keeper replaces it once
+  its own value is more than `TOLERANCE_BPS` away, at most every `REPROPOSE_EVERY` (15 min). Nobody has to act. More
+  than 3 times without a settlement: `valuation.replaced`.
+- **Keeper down for long, or its state lost.** Pending requests are listed by the vault, whatever their age. A
+  redemption paid whole leaves that list, and the keeper finds its holder in the `redeem_picked` events, which the
+  Soroban RPC keeps about 7 days. After a longer stop, or with a lost state, such a holder is not paid automatically:
+  the USDC stays reserved and they claim alone (`redeem` with their own key, or "Claim USDC" in the app), or anyone
+  claims for them (`redeem --shares <claimable_redeem_request> --receiver <G> --owner <G> --operator <caller>`).
 - **Fresh valuation.** With a lifespan above 0, the vault refuses a proposal until the settled valuation expires. The
   watchdog calls `expire_total_assets` when a new valuation is due; without `SETTLER_KEY`, `valuation.held` says so.
 
@@ -451,17 +456,17 @@ An order that expired and was cleared by hand from `cycle-state.json` (`redeem`)
 waits up to an hour before selling again for the same requests.
 
 **A valuation not settled (`valuation.pending`, `valuation.mismatch`, `settle.failed`).** While it is pending nothing is
-invested and its requests cannot be cancelled. The keeper never replaces its own proposal.
+invested and its requests cannot be cancelled. The keeper replaces its own proposal when a new NAV overtakes it, never
+one made by the owner.
 
 1. Read the watchdog's reason. RPCs that disagree, a Safe gap or a missing key: fix that, it settles at its next round.
 2. `valuation.mismatch`: recompute free USDC + adapter idle + in transit + units × the partner's NAV
-   (`convertToAssets(1e6)` on Ethereum). A NAV published between the proposal and the check is enough to exceed 10 bps:
-   the proposal is honest but out of date.
+   (`convertToAssets(1e6)` on Ethereum). If a NAV came out between the proposal and the check, wait: the keeper replaces
+   its proposal within 15 to 30 minutes.
 3. The proposal is wrong: change the keeper's key (section 8) before anything else.
 4. To unblock: if the proposal is right, the owner multisig takes the settler's role (`set_settler`) for one `settle`,
-   then gives it back. If it is wrong or out of date, `owner_propose_valuation --total_assets <USDC_7DP>` with the right
-   number, which the watchdog then settles; try it on testnet first, the spec does not say whether it replaces a pending
-   proposal.
+   then gives it back. If it is wrong, `owner_propose_valuation --total_assets <USDC_7DP>` replaces it with the right
+   number, which the watchdog then settles if it finds the same.
 
 **A proposal refused by the vault.** `valuation.gap`: more than `max_nav_gap_bps` from its live valuation, which uses the
 oracle price and releases rises over 7 days. Check the NAV; the gap closes by itself, or the owner raises the bound
@@ -606,7 +611,8 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 4. Create the agUSD/USDC pool for the new agUSD if one is used.
 5. Wind down the old system: stop allocating, bring every unit home (step 2 above), process the queue, let
    holders redeem and redeposit (there is no on-chain share migration).
-6. Close deposits on the old vault (`set_deposits_closed --closed true`, error 3012): exits, the queue and claims
+6. Close deposits on the old vault (queue vaults: `set_deposits_closed --closed true`, error 3012; asynchronous vault:
+   `set_max_cap` to 0): exits, the queue and claims
    stay open. `redeploy-app.py` does this (it falls back to `pause` only on a Wasm without the call). Pause the
    old vault only once holders are out.
 7. Point the keeper (`--deployment`) and the front end to the new file; keep the old addresses under `retired`.

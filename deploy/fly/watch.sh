@@ -60,7 +60,8 @@ while [ "$stop" = 0 ]; do
   echo "=== watch $(date -u +%FT%TZ)"
   { python3 -u scripts/keeper.py --deployment "$DEP" --once --watch --caller agv-guardian --guardian agv-guardian \
       --state "$DATA/watch-state.json" --cycle-state /nonexistent --recon-rounds "$RECON_ROUNDS" \
-      "${SETTLER[@]}" "${STALE[@]}" --tolerance-bps "${TOLERANCE_BPS:-10}" --propose-every "${PROPOSE_EVERY:-86400}" \
+      "${SETTLER[@]}" "${STALE[@]}" --tolerance-bps "${TOLERANCE_BPS:-10}" \
+      --max-picks "${MAX_PICKS:-30}" --propose-every "${PROPOSE_EVERY:-86400}" \
       --silent-after "$SILENT_AFTER" ${WATCH_RPCS:+--rpcs "$WATCH_RPCS"} || echo "ALERT [step.exit] watch round exited $?"; } 2>&1 | python3 -u scripts/alert.py tee watch
   [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
     "$HEALTHCHECK_URL" >/dev/null 2>&1
