@@ -244,11 +244,11 @@ fn action() -> impl Strategy<Value = A> {
     let u = any::<u8>();
     prop_oneof![
         7 => (u, amt()).prop_map(|(u, a)| A::RequestDeposit(u, a)),
-        5 => (u, amt()).prop_map(|(u, a)| A::RequestRedeem(u, a)),
+        8 => (u, amt()).prop_map(|(u, a)| A::RequestRedeem(u, a)),
         1 => u.prop_map(A::CancelDeposit),
         1 => u.prop_map(A::CancelRedeem),
-        3 => (u, amt()).prop_map(|(u, a)| A::ClaimShares(u, a)),
-        3 => (u, amt()).prop_map(|(u, a)| A::ClaimAssets(u, a)),
+        5 => (u, amt()).prop_map(|(u, a)| A::ClaimShares(u, a)),
+        6 => (u, amt()).prop_map(|(u, a)| A::ClaimAssets(u, a)),
         3 => (-600i16..=600).prop_map(A::Propose),
         4 => (0u8..4, any::<u8>()).prop_map(|(m, p)| A::SettleProposed(m, p)),
         7 => (0u8..4, any::<u8>()).prop_map(|(m, p)| A::Epoch(m, p)),
@@ -569,6 +569,10 @@ impl<'a> W<'a> {
             }
             engine.set_reserve_floor(&[0u32, 0, 1_000, 2_500][(s.floor_bps % 4) as usize]);
         }
+        // two users hold shares from the start, so that short sequences redeem
+        for (u, usdc) in users.iter().zip(&init).take(2) {
+            crate::enter(&vault, u, usdc / 2);
+        }
         let n = users.len();
         W {
             usdc: TokenClient::new(&e, &usdc_id),
@@ -587,7 +591,9 @@ impl<'a> W<'a> {
             honest: s.honest,
             tainted: false,
             entitled: vec![0; n],
-            tol: vec![4; n],
+            // the first deposits' rounding: a share, worth up to 8 stroops
+            // after the pre-existing yield
+            tol: vec![24; n],
             base: None,
             up_acc: 0,
             down_acc: 0,
@@ -693,6 +699,17 @@ impl<'a> W<'a> {
     fn worth(&self, u: &Address) -> i128 {
         let v = &self.vault;
         v.balance(u) * (v.live_valuation() + 1) / (v.total_supply() + 1)
+    }
+
+    /// Usually a user for whom `has` is not 0, so that sequences reach the
+    /// redeem side; any user one time in four.
+    fn user_with(&self, i: u8, has: &[i128]) -> (usize, Address) {
+        let some: Vec<usize> = (0..has.len()).filter(|k| has[*k] > 0).collect();
+        if some.is_empty() || i % 4 == 0 {
+            return self.user(i);
+        }
+        let k = some[i as usize % some.len()];
+        (k, self.users[k].clone())
     }
 
     fn user(&self, i: u8) -> (usize, Address) {
@@ -1113,7 +1130,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("request_deposit({k}, {amount}) -> {r:?}")
         }
         A::RequestRedeem(u, x) => {
-            let (k, u) = w.user(*u);
+            let (k, u) = w.user_with(*u, &pre.bal);
             fx.user_op = Some(k);
             let shares = x.of(pre.bal[k]);
             let r = rec(
@@ -1132,7 +1149,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("request_redeem({k}, {shares}) -> {r:?}")
         }
         A::CancelDeposit(u) => {
-            let (k, u) = w.user(*u);
+            let (k, u) = w.user_with(*u, &pre.pend_assets);
             fx.user_op = Some(k);
             let r = rec("cancel_deposit", w.vault.try_cancel_request_deposit(&u));
             let locked = pre.frozen_dep[k] && pre.proposed.is_some();
@@ -1142,7 +1159,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("cancel_request_deposit({k}) -> {r:?}")
         }
         A::CancelRedeem(u) => {
-            let (k, u) = w.user(*u);
+            let (k, u) = w.user_with(*u, &pre.pend_shares);
             fx.user_op = Some(k);
             let r = rec("cancel_redeem", w.vault.try_cancel_request_redeem(&u));
             let locked = pre.frozen_red[k] && pre.proposed.is_some();
@@ -1152,7 +1169,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("cancel_request_redeem({k}) -> {r:?}")
         }
         A::ClaimShares(u, x) => {
-            let (k, u) = w.user(*u);
+            let (k, u) = w.user_with(*u, &pre.claim_shares);
             fx.user_op = Some(k);
             let shares = x.of(pre.claim_shares[k]);
             let r = rec("mint", w.vault.try_mint(&shares, &u, &u, &w.donor));
@@ -1162,7 +1179,7 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("mint({k}, {shares}) -> {r:?}")
         }
         A::ClaimAssets(u, x) => {
-            let (k, u) = w.user(*u);
+            let (k, u) = w.user_with(*u, &pre.claim_assets);
             fx.user_op = Some(k);
             let assets = x.of(pre.claim_assets[k]);
             let r = rec("withdraw", w.vault.try_withdraw(&assets, &u, &u, &w.donor));
