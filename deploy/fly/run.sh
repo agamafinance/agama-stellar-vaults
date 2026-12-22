@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The keeper loop on Fly.io (testnet, or mainnet with DEP=deployments/mainnet.json: docs/MAINNET.md). Each round, in order, as in the GitHub workflow:
 #   1. keeper round: reconcile Safe/adapter (alerts; the separate guardian watchdog freezes), price relay
-#      (re-pushed at least hourly: the watchdog reads that as the keeper being alive), queue, sweep, health, TTL
+#      (re-pushed at least hourly: the watchdog reads that as the keeper being alive), epochs (docs/ASYNC_VAULT.md: unwind for the
+#      redemptions, claims, valuation proposal; the watchdog settles it), sweep, health, TTL
 #   2. CCTP relay: completes the adapter's burns on Ethereum (to the treasury Safe)
 #   3. partner cycle (testnet dedicated set): subscriptions and redemptions through the Safe's Roles
 #   1b. activity feed: deposits and exit requests on Telegram (large ones at once, an hourly summary)
-#   4. a second keeper round when a redemption came back, to pay the queue at once
+#   4. a second keeper round when a redemption came back, to bring its USDC to the vault at once
 # State lives on the /data volume. Signers come from Fly secrets; nothing is baked into the image.
 set -uo pipefail
 
@@ -31,7 +32,7 @@ for role in reporter keeper curator operator; do
     chmod 600 "$ID/agv-$role.toml"
   fi
 done
-# reporter (price relay) and keeper (fee payer) always; curator + operator (sweep, booking the partner's fills)
+# reporter (price relay) and keeper (valuation manager, fee payer) always; curator + operator (sweep, booking the partner's fills)
 # are required on testnet and optional on mainnet, where without them a person allocates and books.
 need="reporter keeper"
 [ "$NET" = testnet ] && need="$need curator operator"
@@ -43,8 +44,10 @@ for role in reporter keeper curator operator; do
 done
 SWEEP=()
 if [ -f "$ID/agv-curator.toml" ] && [ -f "$ID/agv-operator.toml" ]; then
-  # once an hour, invest what waits above the reserve if it is 1,000 USDC or more (docs/MAINNET.md)
-  SWEEP=(--curator agv-curator --operator agv-operator --sweep-min "${SWEEP_MIN:-1000}" --sweep-every "${SWEEP_EVERY:-3600}")
+  # once an hour, invest what waits above the reserve if it is SWEEP_MIN (1,000 USDC) or more; less, down to
+  # SWEEP_FLOOR, leaves after SWEEP_MAX_WAIT (docs/MAINNET.md)
+  SWEEP=(--curator agv-curator --operator agv-operator --sweep-min "${SWEEP_MIN:-1000}" --sweep-every "${SWEEP_EVERY:-3600}"
+         --sweep-max-wait "${SWEEP_MAX_WAIT:-86400}" --sweep-floor "${SWEEP_FLOOR:-10}")
 fi
 # testnet: the partner's Sepolia set publishes no weekly NAV, its price is relayed anyway; never on mainnet
 STALE=()
@@ -64,11 +67,13 @@ fi
 # and says when it is resolved. Without the secrets alert.py only echoes.
 notify() { python3 -u scripts/alert.py tee "$1"; }
 # An unchanged price is pushed again every REFRESH seconds (each push is a Soroban write, about 0.12 XLM):
-# deposits need a price under 6 h old (vault trade_max_age), so 2 h leaves two missed refreshes before they stop.
+# the watchdog takes a price over 3 h old for a dead keeper.
 REFRESH=${REFRESH:-7200}
 keeper() {
   python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" "${STALE[@]}" \
-    "${SWEEP[@]}" --refresh "$REFRESH" --cycle-state "$DATA/cycle-state.json" --status "$DATA/status.json"
+    "${SWEEP[@]}" --refresh "$REFRESH" --propose-every "${PROPOSE_EVERY:-86400}" \
+    --settle-delay "${SETTLE_DELAY:-3600}" --redeem-wait-days "${REDEEM_WAIT_DAYS:-3}" \
+    --cycle-state "$DATA/cycle-state.json" --status "$DATA/status.json"
 }
 python3 scripts/alert.py info "Keeper démarré (machine ${FLY_MACHINE_ID:-local}, un tour toutes les $((INTERVAL / 60)) min)"
 
@@ -87,7 +92,7 @@ while true; do
   if [ -f "$ID/agv-operator.toml" ]; then
     # the cycle books fills on Stellar with the operator key; without it (mainnet, by choice) a person does
     { python3 -u scripts/partner_cycle.py --deployment "$DEP" --state "$DATA/cycle-state.json" \
-      || echo "ALERT [step.exit] partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify partner
+        --keeper-state "$DATA/keeper-state.json" || echo "ALERT [step.exit] partner cycle exited $?"; } 2>&1 | tee /tmp/cycle.log | notify partner
   fi
   stopping
   if grep -q "partner: redemption received" /tmp/cycle.log; then

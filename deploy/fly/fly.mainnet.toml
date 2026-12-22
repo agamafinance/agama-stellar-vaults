@@ -10,6 +10,16 @@ kill_timeout = 300
   DEP = "deployments/mainnet.json"
   INTERVAL = "900"
   DATA = "/data"
+  # epochs (docs/RUNBOOK.md, "Epochs"): a valuation at least this often while a request waits (the watchdog needs the
+  # same value), an alert when it is not settled in time or when a redemption waits this long. The partner matches
+  # weekly, so a wait of up to 8 days is normal.
+  PROPOSE_EVERY = "86400"
+  SETTLE_DELAY = "3600"
+  REDEEM_WAIT_DAYS = "8"
+  # investing: SWEEP_MIN at once, less after SWEEP_MAX_WAIT, never under SWEEP_FLOOR (USDC, seconds)
+  SWEEP_MIN = "1000"
+  SWEEP_MAX_WAIT = "86400"
+  SWEEP_FLOOR = "10"
 
 [mounts]
   source = "keeper_state_mainnet"
