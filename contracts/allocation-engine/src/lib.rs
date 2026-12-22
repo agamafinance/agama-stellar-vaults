@@ -409,8 +409,8 @@ impl AllocationEngine {
         let liquid = vault_client.liquid_assets();
         let total = liquid + deployed; // unchanged by the move
 
-        // Reserve floor, on what stays free for new exits: USDC the queue is
-        // already owed does not count towards it.
+        // Reserve floor, on what stays free for new exits: USDC the redemption
+        // requests already need does not count towards it.
         let floor: u32 = get(e, &DataKey::ReserveFloorBps).unwrap_or(0);
         let free = vault_client.free_liquidity_given(&deployed);
         if (free - amount) * BPS < floor as i128 * total {

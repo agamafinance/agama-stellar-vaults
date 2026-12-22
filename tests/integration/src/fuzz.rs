@@ -2128,8 +2128,15 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         }
         // I9 pro-rata ledger
         if let Some(b) = &w.base {
-            for k in 0..n {
-                let h = b.holdings[k];
+            for (k, now) in holdings.iter().enumerate() {
+                // Shares settled in this step left at the settled price: the
+                // step is borne by those that stay (what the leavers gained
+                // or lost on it is in the settlement's tolerance).
+                let h = if fx.settled {
+                    b.holdings[k].min(*now)
+                } else {
+                    b.holdings[k]
+                };
                 let d = h * (ta1 + 1) / (s.supply + 1) - h * (b.ta + 1) / (b.supply + 1);
                 w.entitled[k] += d;
                 w.tol[k] += 1; // floor on each side of the difference

@@ -126,15 +126,16 @@ pub trait AllocationEngineView {
 /// What the Allocation Engine is allowed to call on the vault.
 #[contractclient(name = "VaultLiquidityClient")]
 pub trait VaultLiquidity {
-    /// Vault asset held by the vault and not reserved for processed
-    /// redemptions.
+    /// Vault asset that belongs to the holders: what the vault holds, minus
+    /// the deposit requests not settled yet and the settled redemptions not
+    /// claimed yet.
     fn liquid_assets(e: Env) -> i128;
-    /// Liquid assets minus what the pending redemption queue is owed, given
-    /// the engine's `deployed` value (same re-entry reason as `release`).
+    /// Liquid assets minus what the redemption requests are worth, given the
+    /// engine's `deployed` value (same re-entry reason as `release`).
     fn free_liquidity_given(e: Env, deployed: i128) -> i128;
     /// Moves `amount` of liquid assets to `to`. Engine only. `deployed` is
     /// the engine's `total_value()` as it just computed it: the vault needs it
-    /// to price queued shares and cannot call back into the engine (Soroban
+    /// to price the requested shares and cannot call back into the engine (Soroban
     /// forbids re-entry).
     fn release(e: Env, amount: i128, to: Address, deployed: i128);
 }
