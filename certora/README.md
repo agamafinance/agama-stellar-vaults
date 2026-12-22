@@ -34,7 +34,7 @@ its setup) and `crates/agama-interfaces/src/spec_props.rs`.
 Each contract crate has an optional `certora` feature that pulls in
 `cvlr`, `cvlr-soroban` and `cvlr-soroban-derive` and adds the spec as a
 child module (`#[cfg(feature = "certora")] #[path = "../../../certora/specs/<x>.rs"] pub mod certora_spec;`),
-so the rules reach crate-private items (`Snapshot`, `queue`, `storage`,
+so the rules reach crate-private items (`Price`, `settlement`, `storage`,
 `check_fill`, ...). Without the feature nothing changes: `cargo test`,
 `cargo clippy --all-targets` and `stellar contract build` build exactly the
 deployable contracts.
@@ -79,7 +79,7 @@ certoraSorobanProver adapter.conf
 certoraSorobanProver engine.conf
 ```
 
-One rule: `certoraSorobanProver vault.conf --rule process_pays_at_most_quoted`
+One rule: `certoraSorobanProver vault.conf --rule claims_never_exceed_their_settlement`
 (`--rule` takes several names; wildcards match nothing for Soroban). Add
 `--wait_for_results all` to get the results in the terminal. Needs
 certora-cli >= 8.20 and Java 21 on `PATH`.
@@ -114,43 +114,36 @@ the same value for the same read when no state changed in between.
 
 ### Vault (`specs/vault.rs`, `confs/vault.conf`)
 
-Every entry point takes one `Snapshot` (liquid, deployed, supply, held) per
-call and prices every conversion and limit in that call with it, so the share
-math rules are stated on a `Snapshot`. `held` is the unreleased queue
-surplus capped at half the gross, `min(raw, gross / 2)`, for any `raw >= 0`;
-the deposit rules re-cap it on the gross after the deposit, as the contract
-does.
+Every conversion goes through one `Price` (assets, supply), so the share math
+rules are stated on a `Price`. The state rules run the real entry points.
+
+These rules replace those of the redeem queue (2026-12-22). They compile; they
+have not run on the Certora cloud yet.
 
 | Rule | States |
 |---|---|
 | `to_shares_floor_le_ceil` | `to_shares(Floor) <= to_shares(Ceil) <= to_shares(Floor) + 1` |
-| `to_assets_floor_le_ceil` | same for `to_assets` |
-| `round_trip_assets_never_grows` | assets -> shares -> assets (floor) never grows |
-| `round_trip_shares_never_grows` | shares -> assets -> shares (floor) never grows |
-| `deposit_then_redeem_never_profits` | `deposit(a)` then redeeming the minted shares returns at most `a` |
-| `mint_then_redeem_never_profits` | `mint` (pays ceil) then `redeem` returns at most what was paid |
-| `withdraw_burns_at_least_fair_shares` | `withdraw` burns at least the floor share count |
-| `impaired_monotonic_in_total` | less assets, same supply: still impaired |
-| `impaired_monotonic_in_supply` | more supply, same assets: still impaired |
-| `deposit_never_impairs` | a deposit into a healthy vault leaves it healthy |
-| `held_surplus_capped` | **new**: `0 <= held_surplus <= max(gross, 0) / 2` |
-| `impaired_reachable` | (satisfy) the vault can be impaired |
-| `request_refuses_dust` | `request` refuses a request worth `< MIN_REQUEST_ASSETS` |
-| `request_updates_pending` | `request` adds exactly `shares` to `pending_shares` and records `assets` = the floor value of the shares at request time (the quote) and `unlock_ledger` = now + the cancel delay |
-| `process_never_pays_more_than_liquid` | one `process` call sets aside at most the liquid USDC it started with; liquid stays `>= 0` |
-| `process_keeps_pending_nonneg` | inductive step: `pending_shares >= 0` after `process` |
-| `cancel_keeps_pending_nonneg` | inductive step: `pending_shares >= 0` after `cancel` |
-| `process_pays_at_most_quoted` | **new**: the head request is paid at most its quoted `assets` and at most its shares' value at processing, all of it credited to its owner |
-| `process_can_pay_below_quote` | (satisfy) a request can be paid less than its quote (a loss reaches queued shares) |
-| `cancel_refused_before_delay` | **new**: `cancel` panics while `ledger < unlock_ledger` |
-| `cancel_possible_after_delay` | (satisfy) a request can be cancelled |
-| `cancel_delay_bounded` | the owner cannot set a delay above `MAX_CANCEL_DELAY_LEDGERS` (one day) |
-| `max_views_zero_when_paused` | while paused, `max_deposit`, `max_mint`, `max_withdraw`, `max_redeem` return 0 |
-| `burn_lowers_supply_by_amount` | SEP-41 `burn` lowers the supply by exactly the amount and leaves the escrowed shares and the claims untouched |
-| `burn_from_lowers_supply_by_amount` | the same for `burn_from` |
-| `burn_reachable` | vacuity guard: `burn` can succeed |
-| `sync_exits_closed` | `max_withdraw` and `max_redeem` are always 0: exits are queue-only (since 2026-12-20; replaces `max_withdraw_within_free`) |
-| `request_readable`, `request_reachable`, `cancel_reachable`, `process_pays_reachable` | (satisfy) vacuity guards: a stored request can be read, `request` / `cancel` can succeed, `process` can pay |
+| `to_assets_floor_le_ceil` | `to_assets(Floor) <= to_assets(Ceil) <= to_assets(Floor) + 1` |
+| `round_trip_assets_never_grows` | Same price, assets -> shares (floor) -> assets (floor) never grows |
+| `round_trip_shares_never_grows` | Same price, shares -> assets (floor) -> shares (floor) never grows |
+| `deposit_then_redeem_never_profits` | `a` deposited, then the minted shares redeemed at the price the deposit leaves: at most `a` comes back |
+| `redeem_never_exceeds_assets` | A redemption of at most the supply never takes more than the assets |
+| `claims_never_exceed_their_settlement` | Two requests of one settlement: what they are owed one by one never exceeds what the settlement reserved (or minted) for both |
+| `fee_is_a_part` | A fee is a part of the amount: never negative, never more than it |
+| `settle_never_reserves_more_than_liquid` | A settlement never reserves more than was liquid, with the deposits it settled first |
+| `settle_consumes_the_proposal` | Only the pending proposal can be settled, and once |
+| `propose_refused_while_fresh` | No proposal while synchronous operations may run |
+| `guardrails_widen_with_time` | The guardrails allow no change without time, and widen with it |
+| `request_deposit_is_pending` | A deposit request adds exactly its assets to the pending ones, and nothing to what the holders own |
+| `frozen_request_not_cancelled` | A request frozen by the pending proposal cannot be cancelled |
+| `max_views_zero_when_paused` | While paused every `max_*` view returns 0 (and does not revert) |
+| `burn_lowers_supply_by_amount` | SEP-41 `burn`: the supply falls by exactly the amount burned, and the vault's books do not move |
+| `burn_from_lowers_supply_by_amount` | `burn_from` moves the books the same way as `burn` |
+| `fee_rates_bounded` | No owner call takes a rate above its cap, or the exit rate up |
+| `impaired_reachable` | Reachability: the vault can be impaired at all |
+| `request_reachable` | Reachability: a deposit request can succeed |
+| `settle_reserves_reachable` | Reachability: a settlement can reserve USDC |
+| `burn_reachable` | Reachability: `burn` can succeed |
 
 ### Oracle (`specs/oracle.rs`, `confs/oracle.conf`)
 
@@ -214,14 +207,12 @@ the path is dropped as if it reverted. Probes (job
 `set(&Key::ShortU(n), ..)` unreachable, `set(&Key::LongerThanNine, ..)`,
 `set(&Key::LongerThanNineU(n), ..)` and a bare `symbol_short!` key reachable.
 Nearly every key of the four contracts is short (`Config`, `Feed`, `Request`,
-`Engine`, `QueueHead`, `Claimable`, `Paused`, token `Balance`, ...), so every
+`Engine`, `Paused`, token `Balance`, ...), so every
 rule that touches them only checks the paths where nothing is read or
 written: they "pass" without proving anything. The vacuity build
 (`CERTORA_VACUITY=1`) confirms it rule by rule, and the `cvlr_satisfy`
-guards (`request_readable`, `request_reachable`, `cancel_reachable`,
-`process_pays_reachable`, `push_can_halt`, `fill_loss_reachable`,
-`process_can_pay_below_quote`, `cancel_possible_after_delay`) are all
-unsatisfiable. This is a prover limitation, not a contract property; it
+guards (`request_reachable`, `push_can_halt`, `fill_loss_reachable` and those of
+the former redeem queue) are all unsatisfiable. This is a prover limitation, not a contract property; it
 needs a Certora fix (or keys longer than 9 characters, a contract change not
 made here). Those rules stay covered by the property tests.
 
@@ -251,35 +242,18 @@ answer within the prover's 600 s per rule (z3 and property tests cover it).
 
 ### Vault
 
+The results below are of the first model (deposits at once, redeem queue),
+kept for the share math, whose formula has not changed. The rules written for
+the asynchronous vault have no cloud result. The storage key limitation above
+applies to them too: expect the state rules to be vacuous.
+
 | Rule | Result | Report |
 |---|---|---|
 | `to_shares_floor_le_ceil`, `to_assets_floor_le_ceil` | verified | [0f7c0c07](https://app.certora.com/orgs/l9g9lv2372/jobs/0f7c0c07-40ef-4e62-8d85-0a8cd565a814/report), vacuity [b273623e](https://app.certora.com/orgs/l9g9lv2372/jobs/b273623e-1767-4dad-a084-5d1529c251b9/report) |
-| `withdraw_burns_at_least_fair_shares` | verified | same |
-| `held_surplus_capped` | verified | same |
-| `impaired_monotonic_in_total`, `impaired_monotonic_in_supply` | verified | same, vacuity [b58c6d79](https://app.certora.com/orgs/l9g9lv2372/jobs/b58c6d79-9d6a-45a2-923f-10b6548bb8a8/report) |
 | `impaired_reachable` | satisfied | [0f7c0c07](https://app.certora.com/orgs/l9g9lv2372/jobs/0f7c0c07-40ef-4e62-8d85-0a8cd565a814/report) |
-| `deposit_never_impairs` | **violated** (real, see below) | same |
 | `round_trip_shares_never_grows` | verified | same |
 | `round_trip_assets_never_grows` | timeout | same |
-| `deposit_then_redeem_never_profits`, `mint_then_redeem_never_profits` | timeout | same |
-| `request_updates_pending`, `process_never_pays_more_than_liquid`, `process_keeps_pending_nonneg`, `cancel_keeps_pending_nonneg`, `process_pays_at_most_quoted`, `cancel_delay_bounded`, `max_views_zero_when_paused`, `max_withdraw_within_free` | vacuous | [76d0ab7e](https://app.certora.com/orgs/l9g9lv2372/jobs/76d0ab7e-2516-42d3-9eca-a53c8a10fda2/report), vacuity [b58c6d79](https://app.certora.com/orgs/l9g9lv2372/jobs/b58c6d79-9d6a-45a2-923f-10b6548bb8a8/report) |
-| `request_refuses_dust`, `cancel_refused_before_delay` | passed, not meaningful (must-revert rules whose setup reads short keys) | [76d0ab7e](https://app.certora.com/orgs/l9g9lv2372/jobs/76d0ab7e-2516-42d3-9eca-a53c8a10fda2/report) |
-| `process_can_pay_below_quote`, `cancel_possible_after_delay`, `request_readable`, `request_reachable`, `cancel_reachable`, `process_pays_reachable` | unsat | [76d0ab7e](https://app.certora.com/orgs/l9g9lv2372/jobs/76d0ab7e-2516-42d3-9eca-a53c8a10fda2/report), [d3ea8cab](https://app.certora.com/orgs/l9g9lv2372/jobs/d3ea8cab-2031-4596-8bb4-6b7f7be19183/report) |
-
-**`deposit_never_impairs` counterexample** (checked on the real `Snapshot`
-code with a unit test): liquid 100, deployed 0, raw held surplus 100, supply
-5,000. Held = min(100, 100/2) = 50, total 50, not impaired (50 x 100 =
-5,000, not < 5,000). Deposit 100: 9,805 shares minted. After: gross 200,
-held re-capped to min(100, 200/2) = 100, total 100, supply 14,805, and
-100 x 100 < 14,805: impaired. Cause: while the `gross / 2` cap binds, a
-deposit of `a` raises the held surplus by `a / 2`, so total assets rise by
-only half the deposit while shares are minted at the old price. Reachable
-only with the share price near the 1% impairment line and the cap binding
-(a held surplus above half the gross, i.e. after a large queued exit with a
-gain followed by a loss); the impairment then lifts as the surplus is
-released. The same mechanism makes such a depositor's shares worth less
-right after the deposit (about half of it, regained over the release).
-Low severity; the contract was not changed.
+| `deposit_then_redeem_never_profits` | timeout | same |
 
 ### Oracle
 
@@ -313,12 +287,12 @@ Before the first cloud run (see Results below for the prover). Locally:
 
 - **Sunbeam build**: all four confs pass `certoraSorobanProver <conf>
   --compilation_steps_only`; every rule is exported from its Wasm.
-- **z3** (`smt/prove.py`, z3 4.x/5.x), 24 properties, all PROVED, each with
+- **z3** (`smt/prove.py`, z3 4.x/5.x), 27 properties, all PROVED, each with
   a vacuity check of its premises:
   share math (floor/ceil, round trips, deposit/mint then redeem, withdraw,
-  impairment), queue (paid `<= quote`, `<=` value now, `<=` liquid;
-  processing never lowers the remaining holders' share price; cancel only
-  after the delay), `value_of` (monotonic at any scale, no overflow at
+  impairment), settlements (the claims and their fees against the bulk
+  settlement, no settlement lowers the share price, partial claims,
+  guardrails), `value_of` (monotonic at any scale, no overflow at
   realistic bounds), engine `within`, oracle checked `within_bound` (sound
   on all of i128, equal to the relative band when nothing overflows, exact up
   to 10^25, an overflowing move is out of bound), unlocking (stays in
@@ -328,15 +302,15 @@ Before the first cloud run (see Results below for the prover). Locally:
   largest value) and the unbooked bucket (outside `total_value`; a hold
   lowers it by its amount, an unbooked receipt leaves it unchanged).
 - **Property tests** (`cargo test --workspace`, all pass):
-  - vault: every `Snapshot` rule exhaustively on a small domain and by
-    proptest up to 10^30 and at realistic magnitudes, `mul_div` exactness,
-    impairment monotonicity, the queue step (paid `<=` quote and value, share
-    price never falls, in 256 bits); on the contract: `request` refuses
-    exactly the dust and records the quote, `process` pays every entry
-    exactly `min(value as process reaches it, quote)` and never more than
-    the liquid USDC, cancel refused before the owner-set delay and allowed
-    after, the delay capped at a day, every `max_*` 0 while paused and
-    within free liquidity otherwise;
+  - vault: every `Price` rule exhaustively on a small domain and by proptest up
+    to 10^30, `mul_div` exactness, the parts of a settlement against the whole,
+    fee caps, guardrails; on the contract, random sequences of requests,
+    proposals, settlements with picks, claims, cancellations, synchronous
+    operations, donations, burns and price moves: the USDC and the shares on
+    the vault cover their three owners after every step, no settlement or
+    synchronous operation lowers the share price, `total_assets` moves only
+    when it should, open requests are listed once and oldest first, and every
+    holder can leave through requests or through a closing;
   - oracle: random push / force sequences (bounded or halts, halted reads
     `None` everywhere, `unlocked <= lastprice`), the greedy-walk rate limit,
     checked `within_bound` sound on all of i128 (against a 256-bit exact
