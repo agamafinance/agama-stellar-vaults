@@ -705,7 +705,7 @@ impl<'a> W<'a> {
     /// redeem side; any user one time in four.
     fn user_with(&self, i: u8, has: &[i128]) -> (usize, Address) {
         let some: Vec<usize> = (0..has.len()).filter(|k| has[*k] > 0).collect();
-        if some.is_empty() || i % 4 == 0 {
+        if some.is_empty() || i.is_multiple_of(4) {
             return self.user(i);
         }
         let k = some[i as usize % some.len()];
