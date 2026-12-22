@@ -22,6 +22,9 @@ kill_timeout = 300
   SWEEP_MIN = "1000"
   SWEEP_MAX_WAIT = "86400"
   SWEEP_FLOOR = "10"
+  # testnet's state sits above its target size: rent is thousands of times the mainnet rate, a settlement costs
+  # hundreds of XLM (docs/MAINNET.md, "Rent")
+  MIN_XLM = "2000"
 
 [mounts]
   source = "keeper_state"
