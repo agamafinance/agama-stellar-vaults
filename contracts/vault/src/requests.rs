@@ -109,7 +109,14 @@ fn frozen(e: &Env, side: Side, r: &Request) -> bool {
 
 /// Adds `amount` to the controller's open request, or opens one. Returns the
 /// request as stored.
+///
+/// Only the controller, or an owner it approved as operator, makes requests
+/// in its name. A controller has one request per side: with one stroop anyone
+/// else could take that place, or send it to the back of the line.
 fn open(e: &Env, side: Side, controller: &Address, owner: &Address, amount: i128) -> Request {
+    if owner != controller && !storage::is_operator(e, controller, owner) {
+        panic_with_error!(e, VaultError::NotOperator);
+    }
     let (waiting, claim) = position(e, side, controller);
     // An older settled request is claimed first, to its controller.
     if claim.assets > 0 || claim.shares > 0 {
@@ -120,10 +127,6 @@ fn open(e: &Env, side: Side, controller: &Address, owner: &Address, amount: i128
     if let Some(r) = waiting {
         if frozen(e, side, &r) || r.standby != standby {
             panic_with_error!(e, VaultError::OnlyOneRequest);
-        }
-        // Adding to a request dates it again, so only its controller may.
-        if owner != controller && !storage::is_operator(e, controller, owner) {
-            panic_with_error!(e, VaultError::NotOperator);
         }
         total += r.amount;
     }
@@ -185,6 +188,9 @@ pub fn request_redeem(e: &Env, shares: i128, controller: &Address, owner: &Addre
         panic_with_error!(e, VaultError::InvalidAmount);
     }
     let r = open(e, Side::Redeem, controller, owner, shares);
+    if r.amount < storage::min_redeem(e) {
+        panic_with_error!(e, VaultError::BelowMinRedeem);
+    }
     let vault = e.current_contract_address();
     Base::update(e, Some(owner), Some(&vault), shares);
     emit_transfer(e, owner, &vault, None, shares);

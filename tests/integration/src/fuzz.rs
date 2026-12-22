@@ -522,6 +522,9 @@ impl<'a> W<'a> {
         let vault = AgamaVaultContractClient::new(&e, &vault_id);
         // prices move by up to 30% at once here: the guardrails have their own tests
         vault.set_guardrails_active(&false);
+        // no minimum: dust is where rounding shows
+        vault.set_min_deposit(&0);
+        vault.set_min_redeem(&0);
         vault.set_engine(&engine_id);
         let engine = AllocationEngineClient::new(&e, &engine_id);
         engine.register_adapter(
@@ -857,7 +860,8 @@ struct Settled {
     moved: i128,
 }
 
-/// `frozen`: the requests the settlement may take. `None`: not enough USDC.
+/// `frozen`: the requests the settlement may take. `None`: refused (not enough
+/// USDC, or deposits in a written-off vault).
 fn model_settle(
     pre: &Snap,
     total: i128,
@@ -874,6 +878,10 @@ fn model_settle(
         .map(|k| pre.pend_assets[k])
         .sum();
     if matches!(MODES[mode as usize], SettleMode::Deposit | SettleMode::Both) && deposits > 0 {
+        // a written-off vault settles no deposit
+        if ta * 100 < supply {
+            return None;
+        }
         for k in (0..n).filter(|k| frozen[*k]) {
             minted[k] = pre.pend_assets[k] * (supply + 1) / (ta + 1);
         }

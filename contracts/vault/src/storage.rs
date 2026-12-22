@@ -72,6 +72,7 @@ pub enum DataKey {
     GuardrailsActive,
     MaxCap,
     MinDeposit,
+    MinRedeem,
     MaxNavGapBps,
     RedeemCherryPick,
     // --- instance: state
@@ -211,7 +212,20 @@ entry!(
     true
 );
 entry!(max_cap, set_max_cap, MaxCap, i128, i128::MAX);
-entry!(min_deposit, set_min_deposit, MinDeposit, i128, 0);
+entry!(
+    min_deposit,
+    set_min_deposit,
+    MinDeposit,
+    i128,
+    crate::DEFAULT_MIN_DEPOSIT
+);
+entry!(
+    min_redeem,
+    set_min_redeem,
+    MinRedeem,
+    i128,
+    crate::DEFAULT_MIN_REDEEM
+);
 entry!(
     redeem_cherry_pick,
     set_redeem_cherry_pick,

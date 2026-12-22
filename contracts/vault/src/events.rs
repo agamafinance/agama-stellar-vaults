@@ -246,6 +246,12 @@ pub struct MinDepositSet {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MinRedeemSet {
+    pub shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaxNavGapSet {
     pub bps: u32,
 }

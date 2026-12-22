@@ -98,6 +98,9 @@ fn world<'a>(rates: FeeRates) -> World<'a> {
     let s = setup_in(e, rates.clone());
     s.vault.set_guardrails_active(&false);
     s.vault.set_sync_mode(&SyncMode::Both);
+    // no minimum: dust is where rounding shows
+    s.vault.set_min_deposit(&0);
+    s.vault.set_min_redeem(&0);
     let users = (0..USERS).map(|_| s.user(1_000_000 * USDC)).collect();
     let seed = s.holder(100 * USDC); // never redeemed
     s.vault.set_total_assets_lifespan(&(6 * HOUR));
@@ -349,6 +352,11 @@ impl World<'_> {
         }
     }
 
+    /// Share price below 1% of par, with room for the fees of a settlement.
+    fn written_off(&self) -> bool {
+        self.s.vault.live_valuation() * 100 < self.s.vault.total_supply() * 2
+    }
+
     /// Everything home, nothing fresh, nothing proposed.
     fn come_home(&mut self) {
         let s = &self.s;
@@ -383,6 +391,8 @@ proptest! {
         let mut w = world(rates);
         for o in &ops { w.apply(o); }
         w.come_home();
+        // a written-off vault settles no deposit: its own tests cover it
+        prop_assume!(!w.written_off());
         for round in 0..2 {
             w.s.vault.set_redeem_cherry_pick(&(round == 0));
             let waiting: Vec<_> = w.users.iter()
@@ -422,10 +432,17 @@ proptest! {
         let mut w = world(rates);
         for o in &ops { w.apply(o); }
         w.come_home();
+        let written_off = w.written_off();
         let v = &w.s.vault;
         v.initiate_closing();
         let p = w.s.propose();
         v.close(&p);
+        if written_off {
+            // the deposits are left out, and can be cancelled
+            for u in &w.users {
+                if v.pending_deposit_request(u) > 0 { v.cancel_request_deposit(u); }
+            }
+        }
         for u in w.users.iter().chain([&w.seed, &w.s.fees]) {
             if v.max_deposit(u) > 0 { w.s.claim_shares(u); }
             // the claims, then the balance

@@ -199,6 +199,11 @@ fn settle_deposits(e: &Env) {
         return;
     }
     let price = Price::stored(e);
+    // Shares at almost nothing would take any recovery from the holders. The
+    // proposal can be settled without this side, and the depositors leave.
+    if price.impaired() {
+        panic_with_error!(e, VaultError::NoAssets);
+    }
     let rate = storage::fee_rates(e).entry;
     let shares = price.to_shares(e, assets, Rounding::Floor);
     let fee = fees::part_of(e, shares, rate);
@@ -374,7 +379,11 @@ pub fn close(e: &Env, total_assets: i128) {
         panic_with_error!(e, VaultError::VaultNotClosing);
     }
     apply(e, total_assets);
-    settle_deposits(e);
+    // A closing vault has no settlement without the deposits: in a written-off
+    // one they are left out, and can be cancelled once it is closed.
+    if !Price::stored(e).impaired() {
+        settle_deposits(e);
+    }
     // No request is accepted while closing: the pending proposal froze all.
     let shares = storage::pending_shares(e);
     if shares > 0 {

@@ -87,7 +87,8 @@ pub enum VaultError {
     /// The USDC is needed by redemption requests.
     RedemptionsPending = 3003,
     RequestNotFound = 3004,
-    /// The vault is written off: no synchronous deposit.
+    /// The vault is written off (share price below 1% of par): no deposit is
+    /// settled or taken.
     NoAssets = 3006,
     /// Ownership cannot be renounced: pause, engine and recovery need an owner.
     RenounceDisabled = 3007,
@@ -142,6 +143,7 @@ pub enum VaultError {
     NotSettler = 3043,
     /// The price of a request is not known before its settlement.
     PreviewDisabled = 3044,
+    BelowMinRedeem = 3045,
 }
 
 /// Which synchronous operations run while the valuation is fresh.
@@ -174,6 +176,12 @@ pub enum State {
     Closed,
 }
 
+/// Launch minimums, 1 USDC and 1 agUSD (7 decimals). Each settled request
+/// costs a claim, and each redemption a pick: without a minimum, dust from
+/// throwaway accounts would hold back the honest exits behind it.
+pub const DEFAULT_MIN_DEPOSIT: i128 = 10_000_000;
+pub const DEFAULT_MIN_REDEEM: i128 = 10_000_000;
+
 /// Longest `total_assets_lifespan`: 15 days, the adapters' own ceiling on the
 /// age of a price.
 pub const MAX_LIFESPAN: u64 = 15 * 86_400;
@@ -199,7 +207,8 @@ impl AgamaVaultContract {
     /// `asset` is the vault asset (USDC). agUSD has its decimals (offset 0).
     /// Every other setting starts at its launch value (docs/ASYNC_VAULT.md):
     /// asynchronous only, lifespan 0, redeem cherry-pick on, guardrails
-    /// active, cross-check at 50 bps, no cap, no minimum.
+    /// active, cross-check at 50 bps, no cap, requests of 1 USDC
+    /// or 1 agUSD at least.
     ///
     /// `fee_rates` are the first rates. The exit rate can only decrease from
     /// here: deployed at 0, it stays 0.
@@ -233,7 +242,7 @@ impl AgamaVaultContract {
     // ------------------------------------------------------------ requests
 
     /// Asks to deposit `assets` of `owner` for `controller`, who owns the
-    /// request. The USDC moves to the vault and stays the depositor's until
+    /// request: the owner itself, or one that approved it as operator. The USDC moves to the vault and stays the depositor's until
     /// it is settled. Returns the epoch the request joined.
     #[when_not_paused]
     pub fn request_deposit(e: &Env, assets: i128, controller: Address, owner: Address) -> u64 {
@@ -242,7 +251,8 @@ impl AgamaVaultContract {
         requests::request_deposit(e, assets, &controller, &owner)
     }
 
-    /// Asks to redeem `shares` of `owner` for `controller`. The shares move
+    /// Asks to redeem `shares` of `owner` for `controller`, under the same
+    /// rule. The shares move
     /// into the vault's custody and keep their part of gains and losses until
     /// they are settled. Returns the epoch the request joined.
     #[when_not_paused]
@@ -268,8 +278,8 @@ impl AgamaVaultContract {
         requests::cancel_redeem(e, &controller);
     }
 
-    /// Lets `operator` claim for `controller` to any receiver, add to its
-    /// open request, and redeem its shares once the vault is closed.
+    /// Lets `operator` claim for `controller` to any receiver, make requests
+    /// in its name, and redeem its shares once the vault is closed.
     pub fn set_operator(e: &Env, controller: Address, operator: Address, approved: bool) {
         controller.require_auth();
         storage::set_operator(e, &controller, &operator, approved);
@@ -652,6 +662,21 @@ impl AgamaVaultContract {
 
     pub fn min_deposit(e: &Env) -> i128 {
         storage::min_deposit(e)
+    }
+
+    /// Smallest waiting redemption request, in shares. A smaller position
+    /// leaves through the pool or a transfer.
+    #[only_owner]
+    pub fn set_min_redeem(e: &Env, shares: i128) {
+        if shares < 0 {
+            panic_with_error!(e, VaultError::InvalidSetting);
+        }
+        storage::set_min_redeem(e, shares);
+        events::MinRedeemSet { shares }.publish(e);
+    }
+
+    pub fn min_redeem(e: &Env) -> i128 {
+        storage::min_redeem(e)
     }
 
     /// How far a proposal may be from the live valuation. 10000: no check.

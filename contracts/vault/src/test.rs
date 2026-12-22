@@ -248,7 +248,8 @@ fn launch_settings() {
     assert_eq!(v.fee_rates(), FeeRates::default());
     assert_eq!(v.max_nav_gap_bps(), 50);
     assert_eq!(v.max_cap(), i128::MAX);
-    assert_eq!(v.min_deposit(), 0);
+    assert_eq!(v.min_deposit(), USDC);
+    assert_eq!(v.min_redeem(), USDC);
     assert_eq!(v.epoch_ids(), (1, 2));
     assert_eq!(v.state(), State::Open);
     assert_eq!(v.total_assets(), 0);
@@ -399,25 +400,63 @@ fn one_open_request_per_controller() {
     assert_eq!(s.vault.pending_deposit_request(&alice), 10 * USDC);
 }
 
+/// One request per side: anyone else could take the place with a dust one,
+/// or send the request there to the back of the line.
 #[test]
-fn only_the_controller_or_its_operator_adds_to_a_request() {
+fn only_the_controller_or_its_operator_makes_a_request() {
     let s = setup();
     let alice = s.holder(100 * USDC);
     let mallory = s.holder(100 * USDC);
+    s.usdc_admin.mint(&mallory, &(100 * USDC));
+    let refused = |victim: &Address| {
+        fails!(
+            s.vault.try_request_redeem(&USDC, victim, &mallory),
+            VaultError::NotOperator
+        );
+        fails!(
+            s.vault.try_request_deposit(&USDC, victim, &mallory),
+            VaultError::NotOperator
+        );
+    };
+    refused(&alice); // nothing waits
+    s.usdc_admin.mint(&alice, &(10 * USDC));
+    s.request(&alice, 10 * USDC);
     s.exit(&alice, 50 * USDC);
-    s.pass(HOUR);
-    // one stroop would date alice's request again and cost her place
-    fails!(
-        s.vault.try_request_redeem(&1, &alice, &mallory),
-        VaultError::NotOperator
-    );
+    refused(&alice); // something waits
+    s.settle(SettleMode::Both, &[(&alice, 50 * USDC)]);
+    refused(&alice); // something is claimable: it is not claimed for her
+    assert_eq!(s.vault.claimable_redeem_request(&alice), 50 * USDC);
     s.vault.set_operator(&alice, &mallory, &true);
-    s.vault.request_redeem(&1, &alice, &mallory);
-    // anyone can fund a controller that has no request
-    let carol = s.user(0);
-    s.usdc_admin.mint(&mallory, &USDC);
-    s.vault.request_deposit(&USDC, &carol, &mallory);
-    assert_eq!(s.vault.pending_deposit_request(&carol), USDC);
+    s.vault.request_redeem(&USDC, &alice, &mallory);
+    s.vault.request_deposit(&USDC, &alice, &mallory);
+    assert_eq!(s.vault.pending_redeem_request(&alice), USDC);
+    assert_eq!(s.vault.pending_deposit_request(&alice), USDC);
+}
+
+#[test]
+fn dust_redemptions_are_refused() {
+    let s = setup();
+    let alice = s.holder(100 * USDC);
+    fails!(
+        s.vault.try_request_redeem(&(USDC - 1), &alice, &alice),
+        VaultError::BelowMinRedeem
+    );
+    // the minimum is on the request as stored
+    s.exit(&alice, USDC);
+    s.exit(&alice, 1);
+    assert_eq!(s.vault.pending_redeem_request(&alice), USDC + 1);
+    // what a partial pick leaves may be smaller, and is still paid
+    s.settle(SettleMode::Redeem, &[(&alice, USDC)]);
+    s.settle(SettleMode::Redeem, &[(&alice, 1)]);
+    assert_eq!(s.claim_assets(&alice), USDC + 1);
+    s.vault.set_min_redeem(&(5 * USDC));
+    fails!(
+        s.vault.try_request_redeem(&(4 * USDC), &alice, &alice),
+        VaultError::BelowMinRedeem
+    );
+    s.vault.set_min_redeem(&0);
+    s.exit(&alice, 1);
+    fails!(s.vault.try_set_min_redeem(&-1), VaultError::InvalidSetting);
 }
 
 #[test]
@@ -1112,6 +1151,7 @@ fn settings_are_the_owners() {
     refused!(set_fee_receiver, try_set_fee_receiver, who);
     refused!(set_max_cap, try_set_max_cap, 1i128);
     refused!(set_min_deposit, try_set_min_deposit, 1i128);
+    refused!(set_min_redeem, try_set_min_redeem, 1i128);
     refused!(set_max_nav_gap_bps, try_set_max_nav_gap_bps, 1u32);
     refused!(set_redeem_cherry_pick, try_set_redeem_cherry_pick, false);
     refused!(set_engine, try_set_engine, who);
@@ -1371,6 +1411,61 @@ fn a_written_off_vault_takes_no_synchronous_deposit() {
     fails!(
         s.vault.try_sync_deposit(&(10 * USDC), &bob, &bob),
         VaultError::NoAssets
+    );
+}
+
+/// A vault with `holder` in it, worth half a percent of par.
+fn written_off<'a>() -> (Setup<'a>, Address, Address, i128) {
+    let s = setup();
+    let holder = s.holder(100 * USDC);
+    s.engine.pull(&(100 * USDC));
+    let bob = s.user(10 * USDC);
+    s.request(&bob, 10 * USDC);
+    s.pass(DAY);
+    s.engine.set_value(&(USDC / 2));
+    let v = s.vault.live_valuation();
+    (s, holder, bob, v)
+}
+
+/// Deposits settled at almost nothing would take the recovery.
+#[test]
+fn a_written_off_vault_settles_no_deposit() {
+    let (s, holder, bob, v) = written_off();
+    s.vault.owner_propose_valuation(&v);
+    for mode in [SettleMode::Deposit, SettleMode::Both] {
+        fails!(
+            s.vault.try_settle(&v, &mode, &s.none()),
+            VaultError::NoAssets
+        );
+    }
+    // settled without them, and they leave whole
+    s.vault.settle(&v, &SettleMode::None, &s.none());
+    s.vault.cancel_request_deposit(&bob);
+    assert_eq!(s.usdc.balance(&bob), 10 * USDC);
+    // the recovery is the holder's
+    s.engine.set_value(&(60 * USDC));
+    let v = s.vault.live_valuation();
+    s.vault.owner_propose_valuation(&v);
+    s.vault.settle(&v, &SettleMode::None, &s.none());
+    let worth = s.vault.convert_to_assets(&s.vault.balance(&holder));
+    near(worth, 60 * USDC, 1);
+}
+
+/// A closing vault cannot settle without its deposits: a written-off one
+/// leaves them out rather than never closing.
+#[test]
+fn a_written_off_vault_still_closes() {
+    let (s, holder, bob, v) = written_off();
+    s.vault.initiate_closing();
+    s.vault.owner_propose_valuation(&v);
+    s.return_capital(USDC / 2);
+    s.vault.close(&v);
+    s.vault.cancel_request_deposit(&bob);
+    assert_eq!(s.usdc.balance(&bob), 10 * USDC);
+    near(
+        s.vault.redeem(&(100 * USDC), &holder, &holder, &holder),
+        USDC / 2,
+        1,
     );
 }
 

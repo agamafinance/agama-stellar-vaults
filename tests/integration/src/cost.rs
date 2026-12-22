@@ -24,6 +24,9 @@ const DAY: u64 = 86_400;
 /// ceiling is 55 without fees, a few less with every fee on.
 const PICKS: usize = 50;
 
+/// Same with every fee on.
+const PICKS_WITH_FEES: usize = 45;
+
 const TX_INSTRUCTIONS: i64 = 400_000_000;
 const TX_MEMORY: i64 = 41_943_040;
 const TX_FOOTPRINT: u32 = 400;
@@ -44,9 +47,33 @@ fn deploy(e: &Env, name: &str, args: Vec<Val>) -> Option<Address> {
     Some(e.register(code.as_slice(), args))
 }
 
+/// `COST_PICKS` measures another number.
+fn picks(default: usize) -> usize {
+    std::env::var("COST_PICKS").map_or(default, |v| v.parse().unwrap())
+}
+
 #[test]
 fn a_full_settlement_fits_a_mainnet_transaction() {
-    let picks = std::env::var("COST_PICKS").map_or(PICKS, |v| v.parse().unwrap());
+    settle_cost(picks(PICKS), FeeRates::default());
+}
+
+/// Every fee taken in the same settlement: four mints and their events more.
+#[test]
+fn a_full_settlement_with_fees_fits_a_mainnet_transaction() {
+    settle_cost(
+        picks(PICKS_WITH_FEES),
+        FeeRates {
+            management: 100,
+            performance: 1_000,
+            entry: 10,
+            exit: 10,
+            haircut: 0,
+        },
+    );
+}
+
+fn settle_cost(picks: usize, rates: FeeRates) {
+    let with_fees = rates != FeeRates::default();
     let e = Env::new_with_config(EnvTestConfig {
         capture_snapshot_at_drop: false,
     });
@@ -72,7 +99,7 @@ fn a_full_settlement_fits_a_mainnet_transaction() {
             owner.into_val(&e),
             owner.into_val(&e),
             owner.into_val(&e),
-            FeeRates::default().into_val(&e),
+            rates.into_val(&e),
         ],
     ) else {
         std::println!("no Wasm: run `stellar contract build` first");
@@ -145,6 +172,12 @@ fn a_full_settlement_fits_a_mainnet_transaction() {
         &crate::oid(&partner.env),
     );
     vault.request_deposit(&(1_000 * USDC), &whale, &whale);
+    if with_fees {
+        // a day and a small gain: management and performance are due
+        e.ledger().set_timestamp(101 * DAY);
+        mint.mint(&vault_id, &(900 * USDC));
+    }
+    let supply = vault.balance(&owner);
     let v = vault.live_valuation();
     vault.propose_valuation(&v);
     // partial picks: the request stays, and a claim is written beside it
@@ -153,6 +186,7 @@ fn a_full_settlement_fits_a_mainnet_transaction() {
     vault.settle(&v, &SettleMode::Both, &list);
 
     let r = e.cost_estimate().resources();
+    assert_eq!(vault.balance(&owner) > supply, with_fees);
     let footprint = r.disk_read_entries + r.memory_read_entries;
     std::println!("{picks} picks: {r:?}");
     assert!(r.instructions < TX_INSTRUCTIONS);
