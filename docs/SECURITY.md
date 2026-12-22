@@ -61,8 +61,8 @@ The vault's interface and rules are in [ASYNC_VAULT.md](ASYNC_VAULT.md).
   mispriced: with no share out, the only valuation accepted is 0 (`a_donation_before_the_first_deposit_is_ignored`).
 - Requests are priced at settlement, the same for everyone in it. Depositors and leavers carry the price risk until then.
 - Fees exist and are 0 at deployment, each with a cap in the code. The exit rate can only decrease after deployment.
-- Settlement of deposits does not test for a written-off vault: the settler chooses the side, and the owner has to propose
-  such a valuation. A synchronous deposit is refused below 1% of par.
+- Below 1% of par no deposit is settled or taken: it would buy the recovery for almost nothing. Redemptions still settle.
+- Requests are at least 1 USDC and 1 agUSD, and only in one's own name or with the controller's approval.
 - Not built: deposit picks, a claim path that works while paused, a timelock on the owner's settings.
 
 The passes below are a log. Those before the twentieth describe the vault as it was then (deposits at once, redeem
@@ -637,11 +637,13 @@ its tests only: it needs an independent review.
 - **Settlement checks.** `a_settlement_cannot_erase_a_synchronous_deposit`, `a_whale_does_not_block_small_redemptions`,
   `a_real_loss_beyond_the_guardrails_settles_through_the_owner`,
   `an_account_without_a_trustline_does_not_block_a_settlement`, `partial_picks_are_each_paid_at_their_own_price`,
-  `a_stale_proposal_is_not_settled` (`contracts/vault/src/test.rs`).
+  `a_stale_proposal_is_not_settled`, `a_written_off_vault_settles_no_deposit`, `a_written_off_vault_still_closes`,
+  `only_the_controller_or_its_operator_makes_a_request` (`contracts/vault/src/test.rs`).
 - **Property tests.** Random sequences of twenty operations with random fee rates, invariants 1 to 5 and 7 checked after
   each step, and two exits for everyone: through requests and through a closing. The system fuzzer now models a
   settlement exactly (shares minted, USDC reserved, credits).
-- **Resource limits.** Measured on Wasm: 50 picks fit in a mainnet transaction, events first (`cost.rs`).
+- **Resource limits.** Measured on Wasm: 45 picks fit in a mainnet transaction whatever the fees; the ceiling is 55 without
+  fees and 50 with all of them, set by the events (`cost.rs`).
 
 Known and accepted:
 
@@ -650,9 +652,10 @@ Known and accepted:
   The holders keep the donation. Mitigation: seed the vault, and let it grow before relying on the guardrails alone.
 - **A frozen request waits for the settler.** While a proposal is pending its requests cannot be cancelled. If both keys
   stop, the owner names itself settler and settles.
-- **Opening a request for someone else.** Anyone may open a small request for a controller that has none; once frozen it
-  blocks that side for that controller until the settlement. It costs the sender what it gives, and the controller can
-  use another address (`request_redeem(shares, other, owner)`).
+- **Dust.** Redemptions under 1 agUSD are refused, so holding back an exit costs 1 agUSD of locked value per place in the
+  list (`dust_redemptions_are_refused`). With 45 picks a settlement, 1,000 such requests ahead of an honest one still take
+  about 23 settlements if the settler follows the order strictly. The settler may skip them; the owner can raise the
+  minimum. A position under it leaves through the pool or a transfer.
 - **A deposit settled at the end of a rise** is priced at the published NAV while the live valuation still shows the
   smoothed price; the gap is inside `max_nav_gap_bps`.
 - **Pause stops claims.** A leaked guardian key can delay claims until the owner unpauses.

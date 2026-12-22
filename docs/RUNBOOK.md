@@ -170,8 +170,9 @@ It must still be within `max_nav_gap_bps` of `view $VAULT live_valuation` (`NavG
 **Impaired state.** If `total_assets × 100 < total_supply` (share price below 1% of par, `IMPAIRED_PRICE_DEN`):
 
 - `sync_deposit` reverts with `NoAssets` (3006), when synchronous deposits are on at all;
-- requests and settlements still work, at that price. The settler should leave the deposit side out: new shares at almost
-  nothing would take any recovery. Deposits left out can be cancelled.
+- `settle` refuses the deposit side (`Deposit` and `Both`, 3006): new shares at almost nothing would take any recovery.
+  Settle with `Redeem` or `None`; the depositors can then cancel;
+- redemptions still settle, at that price.
 
 Owner actions: close deposits (`set_max_cap --assets 0`) and keep the vault paused while the recovery is assessed. If value
 is recovered, force the recovered price (a forced rise is released over `unlock_secs` like a push; a fall applies at once)
@@ -606,14 +607,14 @@ by the holders still there.
 | 3002 | InsufficientLiquidity | not enough liquid USDC: `settle` of redemptions, `sync_redeem`, `close`, `release` |
 | 3003 | RedemptionsPending | `release` of USDC the redemption requests need |
 | 3004 | RequestNotFound | cancelling without a request |
-| 3006 | NoAssets | `sync_deposit` while the share price is below 1% of par |
+| 3006 | NoAssets | `sync_deposit`, or `settle` of the deposit side, while the share price is below 1% of par |
 | 3007 | RenounceDisabled | `renounce_ownership` |
 | 3009 | VaultNotPaused | `set_engine` replacing a wired engine while unpaused |
 | 3013 | NotGuardian | `guardian_pause` from an address that is not the guardian |
 | 3020 | OnlyOneRequest | the controller's request is frozen, or of the other kind (cherry-pick on or off) |
 | 3021 | RequestNotCancelable | the request is claimable, or frozen under a pending proposal |
 | 3022 | ExceedsClaimable | claiming more than `max_*` |
-| 3023 | NotOperator | claiming to another receiver, or adding to a request, without being the controller or its operator |
+| 3023 | NotOperator | a request in someone else's name, or a claim to another receiver, without being the controller or its operator |
 | 3024 | MaxCapReached | settled assets + waiting deposits above `max_cap` (0: deposits closed) |
 | 3025 | BelowMinDeposit | the whole request, or the synchronous deposit, is under `min_deposit` |
 | 3026 | ValuationFresh | proposing before `total_assets_expiration`: `expire_total_assets --caller <settler or owner>` first |
@@ -634,6 +635,7 @@ by the holders still there.
 | 3041 | VaultNotClosing | `close` without `initiate_closing` |
 | 3042 | VaultClosed | proposing on a closed vault |
 | 3043 | NotSettler | `expire_total_assets` by neither the settler nor the owner |
+| 3045 | BelowMinRedeem | the whole redemption request is under `min_redeem` (1 agUSD) |
 | 3044 | PreviewDisabled | `preview_deposit`, `preview_mint`, `preview_redeem`, `preview_withdraw` |
 
 Codes 3005, 3008, 3010 to 3012 and 3014 to 3016 belonged to the redeem queue and are only raised by older vaults.

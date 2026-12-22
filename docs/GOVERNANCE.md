@@ -64,7 +64,8 @@ applies to the owner too: `force_price` first when the oracle does not show the 
 | `set_guardrails`, `set_guardrails_active` | +100% / −50% a year, active | basis points a year since the last settlement |
 | `set_max_nav_gap_bps` | 50 | 10000 = no cross-check |
 | `set_redeem_cherry_pick` | on | |
-| `set_max_cap`, `set_min_deposit` | none | cap 0 closes deposits, exits stay open |
+| `set_max_cap` | none | 0 closes deposits, exits stay open |
+| `set_min_deposit`, `set_min_redeem` | 1 USDC, 1 agUSD | not negative; a high `min_redeem` keeps small holders out of redemptions |
 | `set_fee_rates` | every rate 0 | management 5% a year, performance 30%, entry 2%, exit 2%, haircut 2% |
 
 **The exit rate can only decrease after deployment.** It is set by the constructor (`FEE_EXIT_BPS` in

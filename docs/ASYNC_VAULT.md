@@ -88,15 +88,21 @@ These bind over anything looser elsewhere in this document.
   rounded against the claimer; the whole claim is paid whole.
 - **One rule for frozen requests.** Both sides, standby or not: a request is frozen while a proposal is pending and its
   epoch is not the open one. It can then be neither cancelled nor increased. A proposal settled without it lets it go.
-- **Increasing a request** dates it again and sends it to the back of the list: added shares never gain a place. Only
-  the controller, or an owner that is its operator, may increase an open request (`NotOperator`); otherwise one stroop
-  from anyone would cost it its place. Anyone may open a request for a controller that has none.
+- **Increasing a request** dates it again and sends it to the back of the list: added shares never gain a place.
+- **Requests only in one's own name.** Every request, new or increased, on both sides, needs `owner == controller` or an
+  `owner` the controller approved as operator (`NotOperator`). This is stricter than the reference, which accepts any
+  controller: a controller has one request per side, so with one stroop anyone could take that place until the next
+  settlement, or have its claim paid at a moment it did not choose.
+- **Minimums.** `min_deposit` (1 USDC) and `min_redeem` (1 agUSD) apply to the request as stored, after the addition. Each
+  settled request costs a claim and each redemption a pick: without them, dust from throwaway accounts would hold back
+  the honest exits behind it. A smaller position leaves through the Soroswap pool or a transfer. What a partial pick
+  leaves may be smaller and is still paid. A closed vault has no minimum.
 - **Switching cherry-pick** keeps the requests already made in their kind. A controller with a request of the other
   kind cancels it or waits for its settlement (`OnlyOneRequest`).
 - **Pick order** is the host's address order: accounts before contracts, then the raw 32 bytes. It is not the order of
   the text form, where `C...` sorts before `G...`.
-- **Size of a settlement.** 50 picks fit in a mainnet transaction with every fee at 0; the ceiling is 55, set by the
-  16,384 bytes of events (`tests/integration/src/cost.rs`). Deposits and requests settled with their epoch cost the
+- **Size of a settlement.** At most 55 picks fit in a mainnet transaction with every fee at 0, and 50 with every fee on:
+  the 16,384 bytes of events bind first (`tests/integration/src/cost.rs`). 45 is safe in both cases. Deposits and requests settled with their epoch cost the
   same whatever their number.
 - **Guardrails** are in basis points a year, on 365 days. They do not apply while no share exists.
 - **Fees.** The constructor takes the five first rates. **The exit rate can only decrease after deployment: deployed at
@@ -105,7 +111,9 @@ These bind over anything looser elsewhere in this document.
   back, and the owner settles first to keep what the old one earned. Management and performance fees round down; entry,
   exit and haircut round up.
 - **Lifespan** is at most 15 days.
-- **A written-off vault** (share price below 1% of par) takes no synchronous deposit.
+- **A written-off vault** (share price below 1% of par) takes no synchronous deposit and settles no deposit request
+  (`NoAssets`): shares at almost nothing would take any recovery from the holders. The proposal is settled without that
+  side and the depositors cancel. `close` leaves them out by itself, and they cancel afterwards.
 - **Closing** also refuses new deposit requests and any release to the engine. Once closed, `total_assets()` is the
   USDC left for the holders, so what comes home late reaches them. Redeeming for someone else then needs its operator
   approval or its allowance: it is not a claim.
@@ -163,7 +171,7 @@ Synchronous paths:
 
 Owner (multisig): `set_valuation_manager`, `set_settler`, `set_sync_mode`, `set_total_assets_lifespan`,
 `set_async_only` (irreversible), `set_guardrails(upper_rate, lower_rate)`, `set_guardrails_active`,
-`set_fee_rates`, `set_fee_receiver`, `set_max_cap`, `set_min_deposit`, `set_max_nav_gap_bps`, `initiate_closing`,
+`set_fee_rates`, `set_fee_receiver`, `set_max_cap`, `set_min_deposit`, `set_min_redeem`, `set_max_nav_gap_bps`, `initiate_closing`,
 `set_engine`, `set_guardian`, `set_redeem_cherry_pick`, pause/unpause. Guardian: pause only. `set_max_cap(0)` closes
 deposits and leaves exits open.
 
@@ -180,7 +188,7 @@ lifespan for sync operations and the oracle's own `max_age` for the live valuati
 
 Launch settings: `SyncMode::None` (async only, reversible), lifespan 0 while the mode is `None` (a fresh valuation would
 only block the next proposal), redeem cherry-pick on, guardrails active (+100%/yr, −50%/yr), every fee 0,
-`max_nav_gap_bps` 50. The guardrails are annualised over the time since the last settlement, so they tighten when
+`max_nav_gap_bps` 50, `min_deposit` 1 USDC, `min_redeem` 1 agUSD. The guardrails are annualised over the time since the last settlement, so they tighten when
 settlements are close: a weekly NAV step of +0.19% (10%/yr) settled one day after the previous settlement reads as
 +70%/yr, and 10 bps of swap cost over one day as −37%/yr. +30%/−10% would have blocked normal operation.
 

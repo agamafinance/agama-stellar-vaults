@@ -231,6 +231,9 @@ is redeem_cherry_pick true
 is guardrails_active true
 is guardrails '{"upper_rate": 10000, "lower_rate": -5000}'
 is max_nav_gap_bps 50
+# 1 USDC and 1 agUSD (7 decimals)
+is min_deposit '"10000000"'
+is min_redeem '"10000000"'
 step "view $ENGINE adapter_info --adapter $PARTNER" \
   invoke "$ENGINE" register_adapter --adapter "$PARTNER" --originator PARTNER --jurisdiction LU --cap_bps 10000
 step "" invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
