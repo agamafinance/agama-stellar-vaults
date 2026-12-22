@@ -46,7 +46,7 @@ class Base(unittest.TestCase):
 class Catalog(Base):
     def test_every_code_in_the_scripts_is_in_the_catalogue(self):
         used = set()
-        for name in ("keeper.py", "partner_cycle.py", "cctp_relay.py", "../deploy/fly/run.sh",
+        for name in ("keeper.py", "epochs.py", "partner_cycle.py", "cctp_relay.py", "../deploy/fly/run.sh",
                      "../deploy/fly/watch.sh"):
             src = open(os.path.join(SCRIPTS, name)).read()
             used |= set(re.findall(r'self\.alert\("([a-z_.]+)"', src))
@@ -56,7 +56,7 @@ class Catalog(Base):
         self.assertEqual(used - set(alert.CATALOG), set())
 
     def test_every_alert_line_in_the_scripts_has_a_code(self):
-        for name in ("keeper.py", "partner_cycle.py", "cctp_relay.py"):
+        for name in ("keeper.py", "epochs.py", "partner_cycle.py", "cctp_relay.py"):
             for i, line in enumerate(open(os.path.join(SCRIPTS, name)), 1):
                 if re.search(r'log\("ALERT"', line) and "[" not in line:
                     self.fail(f"{name}:{i} ALERT without a code: {line.strip()}")
@@ -190,7 +190,7 @@ class Summary(Base):
         p = os.path.join(self.dir, "status.json")
         import json
         st = dict(total=1000.0, liquid=10.0, supply=990.0, price=1.0123, price_age=600, safe_shares=5.0,
-                  adapter_units=5.0, in_flight=0.0, queue_shares=0.0, reporter_xlm=900.0, time=NOW - 60)
+                  adapter_units=5.0, in_flight=0.0, queue_shares=20.0, pending_deposits=5.0, reporter_xlm=900.0, time=NOW - 60)
         st.update(kw)
         with open(p, "w") as f:
             json.dump(st, f)
@@ -202,7 +202,7 @@ class Summary(Base):
         self.assertTrue(text.startswith("✅ Rapport quotidien · Agama test\nAucun problème en cours."))
         self.assertIn("Valeur du vault : 1 000.00 USDC (dont 10.00 en caisse)", text)
         self.assertIn("concordent", text)
-        self.assertIn("File de rachat : vide", text)
+        self.assertIn("Demandes en attente : 5.00 USDC de dépôts, 20.00 agUSD de rachats", text)
         self.assertTrue(self.posts[0][1])
 
     def test_once_a_day(self):

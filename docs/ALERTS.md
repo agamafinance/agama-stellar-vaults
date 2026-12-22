@@ -8,8 +8,8 @@ comment les lire. Le code est dans [`scripts/alert.py`](../scripts/alert.py) et 
 
 | Machine | Fly app | Rôle | Préfixe des messages |
 | --- | --- | --- | --- |
-| Keeper | `agama-keeper-testnet` | publie le prix, traite la file, envoie et rapatrie l'argent (toutes les 15 min) | `Agama testnet · keeper` |
-| Watchdog | `agama-guardian-testnet` | surveille et gèle si besoin ; n'a que la clé du guardian (toutes les 5 min) | `Agama testnet · watchdog` |
+| Keeper | `agama-keeper-testnet` | publie le prix, propose les valorisations, remet les agUSD et les USDC réglés, envoie et rapatrie l'argent (toutes les 15 min) | `Agama testnet · keeper` |
+| Watchdog | `agama-guardian-testnet` | surveille et gèle si besoin (clé du guardian), vérifie et règle les valorisations (clé du settler) (toutes les 5 min) | `Agama testnet · watchdog` |
 
 Les deux machines regardent en partie les mêmes choses (concordance du Safe, prix). C'est voulu : si le keeper
 est compromis ou arrêté, le watchdog voit encore le problème et peut geler.
@@ -52,7 +52,7 @@ Valeur du vault : 1 503.21 USDC (dont 2.10 en caisse)
 Prix de l'agUSD : 1.000412 USDC
 Prix de la part du fonds : 1.0123000, publié il y a 12 min
 Safe 786.493487 parts, adaptateur 786.493487 unités : concordent
-File de rachat : vide
+Demandes en attente : 200.00 USDC de dépôts, 0.00 agUSD de rachats
 XLM du reporter : 9 812.40
 ```
 
@@ -132,6 +132,26 @@ Le Safe n'autorise le bot qu'à un montant par jour et par sens (Zodiac Roles : 
 partenaire attend que le plafond se recharge : c'est l'alerte 🟠 `partner.allowance`. Les achats n'empêchent jamais
 une sortie.
 
+## Les valorisations : proposer, vérifier, régler
+
+Les dépôts et les rachats sont des demandes, servies quand une valorisation est réglée
+([ASYNC_VAULT.md](ASYNC_VAULT.md)). Le keeper propose un chiffre, le watchdog le recalcule de son côté avec la NAV
+publiée par le partenaire, et ne règle que si les deux concordent à 10 bps près (`TOLERANCE_BPS`).
+
+| Ce qui se passe | Alerte |
+| --- | --- |
+| Le watchdog trouve un autre chiffre | 🔴 `valuation.mismatch` |
+| Le vault refuse la proposition : trop loin de sa propre valeur (`max_nav_gap_bps`) | 🔴 `valuation.gap` |
+| Le vault la refuse pour une autre raison (garde-fous, pause) | 🔴 `valuation.refused` |
+| Proposée depuis plus d'1 h et toujours pas réglée (`SETTLE_DELAY`) | 🔴 `valuation.pending` |
+| Le watchdog n'a pas pu vérifier, ou sa transaction est refusée | 🟠 `settle.failed` |
+| Une valorisation est due mais le keeper la retient depuis plus d'1 h | 🟠 `valuation.held` |
+| Un rachat attend des USDC depuis plus de 3 jours (8 sur le mainnet, `REDEEM_WAIT_DAYS`) | 🟠 `redeem.waiting` |
+| Un versement à un déposant échoue deux tours de suite | 🟠 `claim.failed` |
+
+`valuation.mismatch` et `settle.failed` viennent du watchdog, les autres du keeper. Un rachat payé en partie n'est pas
+une alerte : le reste est payé aux règlements suivants, les plus anciens d'abord.
+
 ## Les RPC Ethereum
 
 Le keeper et le watchdog lisent la NAV du fonds et le Safe sur Ethereum par plusieurs RPC à la fois (6 en
@@ -142,7 +162,7 @@ n'acceptent une lecture que si au moins 3 répondent la même chose. À chaque t
   panne au bout de 6 h, 🟠 `rpc.down` ;
 - deux RPC ou plus en panne en même temps : 🟠 `rpc.down` tout de suite ;
 - plus que le minimum (3) ou moins : 🔴 `rpc.low`. Un de plus qui tombe et la NAV n'est plus lue : plus de prix
-  relayé, plus de rachats payés.
+  relayé, plus de valorisation proposée ni réglée.
 
 Le message liste les RPC en panne et depuis combien de temps ; « Résolu » part quand ils répondent de nouveau.
 
@@ -175,7 +195,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `cctp.failed` | À surveiller | Un transfert CCTP n'a pas pu être finalisé | Le relais réessaie à chaque tour ; si ça dure, vérifier l'ETH du relayer et l'attestation Circle. |
 | `transit.stuck` | À surveiller | Des USDC sont en transit depuis trop longtemps | Regarder le cycle partenaire (ordre en attente ? fenêtre fermée ?). |
 | `adapter.unbooked` | À surveiller | Des USDC reçus ne sont pas enregistrés | L'operator enregistre la réception (runbook). |
-| `partner.queue_short` | URGENT | La file attend des USDC et il n'y a rien à racheter | Vérifier où est l'argent (en transit ? perte ?) avant toute autre action. |
+| `partner.queue_short` | URGENT | Des rachats attendent des USDC et il n'y a rien à racheter | Vérifier où est l'argent (en transit ? perte ?) avant toute autre action. |
 | `nav.above` | URGENT | Le prix sur Stellar est au-dessus de la NAV du fonds | Vérifier la NAV sur Ethereum et le dernier prix publié (clé du reporter volée ?). |
 | `nav.below` | À surveiller | Le prix sur Stellar est sous la NAV depuis longtemps | Vérifier que le keeper tourne et que ses RPC répondent. |
 | `nav.jump` | À surveiller | La NAV du fonds a fait un saut | Vérifier la NAV chez le partenaire (un RPC qui répond faux ?). |
@@ -202,8 +222,14 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `xlm.low` | À surveiller | Le compte reporter manque de XLM | Envoyer des XLM au compte reporter. |
 | `ttl.failed` | À surveiller | La prolongation d'un contrat a échoué | Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend). |
 | `loss.budget` | À surveiller | Le budget de pertes est presque épuisé | Vérifier les derniers achats et ventes (prix, slippage). |
-| `queue.stalled` | À surveiller | Des rachats attendent depuis longtemps | Vérifier que le rachat chez le partenaire est parti (cycle partenaire). |
-| `queue.held` | À surveiller | Des rachats payables sont retenus | Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur). |
+| `valuation.pending` | URGENT | Une valorisation proposée n'est pas réglée | Lire les alertes du watchdog (règlement refusé, écart de valorisation) et vérifier qu'il tourne ; sinon le multisig règle lui-même (docs/RUNBOOK.md, section 7). |
+| `valuation.mismatch` | URGENT | La valorisation proposée ne correspond pas à celle du watchdog | Comparer les deux chiffres du détail avec la NAV sur Ethereum. Si la proposition est fausse, changer la clé du keeper ; si elle est juste, le multisig règle (docs/RUNBOOK.md, section 7). |
+| `valuation.gap` | URGENT | Valorisation refusée : trop loin de la valeur calculée par le vault | Vérifier la NAV sur Ethereum et le prix sur Stellar. Une forte hausse se résorbe en 7 jours (lissage de l'oracle) ; si la NAV est juste, le multisig peut relever la borne avec set_max_nav_gap_bps. |
+| `valuation.refused` | URGENT | Valorisation refusée par le vault | Lire le code d'erreur du détail. Si la variation est réelle (perte de crédit), le multisig propose avec owner_propose_valuation. |
+| `valuation.held` | À surveiller | Une valorisation est due mais retenue | Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur, valorisation encore valide que le watchdog doit expirer). |
+| `settle.failed` | À surveiller | Le règlement d'une valorisation n'a pas eu lieu | Rien si c'est ponctuel ; sinon lire la raison dans le détail : RPC de WATCH_RPCS, secret SETTLER_KEY, XLM du compte settler. |
+| `redeem.waiting` | À surveiller | Des rachats attendent des USDC depuis plusieurs jours | Vérifier que le rachat chez le partenaire est parti (cycle partenaire, plafond du jour, fenêtre du partenaire). |
+| `claim.failed` | À surveiller | Des versements aux déposants échouent | Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même plus tard. |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |
 | `partner.allowance` | À surveiller | Plafond journalier du Safe atteint | Rien, sauf si des rachats attendent. |
 | `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |
