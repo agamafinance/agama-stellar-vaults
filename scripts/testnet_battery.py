@@ -7,14 +7,20 @@ Reads deployments/testnet.json: vault, allocation engine, oracle (FSHARE feed)
 and the partner private-credit adapter, deployed by scripts/deploy-testnet.sh
 without a CCTP bridge (dispatch hands USDC to the operator) and with
 RESERVE_BPS=1000. Needs the stellar-cli keys used there: `agama` (owner),
-`agv-curator`, `agv-operator`, `agv-reporter`, and `agv-issuer` (issuer of the
-test USDC, admin of its SAC). Test users are generated and funded with
+`agv-curator`, `agv-operator`, `agv-reporter`, `agv-keeper` (the vault's valuation
+manager), `agv-settler` (its settler) and `agv-issuer` (issuer of the test USDC,
+admin of its SAC). No keeper or watchdog may run against this deployment meanwhile. Test users are generated and funded with
 friendbot.
 
 The fund share price pushed to the oracle is read live from the partner's Sepolia
 staging Master Vault (`convertToAssets(1e6)`), the value the production
 reporter will relay. The operator's side of the partner cycle (bridging,
 subscribing, redeeming on Ethereum) is stood in by test USDC.
+
+Deposits and exits are requests served at settlements (docs/ASYNC_VAULT.md), which
+the battery proposes and settles itself. Settlements here are minutes apart, and the
+guardrails are annual rates: past the first one the owner proposes
+(`owner_propose_valuation`), which skips them and not the cross-check.
 
 The FSHARE feed releases price rises over `unlock_secs` (deploy default 7
 days, env FSHARE_UNLOCK_SECS to check another value): the yield phase checks
@@ -36,6 +42,8 @@ import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+import epochs
 
 NET = "testnet"
 USDC = 10_000_000  # 7 dp
@@ -194,13 +202,48 @@ def usdc_balance(a):
     return num(view(D["usdc"], "balance", "--id", a))
 
 
+def as_user(fn, u, *args):
+    """`fn` on the vault for `u`'s own request: controller and owner are the user."""
+    who = addr(u)
+    return invoke(u, VAULT, fn, *args, "--controller", who, "--owner", who)
+
+
+def claim(u, side, by=None, to=None):
+    """Claims all `u` can, `by` another account when given, paid `to` the controller unless told otherwise."""
+    who = addr(u)
+    n = num(view(VAULT, f"claimable_{side}_request", "--controller", who))
+    fn, amount, holder = ("deposit", "--assets", "--from") if side == "deposit" else ("redeem", "--shares", "--owner")
+    return invoke(by or u, VAULT, fn, amount, n, "--receiver", to or who, holder, who, "--operator", addr(by or u))
+
+
+def live():
+    return num(view(VAULT, "live_valuation"))
+
+
+def propose(source="agama", fn="owner_propose_valuation"):
+    """Proposes the live valuation; returns it."""
+    total = live()
+    invoke(source, VAULT, fn, "--total_assets", total)
+    check(num(view(VAULT, "proposed_valuation")) == total, f"valuation proposed: {total / USDC:,.4f} USDC")
+    return total
+
+
+def settle_args(total, mode, picks=()):
+    return ("--total_assets", total, "--mode", json.dumps(mode),
+            "--redeem_picks", json.dumps([[who, str(n)] for who, n in picks]))
+
+
+def settle(total, mode, picks=()):
+    invoke("agv-settler", VAULT, "settle", *settle_args(total, mode, picks))
+    check(view(VAULT, "proposed_valuation") is None, f"settled ({mode}, {len(picks)} redemptions)")
+
+
 def invariants(users, tag):
+    everyone = [addr(u) for u in [*users, "agama"]]
     liquid = num(view(VAULT, "liquid_assets"))
     deployed = num(view(ENGINE, "total_value"))
-    total = num(view(VAULT, "total_assets"))
-    held = num(view(VAULT, "held_surplus"))
-    check(total == max(liquid + deployed - held, 0),
-          f"[{tag}] total_assets {total} = liquid {liquid} + deployed {deployed} - queue surplus held {held}")
+    total = live()
+    check(total == liquid + deployed, f"[{tag}] live valuation {total} = liquid {liquid} + deployed {deployed}")
     # one adapter: the engine's value is the partner's, and the partner's is its three buckets
     tv = num(view(PARTNER, "total_value"))
     check(deployed == tv, f"[{tag}] engine value {deployed} = private-credit adapter value {tv}")
@@ -210,17 +253,22 @@ def invariants(users, tag):
     uv = units_value(units, tk_unlocked_now()) if units else 0
     check(tv == idle + transit + uv,
           f"[{tag}] the partner value = idle {idle} + in transit {transit} + {units} units x unlocked price ({uv})")
-    reserved = num(view(VAULT, "reserved_assets"))
-    claim_sum = sum(num(view(VAULT, "claimable", "--owner", addr(u))) for u in users)
-    check(reserved == claim_sum, f"[{tag}] reserved {reserved} = sum of claimable {claim_sum}")
-    pending = num(view(VAULT, "pending_shares"))
-    custody = num(view(VAULT, "balance", "--account", VAULT))
-    check(pending == custody, f"[{tag}] pending shares {pending} = vault custody {custody}")
+
+    def total_of(fn, arg):
+        with ThreadPoolExecutor(6) as ex:
+            return sum(ex.map(lambda a: num(view(VAULT, fn, arg, a)), everyone))
+    # USDC: free, pending deposits, and what settled redemptions can still withdraw (rounded down per holder)
+    pending, owed = total_of("pending_deposit_request", "--controller"), total_of("max_withdraw", "--owner")
     vault_usdc = usdc_balance(VAULT)
-    check(vault_usdc == liquid + reserved, f"[{tag}] vault USDC {vault_usdc} = liquid + reserved")
+    check(0 <= vault_usdc - liquid - pending - owed <= len(everyone) * 100,
+          f"[{tag}] vault USDC {vault_usdc} = liquid + pending deposits {pending} + settled redemptions {owed}")
+    # shares: pending redemptions and unclaimed deposits are in the vault's custody
+    custody = num(view(VAULT, "balance", "--account", VAULT))
+    waiting, minted = total_of("pending_redeem_request", "--controller"), total_of("max_mint", "--receiver")
+    check(0 <= custody - waiting - minted <= len(everyone) * 100,
+          f"[{tag}] vault custody {custody} = pending redemptions {waiting} + unclaimed shares {minted}")
     supply = num(view(VAULT, "total_supply"))
-    holders = sum(num(view(VAULT, "balance", "--account", addr(u))) for u in users) + custody \
-        + num(view(VAULT, "balance", "--account", addr("agama")))
+    holders = total_of("balance", "--account") + custody
     check(supply == holders, f"[{tag}] supply {supply} = sum of balances {holders}")
 
 
@@ -334,21 +382,51 @@ def battery(a):
     check(fails("agv-curator", ORACLE, "set_price", "--reporter", curator, "--asset", FSHARE,
                 "--price", tk_price, "--timestamp", now + 4), "non-reporter cannot push a price")
 
-    log("== phase 2: seed deposit and user deposits")
-    invoke("agama", VAULT, "deposit", "--assets", USDC, "--receiver", owner, "--from", owner,
-           "--operator", owner)
+    log("== phase 2: deposit requests, first settlement")
+    check(view(VAULT, "proposed_valuation") is None, "no valuation is proposed")
+    check(view(VAULT, "is_sync_deposit_allowed") is False and view(VAULT, "is_sync_redeem_allowed") is False,
+          "synchronous deposits and exits are closed at launch")
+    check(fails(users[0], VAULT, "sync_deposit", "--assets", USDC, "--receiver", addr(users[0]),
+                "--from", addr(users[0])), "sync_deposit refused")
+    check(fails(users[0], VAULT, "preview_deposit", "--assets", USDC), "preview_deposit reverts: no price yet")
+    as_user("request_deposit", "agama", "--assets", USDC)
     deposits = {}
     for u in users:
-        amt = rng.randint(20, usdc_balance(addr(u)) // USDC) * USDC
-        before = num(view(VAULT, "preview_deposit", "--assets", amt))
-        got = num(invoke(u, VAULT, "deposit", "--assets", amt, "--receiver", addr(u),
-                         "--from", addr(u), "--operator", addr(u)))
-        deposits[u] = amt
-        check(got == before, f"{u} deposit {amt / USDC:.0f} USDC -> {got} agUSD = preview")
-    total0 = num(view(VAULT, "total_assets"))
-    check(total0 == sum(deposits.values()) + USDC, "total assets = deposits + seed")
-    check(fails(users[0], VAULT, "deposit", "--assets", 10**15, "--receiver", addr(users[0]),
-                "--from", addr(users[0]), "--operator", addr(users[0])), "deposit above balance fails")
+        deposits[u] = rng.randint(20, usdc_balance(addr(u)) // USDC) * USDC
+        as_user("request_deposit", u, "--assets", deposits[u])
+    first, last = (int(x) for x in view(VAULT, "deposit_request_bounds"))
+    listed = [view(VAULT, "deposit_request_at", "--seq", i) for i in range(first, last)]
+    check([e["controller"] for e in listed if e] == [owner, *(addr(u) for u in users)],
+          f"the vault lists the {len(users) + 1} requests in order")
+    check(fails(users[0], VAULT, "request_deposit", "--assets", 10**15, "--controller", addr(users[0]),
+                "--owner", addr(users[0])), "request above the balance fails")
+    u = users[0]
+    check(fails("agv-curator", VAULT, "cancel_request_deposit", "--controller", addr(u)), "only its controller cancels")
+    b0 = usdc_balance(addr(u))
+    invoke(u, VAULT, "cancel_request_deposit", "--controller", addr(u))
+    check(usdc_balance(addr(u)) == b0 + deposits[u], f"{u} cancelled and has the USDC back")
+    as_user("request_deposit", u, "--assets", deposits[u])
+    check(live() == 0, "pending deposits are not in the valuation")
+    check(fails("agv-curator", VAULT, "propose_valuation", "--total_assets", 0), "only the valuation manager proposes")
+    check(fails("agv-keeper", VAULT, "propose_valuation", "--total_assets", 1000 * USDC),
+          "a valuation the vault does not see is refused")
+    total = propose("agv-keeper", "propose_valuation")
+    check(fails(u, VAULT, "cancel_request_deposit", "--controller", addr(u)), "a frozen deposit cannot be cancelled")
+    check(fails("agv-keeper", VAULT, "settle", *settle_args(total, "Deposit")), "the valuation manager cannot settle")
+    check(fails("agv-settler", VAULT, "settle", *settle_args(total + 1, "Deposit")), "another number is refused")
+    settle(total, "Deposit")
+    total0 = live()
+    check(total0 == sum(deposits.values()) + USDC, "valuation = settled deposits + seed")
+    check(fails("agv-curator", VAULT, "deposit", "--assets", deposits[u], "--receiver", curator, "--from", addr(u),
+                "--operator", curator), "nobody else claims to another address")
+    claim(u, "deposit", by="agv-curator")
+    check(num(view(VAULT, "balance", "--account", addr(u))) > 0, f"anyone can claim for {u}, to {u}")
+    for x in ["agama", *users[1:]]:
+        claim(x, "deposit")
+    check(all(num(view(VAULT, "claimable_deposit_request", "--controller", addr(x))) == 0 for x in users),
+          "every deposit claimed")
+    check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u), "--operator", addr(u)),
+          "a second claim has nothing to pay")
     invariants(users, "deposits")
 
     log("== phase 3: allocation (cap, reserve floor)")
@@ -428,17 +506,18 @@ def battery(a):
     check(fails("agv-operator", PARTNER, "write_off_transit", "--amount", lost), "only the owner writes off")
     check(fails("agama", PARTNER, "write_off_transit", "--amount", lost + 1, code=6002),
           "write-off above in-transit refused")
-    ta0 = num(view(VAULT, "total_assets"))
+    ta0 = live()
     invoke("agama", PARTNER, "write_off_transit", "--amount", lost)
     check(num(view(PARTNER, "in_transit")) == 0, "written-off USDC leaves in-transit")
-    check(num(view(VAULT, "total_assets")) == ta0 - lost, f"total assets down exactly {lost / USDC:.0f} USDC")
+    check(live() == ta0 - lost, f"live valuation down exactly {lost / USDC:.0f} USDC")
     invoke("agama", VAULT, "unpause", "--caller", owner)
     check(view(VAULT, "paused") is False, "vault unpaused")
     invariants(users, "written off")
 
     log("== phase 6: yield")
+    settle(propose(), "None")  # the write-off reaches the settled price
     before = num(view(VAULT, "convert_to_assets", "--shares", USDC))
-    ta_before = num(view(VAULT, "total_assets"))
+    ta_before = live()
     units_held = num(view(PARTNER, "units"))
     now = int(time.time()) - 5
     stepped = tk_price * 1003 // 1000
@@ -449,9 +528,9 @@ def battery(a):
     if UNLOCK_SECS > 0:
         unlocked = tk_unlocked_now()
         check(tk_price <= unlocked < stepped, f"unlocked price {unlocked} still between {tk_price} and {stepped}")
-        ta = num(view(VAULT, "total_assets"))
+        ta = live()
         check(ta - ta_before < full_step // 10,
-              f"total assets took {ta - ta_before} of the {full_step} step at once (< 10%)")
+              f"the live valuation took {ta - ta_before} of the {full_step} step at once (< 10%)")
         check(fails("agv-curator", ORACLE, "set_unlock_secs", "--asset", FSHARE, "--unlock_secs", 0),
               "only the owner sets unlock_secs")
         # lowering the setting never speeds up a running release (fuzz F-A)
@@ -465,21 +544,21 @@ def battery(a):
         invoke("agama", ORACLE, "force_price", "--asset", FSHARE, "--price", tk_price, "--timestamp", now)
         invoke("agama", ORACLE, "force_price", "--asset", FSHARE, "--price", stepped, "--timestamp", now + 1)
     check(tk_unlocked_now() == stepped, "with unlock_secs 0 a new step is released at once")
-    check(num(view(VAULT, "total_assets")) == ta_before + full_step,
-          f"total assets up by the full step {full_step}")
+    check(live() == ta_before + full_step, f"live valuation up by the full step {full_step}")
+    check(num(view(VAULT, "convert_to_assets", "--shares", USDC)) == before, "the settled price waits for a settlement")
+    settle(propose(), "None")
     after = num(view(VAULT, "convert_to_assets", "--shares", USDC))
     check(after > before, f"agUSD price rose {before} -> {after}")
     invariants(users, "yield")
 
-    log("== phase 7: exits are queue-only")
+    log("== phase 7: no exit without a request")
     small = users[1]
-    check(num(view(VAULT, "max_withdraw", "--owner", addr(small))) == 0, "max_withdraw is 0")
-    check(num(view(VAULT, "max_redeem", "--owner", addr(small))) == 0, "max_redeem is 0")
-    check(fails(small, VAULT, "withdraw", "--assets", USDC, "--receiver", addr(small), "--owner", addr(small),
-                "--operator", addr(small), code=3015), "withdraw refused (QueueOnly)")
+    check(num(view(VAULT, "max_withdraw", "--owner", addr(small))) == 0
+          and num(view(VAULT, "max_redeem", "--owner", addr(small))) == 0, "nothing claimable: max_* are 0")
     check(fails(small, VAULT, "redeem", "--shares", USDC, "--receiver", addr(small), "--owner", addr(small),
-                "--operator", addr(small), code=3015), "redeem refused (QueueOnly)")
-    invariants(users, "sync exits")
+                "--operator", addr(small)), "redeem without a settled request refused")
+    check(fails(small, VAULT, "sync_redeem", "--shares", USDC, "--receiver", addr(small), "--owner", addr(small),
+                "--min_assets", 0), "sync_redeem refused")
     # SEP-41 burn: the holder's shares and the supply fall by the same amount
     supply0 = num(view(VAULT, "total_supply"))
     bal0 = num(view(VAULT, "balance", "--account", addr(small)))
@@ -491,53 +570,48 @@ def battery(a):
           "burn_from without an allowance refused")
     invariants(users, "burn")
 
-    log("== phase 8: queue (big exits)")
-    dust = users[3]
-    check(fails(dust, VAULT, "request_redeem", "--shares", USDC // 2, "--owner", addr(dust), code=3008),
-          "a request worth under 1 USDC is refused")
-    queued = []
+    log("== phase 8: exit requests, a settlement that pays them in part")
     order = sorted(users, key=lambda u: -num(view(VAULT, "balance", "--account", addr(u))))[:4]
+    asked = {}
+    for u in order:
+        asked[u] = num(view(VAULT, "balance", "--account", addr(u)))
+        as_user("request_redeem", u, "--shares", asked[u])
+    check(sum(num(view(VAULT, "pending_redeem_request", "--controller", addr(u))) for u in order) == sum(asked.values()),
+          "pending redemptions = requested shares")
+    last = order[-1]
+    invoke(last, VAULT, "cancel_request_redeem", "--controller", addr(last))
+    check(num(view(VAULT, "balance", "--account", addr(last))) == asked[last], f"{last} cancelled and has the shares back")
+    as_user("request_redeem", last, "--shares", asked[last])
 
-    def queue_all(us):
-        for u in us:
-            sh_ = num(view(VAULT, "balance", "--account", addr(u)))
-            rid = num(invoke(u, VAULT, "request_redeem", "--shares", sh_, "--owner", addr(u)))
-            queued.append((u, rid, sh_))
+    def redeem_list():
+        lo, hi = (int(x) for x in view(VAULT, "redeem_request_bounds"))
+        return [(e["controller"], i) for i in range(lo, hi) for e in [view(VAULT, "redeem_request_at", "--seq", i)] if e]
+    listed = redeem_list()
+    check([c for c, _ in listed] == [addr(u) for u in order], "the vault lists the exits in order")
 
-    # three under the default delay (720 ledgers); the delay is fixed per
-    # request, so the one cancelled below is queued after lowering it
-    queue_all(order[:3])
-    pu, pid, _ = queued[-1]
-    check(fails(pu, VAULT, "cancel_redeem", "--id", pid, code=3010),
-          "a request cannot be cancelled within the default delay (720 ledgers)")
-    check(fails("agv-curator", VAULT, "set_cancel_delay", "--ledgers", 12), "only the owner sets the cancel delay")
-    check(fails("agama", VAULT, "set_cancel_delay", "--ledgers", 17_281, code=3011), "cancel delay capped at a day")
-    invoke("agama", VAULT, "set_cancel_delay", "--ledgers", 12)
-    check(fails(pu, VAULT, "cancel_redeem", "--id", pid, code=3010),
-          "lowering the delay does not unlock requests already queued")
-    queue_all(order[3:])
-    log(f"   queued {[(q[0], q[1]) for q in queued]}")
-    check(num(view(VAULT, "pending_shares")) == sum(q[2] for q in queued), "pending shares = queued shares")
-    check(fails("agv-curator", ENGINE, "allocate", "--adapter", PARTNER, "--amount", USDC),
-          "no allocation while the queue is not covered")
-    # cancel the last one and requeue it: it keeps its place at the tail
-    cu, cid, csh = queued.pop()
-    check(fails(users[0] if users[0] != cu else users[1], VAULT, "cancel_redeem", "--id", cid),
-          "only the owner cancels")
-    time.sleep(75)  # past the 12 ledgers it was queued under
-    invoke(cu, VAULT, "cancel_redeem", "--id", cid)
-    check(num(view(VAULT, "balance", "--account", addr(cu))) == csh, f"{cu} cancel returned the shares")
-    check(view(VAULT, "redeem_request", "--id", cid) is None, "cancelled request removed")
-    rid = num(invoke(cu, VAULT, "request_redeem", "--shares", csh, "--owner", addr(cu)))
-    check(rid > max(q[1] for q in queued), "requeued request goes to the tail")
-    queued.append((cu, rid, csh))
-    check(fails("agv-curator", VAULT, "process_redeems", "--max", 10),
-          "only the settler (here the owner) pays the queue")
-    processed = num(invoke("agama", VAULT, "process_redeems", "--max", 10))
-    log(f"   processed before unwinding: {processed}")
-    invariants(users, "queued")
+    def picks(total):
+        """What the watchdog would pay now: oldest first, up to the free USDC."""
+        waiting = [(c, num(view(VAULT, "pending_redeem_request", "--controller", c)), i) for c, i in redeem_list()]
+        return epochs.choose_picks(waiting, num(view(VAULT, "liquid_assets")), total, num(view(VAULT, "total_supply")))
+    total = propose()
+    check(fails(last, VAULT, "cancel_request_redeem", "--controller", addr(last)), "a frozen exit cannot be cancelled")
+    some = picks(total)
+    check(0 < sum(n for _, n in some) < sum(asked.values()), f"the free USDC pays {len(some)} exits, the last in part")
+    two = sorted([(addr(order[0]), 1), (addr(order[1]), 1)], key=lambda p: epochs.address_key(p[0]))
+    check(fails("agv-settler", VAULT, "settle", *settle_args(total, "Redeem", two[::-1])), "picks out of order refused")
+    check(fails("agv-settler", VAULT, "settle", *settle_args(total, "Redeem", [(addr(order[0]), asked[order[0]] + 1)])),
+          "a pick above the request refused")
+    everything = sorted(((addr(u), n) for u, n in asked.items()), key=lambda p: epochs.address_key(p[0]))
+    check(fails("agv-settler", VAULT, "settle", *settle_args(total, "Redeem", everything)),
+          "exits above the free USDC refused")
+    settle(total, "Redeem", some)
+    for c, n in some:
+        check(num(view(VAULT, "claimable_redeem_request", "--controller", c)) == n, f"{c[:6]} can claim {n / USDC:.4f} agUSD")
+    check(num(view(VAULT, "pending_redeem_request", "--controller", addr(last))) == asked[last],
+          "the youngest exit keeps waiting")
+    invariants(users, "paid in part")
 
-    log("== phase 9: the partner redemption through the operator, then process")
+    log("== phase 9: the partner redemption through the operator, then the rest of the exits")
     held = num(view(PARTNER, "units"))
     price_now = tk_price_now()
     redeem_units = held * 9 // 10
@@ -553,42 +627,37 @@ def battery(a):
     check(num(view(PARTNER, "units")) == held - redeem_units, "redeemed units removed")
     check(usdc_balance(PARTNER) == usdc_back and usdc_balance(operator) == op0 - usdc_back,
           f"operator paid {usdc_back / USDC:.2f} USDC into the adapter")
-    check(fails("agv-operator", PARTNER, "dispatch", "--amount", usdc_back, code=6010),
-          "dispatch refused while the queue waits for that USDC")
     check(fails("agv-operator", ENGINE, "deallocate", "--adapter", PARTNER, "--amount", usdc_back),
           "non-curator cannot deallocate")
     lq0 = num(view(VAULT, "liquid_assets"))
     invoke("agv-curator", ENGINE, "deallocate", "--adapter", PARTNER, "--amount", usdc_back)
     check(num(view(VAULT, "liquid_assets")) == lq0 + usdc_back, "deallocate returned the USDC to the vault")
-    processed = num(invoke("agama", VAULT, "process_redeems", "--max", 10))
-    check(processed >= 1, f"processed {processed} queued redemptions")
-    order = [view(VAULT, "redeem_request", "--id", q[1]) is None for q in sorted(queued, key=lambda q: q[1])]
-    check(all(order[i] or not any(order[i + 1:]) for i in range(len(order))),
-          f"queue paid strictly in order (processed flags by id: {order})")
-    invariants(users, "processed")
-    paid = 0
-    for u, rid, _ in queued:
-        c = num(view(VAULT, "claimable", "--owner", addr(u)))
-        if c:
-            b0 = usdc_balance(addr(u))
-            invoke(u, VAULT, "claim", "--owner", addr(u))
-            check(usdc_balance(addr(u)) == b0 + c, f"{u} claimed {c / USDC:.4f} USDC")
-            gain = c - deposits[u]
-            log(f"   {u}: deposited {deposits[u] / USDC:.2f}, got {c / USDC:.4f} ({gain / USDC:+.4f})")
-            paid += 1
-    check(paid >= 1, "queued holders paid")
-    check(fails(queued[0][0], VAULT, "claim", "--owner", addr(queued[0][0]), code=3005),
-          "a second claim has nothing to pay")
+    total = propose()
+    settle(total, "Redeem", picks(total))
+    check(redeem_list() == [], "exits paid whole leave the list")
+    invariants(users, "exits settled")
+    for i, u in enumerate(order):
+        check(num(view(VAULT, "claimable_redeem_request", "--controller", addr(u))) == asked[u], f"{u} can claim it all")
+        b0 = usdc_balance(addr(u))
+        claim(u, "redeem", by=None if i else "agv-curator")
+        got = usdc_balance(addr(u)) - b0
+        check(got > 0, f"{u}: deposited {deposits[u] / USDC:.2f}, got {got / USDC:.4f} USDC")
+    check(fails(order[0], VAULT, "redeem", "--shares", 1, "--receiver", addr(order[0]), "--owner", addr(order[0]),
+                "--operator", addr(order[0])), "a second claim has nothing to pay")
     invariants(users, "claimed")
 
     log("== phase 10: pause")
     invoke("agama", VAULT, "pause", "--caller", owner)
-    u = users[-1]
-    check(num(view(VAULT, "max_deposit", "--receiver", addr(u))) == 0, "paused: max_deposit = 0")
-    check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
-                "--operator", addr(u)), "paused: deposit fails")
-    check(fails(u, VAULT, "request_redeem", "--shares", USDC, "--owner", addr(u)), "paused: request_redeem fails")
-    check(fails("agama", VAULT, "process_redeems", "--max", 1), "paused: process_redeems fails")
+    u = next(x for x in users if x not in order)
+    mint(addr(u), 3 * USDC)
+
+    def request_refused(what, code=None):
+        check(fails(u, VAULT, "request_deposit", "--assets", USDC, "--controller", addr(u), "--owner", addr(u), code=code),
+              what)
+    request_refused("paused: request_deposit fails", 1000)
+    check(fails(u, VAULT, "request_redeem", "--shares", USDC, "--controller", addr(u), "--owner", addr(u), code=1000),
+          "paused: request_redeem fails")
+    check(fails("agama", VAULT, "owner_propose_valuation", "--total_assets", live()), "paused: no proposal")
     # The adapter refuses dispatch while the vault is paused (#6017); with no
     # idle USDC on the adapter the idle check may refuse it first.
     idle_now = usdc_balance(PARTNER)
@@ -597,9 +666,8 @@ def battery(a):
     check(fails("agv-curator", VAULT, "pause", "--caller", curator), "only owner pauses")
     check(fails("agv-curator", VAULT, "unpause", "--caller", curator), "only owner unpauses")
     invoke("agama", VAULT, "unpause", "--caller", owner)
-    invoke(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
-           "--operator", addr(u))
-    check(True, "unpaused: deposit works")
+    as_user("request_deposit", u, "--assets", USDC)
+    check(True, "unpaused: a request works")
 
     log("== phase 11: stale price freezes valuation")
     check(fails("agv-curator", PARTNER, "set_limits", "--max_age", 1, "--max_slippage_bps", 100),
@@ -610,12 +678,13 @@ def battery(a):
           "loss budget above 100 bps refused")
     invoke("agama", PARTNER, "set_limits", "--max_age", 1, "--max_slippage_bps", 100)
     time.sleep(8)
-    check(fails(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
-                "--operator", addr(u), code=6004), "stale fund share price: deposit refused")
+    known = num(view(VAULT, "total_assets"))
+    check(fails("agama", VAULT, "owner_propose_valuation", "--total_assets", known, code=6004),
+          "stale fund share price: no valuation can be proposed")
     invoke("agama", PARTNER, "set_limits", "--max_age", 14 * 86400, "--max_slippage_bps", 100)
-    invoke(u, VAULT, "deposit", "--assets", USDC, "--receiver", addr(u), "--from", addr(u),
-           "--operator", addr(u))
-    check(True, "limits restored: deposit works")
+    settle(propose(), "Deposit")
+    claim(u, "deposit")
+    check(True, "limits restored: the pending deposit settles")
     if UNLOCK_SECS > 0:
         invoke("agama", ORACLE, "set_unlock_secs", "--asset", FSHARE, "--unlock_secs", UNLOCK_SECS)
         check(int(view(ORACLE, "feed_config", "--asset", FSHARE)["unlock_secs"]) == UNLOCK_SECS,

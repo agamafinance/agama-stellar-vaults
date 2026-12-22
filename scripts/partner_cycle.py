@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Ethereum legs on the partner's dedicated testnet set, both ways: turns the USDC
 the private-credit adapter has in transit into fund shares and books them, and
-sells shares back when the vault's redemption queue needs USDC.
+sells shares back when the vault's pending redemptions need USDC.
 
     PARTNER_OPERATOR_KEY=0x... TREASURY_BOT_KEY=0x... python3 scripts/partner_cycle.py \
-        --deployment deployments/testnet-app.json [--state cycle-state.json] [--dry-run]
+        --deployment deployments/testnet-app.json [--state cycle-state.json] \
+        [--keeper-state keeper-state.json] [--dry-run]
 
 Custody: everything on Ethereum (the USDC CCTP mints, the AUSD, the fund's shares)
 sits in the treasury Safe (`treasury.safe`, owners' multisig). The bot
@@ -25,12 +26,15 @@ Subscription (adapter `in_transit` > 0, the CCTP USDC has landed):
   `matchOrders(bid, none)`, PRE_WINDOW, `confirm_subscription --usdc --units --order`
   with the shares read from `OrderFilled`.
 
-Redemption (the vault queue needs more USDC than the adapter holds idle):
-  units to cover the shortfall (plus a margin for fees), funded ASK at NAV,
+Redemption (the keeper's exit plan, `exit_plan` in --keeper-state, misses USDC once the pending deposits, the
+vault's free USDC and the adapter's are counted):
+  units to cover what is missing (plus a margin for fees), funded ASK at NAV,
   `matchOrders(none, ask)`, swap AUSD -> USDC, `depositForBurn` to Stellar with
   the adapter as `mintRecipient` and `destinationCaller` (fast finality), wait
   for Circle's attestation, `receive_redemption --units`. The keeper then
-  deallocates the USDC to the vault and pays the queue.
+  deallocates the USDC to the vault for the next settlement.
+  A plan is used once, and the requests it covered are remembered (`unwound`):
+  the same requests never have shares sold for them twice.
 
 Each leg is a resumable state machine in the state file: a run that stops half
 way picks up at the step it reached instead of paying twice. On mainnet the
@@ -104,6 +108,8 @@ SPENT = {IN: "spent", OUT: "spentOut"}  # local record of what each side sent in
 MIN_ORDER = 1_000_000  # 1 USDC (6 dp): smaller orders wait for the daily limit to refill
 DEPTH_STEP = 100_000_000  # 100 USDC / AUSD (6 dp): a swap the pool cannot take in full is cut to these steps
 REDEEM_MARGIN_BPS = 30  # extra units sold so swap and CCTP fees still cover the shortfall
+PLAN_MAX_AGE = 3600  # an exit plan older than this is not acted on (the keeper round is every 15 min)
+TOPUP_AFTER = 3600  # requests already covered get more only after this: their USDC has had time to show everywhere
 IRIS = {"testnet": "https://iris-api-sandbox.circle.com", "mainnet": "https://iris-api.circle.com"}
 TOKEN_MESSENGER = {"testnet": "0x8FE6B999Dc680CCFDD5Bf7EB0974218be2542DAA",
                    "mainnet": "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"}  # CCTP V2 TokenMessengerV2
@@ -174,8 +180,9 @@ def fill_sum(logs, order_hash, side):
 
 
 class Cycle:
-    def __init__(self, d, partner_key, bot_key, dry, redeem_all=False):
+    def __init__(self, d, partner_key, bot_key, dry, redeem_all=False, plan=None):
         self.redeem_all = redeem_all
+        self.plan = plan  # the keeper's exit plan (scripts/epochs.py)
         self.d, self.p, self.dry = d, d["partner"], dry
         self.rpc = self.p["rpcs"][0]
         t = d["treasury"]
@@ -690,12 +697,39 @@ class Cycle:
                     "exit limit; the rest goes in the next orders")
         return cut, cut * per_unit // 10 ** 6
 
-    def shortfall(self):
-        """USDC (7 dp) the vault queue needs beyond the vault's liquidity and the adapter's idle USDC
-        (which the keeper deallocates)."""
-        deployed = int(self.soroban(self.c["allocationEngine"], "total_value", send=False))
-        need = int(self.soroban(self.c["vault"], "queue_shortfall_given", "--deployed", deployed, send=False))
-        return need - int(self.stellar("available", send=False))
+    def shortfall(self, st, now=None):
+        """USDC (7 dp) to redeem from the fund for the pending redemptions, per the keeper's exit plan. The plan was
+        read in one go (the money, then the requests); reading the vault again here would take a settlement since
+        then for a shortfall. Each plan is used at most once, and only if it is later than the last redemption's
+        end, so the USDC of that one is counted in it. Within TOPUP_AFTER of that end, requests already covered
+        count for nothing: only what is new is sold for."""
+        now, plan = now or time.time(), self.plan
+        if not plan or now - plan["time"] > PLAN_MAX_AGE:
+            log("INFO", "partner: no recent exit plan from the keeper; nothing redeemed")
+            return 0
+        done = st.setdefault("unwound", {"at": 0, "requests": {}})
+        if plan["time"] <= done["at"]:
+            log("INFO", "partner: exit plan already used or older than the last redemption; next round")
+            return 0
+        # what was paid or cancelled since is no longer covered: a later request of the same holder counts as new
+        done["requests"] = {k: min(n, plan["requests"][k]) for k, n in done["requests"].items() if k in plan["requests"]}
+        total = sum(plan["requests"].values())
+        if plan["missing"] <= 0 or total <= 0:
+            return 0
+        if now - done["at"] > TOPUP_AFTER:
+            return plan["missing"]
+        new = sum(max(0, n - done["requests"].get(k, 0)) for k, n in plan["requests"].items())
+        return min(plan["missing"], -(-new * plan["need"] // total))
+
+    def cover(self, st, value7, now=None):
+        """Records what a redemption of `value7` USDC (7 dp) covers, in the same write as the redemption itself: the
+        plan's requests, whole, or in proportion when the daily limit or the units held cut it."""
+        plan, done = self.plan, st["unwound"]
+        have = plan["need"] - plan["missing"]
+        part = min(1.0, (have + value7) / plan["need"])
+        for k, n in plan["requests"].items():
+            done["requests"][k] = max(done["requests"].get(k, 0), int(n * part))
+        done["at"] = now or time.time()
 
     def redeem(self, st):
         p = self.p
@@ -719,27 +753,28 @@ class Cycle:
             self.spend(st, value, OUT)
             self.save()
         if r is None:
-            need7 = self.shortfall()
+            need7 = self.shortfall(st)
             if need7 <= 0:
-                log("INFO", "partner: the queue needs nothing from the fund")
+                log("INFO", "partner: the redemptions need nothing from the fund")
                 return
             held = int(self.stellar("units", send=False))
             per_unit = int(self.call(p["masterVault"], "convertToAssets(uint256)(uint256)", 10 ** 6))
             units = -(-need7 * 10 ** 6 * (10_000 + REDEEM_MARGIN_BPS) // (10 * per_unit * 10_000))
             units = min(units, held)
             if units <= 0:
-                log("ALERT", f"[partner.queue_short] partner: queue short {need7 / 1e7:,.2f} USDC and no units held")
+                log("ALERT", f"[partner.queue_short] partner: redemptions short of {need7 / 1e7:,.2f} USDC and no units held")
                 return
             units, value = self.within_budget(st, units, per_unit)
             if units <= 0:
                 return
-            log("INFO", f"partner: queue short {need7 / 1e7:,.7f} USDC, redeem {units / 1e6:,.6f} units")
+            log("INFO", f"partner: redemptions short of {need7 / 1e7:,.7f} USDC, redeem {units / 1e6:,.6f} units")
             if self.dry:
                 log("INFO", "partner: DRY-RUN, nothing sent")
                 return
             r = {"units": units, "expiry": int(time.time()) + self.ttl, "salt": "0x" + secrets.token_hex(32),
                  "ausd": None, "usdc": None, "burnTx": None, "received": False}
             st["redeem"] = r
+            self.cover(st, value * 10)
             self.spend(st, value, OUT)
             self.save()
         if self.dry:
@@ -794,6 +829,8 @@ class Cycle:
             self.save()
             log("INFO", f"partner: redemption received, {r['units'] / 1e6:,.6f} units for "
                         f"{r['usdc'] / 1e6:,.6f} USDC burned")
+        if "unwound" in st:  # only a plan read from now on counts this USDC
+            st["unwound"]["at"] = time.time()
         st.setdefault("done", []).append(st.pop("redeem"))
         st["done"] = st["done"][-100:]
 
@@ -894,6 +931,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--deployment", required=True)
     ap.add_argument("--state")
+    ap.add_argument("--keeper-state", help="the keeper's state file: its exit plan says what to redeem")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--redeem-all", action="store_true",
                     help="wind-down: redeem every unit the adapter holds, subscribe nothing")
@@ -917,7 +955,10 @@ def main():
     st = {}
     if a.state and os.path.exists(a.state):
         st = json.load(open(a.state))
-    c = Cycle(d, partner_key, bot_key, a.dry_run, a.redeem_all)
+    plan = None
+    if a.keeper_state and os.path.exists(a.keeper_state):
+        plan = json.load(open(a.keeper_state)).get("exit_plan")
+    c = Cycle(d, partner_key, bot_key, a.dry_run, a.redeem_all, plan)
     if a.state and not a.dry_run:
         c.save = lambda: write_state(a.state, st)
     failed = 0
@@ -927,7 +968,7 @@ def main():
         log("ALERT", f"[partner.preflight] partner: {e}")
         return 1
     legs = (c.redeem,) if a.redeem_all else (c.redeem, c.subscribe)
-    for leg in legs:  # exits first: the queue is waiting on them
+    for leg in legs:  # exits first: holders are waiting on them
         try:
             leg(st)
         except Exception as e:  # noqa: BLE001 - an HTTP or decoding error must not skip the other leg

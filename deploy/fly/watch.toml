@@ -1,4 +1,4 @@
-# Agama testnet guardian watchdog: same image as the keeper, another app, another region, only the guardian key.
+# Agama testnet guardian watchdog: same image as the keeper, another app, another region, the guardian and settler keys.
 #   fly deploy . --config deploy/fly/watch.toml --dockerfile deploy/fly/Dockerfile --ha=false
 app = "agama-guardian-testnet"
 primary_region = "lhr"
@@ -11,6 +11,12 @@ kill_timeout = 60
 [env]
   DATA = "/data"
   INTERVAL = "300"
+  # settlements (secret SETTLER_KEY): largest gap between the proposed valuation and the one computed here, and the
+  # keeper's PROPOSE_EVERY, to expire a still fresh valuation when a new one is due
+  TOLERANCE_BPS = "10"
+  # most redemptions paid by one settlement (transaction limits); the others wait for the next one
+  MAX_PICKS = "30"
+  PROPOSE_EVERY = "86400"
   # the watchdog's own Ethereum providers; mainnet: other companies and keys than the keeper's
   WATCH_RPCS = "https://ethereum-sepolia-rpc.publicnode.com,https://sepolia.gateway.tenderly.co,https://sepolia.rpc.thirdweb.com,https://ethereum-sepolia-public.nodies.app,https://eth-sepolia.api.onfinality.io/public,https://sepolia.drpc.org"
 

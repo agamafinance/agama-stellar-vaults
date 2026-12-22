@@ -1,10 +1,10 @@
 name: keeper
 
 # One keeper round (scripts/keeper.py --once) on demand: fund share price relay,
-# redemption queue, sweep of new deposits to the partner, health checks, daily TTL
+# epochs (claims, valuation proposal), sweep of new deposits to the partner, health checks, daily TTL
 # extension. Each run lasts about a minute; nothing runs in between. Signers
 # come from the `keeper` environment's secrets (required reviewer, main only): AGV_REPORTER_TOML (oracle reporter),
-# AGV_KEEPER_TOML (fee payer, no role on any contract), and, for the sweep,
+# AGV_KEEPER_TOML (the vault's valuation manager, fee payer), and, for the sweep,
 # AGV_CURATOR_TOML (allocate) and AGV_OPERATOR_TOML (dispatch). Without the
 # last two the sweep is skipped. These are testnet keys: on mainnet the curator
 # and operator stay off CI. Round state survives between runs in the cache.
@@ -137,7 +137,7 @@ jobs:
         run: |
           [ -n "$PARTNER_OPERATOR_KEY" ] && [ -n "$TREASURY_BOT_KEY" ] || { echo "no partner or bot key, skipped"; exit 0; }
           [ -f "$HOME/.config/stellar/identity/agv-operator.toml" ] || { echo "no operator identity, skipped"; exit 0; }
-          args=(--deployment deployments/testnet-app.json --state cycle-state.json)
+          args=(--deployment deployments/testnet-app.json --state cycle-state.json --keeper-state keeper-state.json)
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
           fi

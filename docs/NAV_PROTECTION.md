@@ -153,6 +153,14 @@ part still locked to the depositors of that epoch. The gap between the two is on
 The guardrails read as an annual rate over the time since the last settlement. Two settlements close together leave
 little room: 1% of loss a day after the last one is −365% a year and needs `owner_propose_valuation`.
 
+### 7. Valuations are checked by a second machine (2026-12-22)
+
+With the asynchronous vault ([ASYNC_VAULT.md](ASYNC_VAULT.md)) the queue of measure 6 is gone: deposits and redemptions
+are served at a settled valuation. The keeper proposes free USDC + units × the partner's published NAV, only in a round
+whose own reconciliation and NAV read passed (`Keeper.settle_hold`, the same conditions as measure 6). The watchdog
+recomputes it with its own RPCs and settles within 10 bps, or refuses. A stolen keeper key alone settles nothing, and a
+stolen settler key can settle only what the keeper proposed, inside the vault's bounds.
+
 ## Contract surface
 
 | Contract | Added |

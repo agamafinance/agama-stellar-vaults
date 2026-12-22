@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agama keeper: price relays, redemption-queue processing and monitoring.
+"""Agama keeper: price relays, epochs of the asynchronous vault (scripts/epochs.py) and monitoring.
 
     python3 scripts/keeper.py --deployment deployments/testnet-app.json \
         [--once] [--dry-run] [--interval 300] [--state keeper-state.json] [--webhook URL]
@@ -25,20 +25,21 @@ Each round:
    same value (a stale or lying node cannot roll the price back or halt the
    feed with one read); the keeper alerts meanwhile. The relay timestamp is
    min(block timestamp, now - 5 s).
-2. Unwind (with --curator): while redemptions are pending, deallocates the
-   adapter's withdrawable USDC to the vault, up to the queue's shortfall.
-   Queue: if redemptions are pending, simulates `process_redeems` and sends
-   it when at least one request can be processed; alerts when the queue has
-   waited on liquidity for more than `--stall-rounds` rounds.
+2. Epochs (docs/ASYNC_VAULT.md): reads the pending requests; brings the adapter's withdrawable USDC back
+   to the vault for the redemptions (--curator) and writes in the state what the partner cycle must still
+   redeem; claims every settled request for its controller; proposes a valuation (free USDC + adapter
+   positions at the partner's published NAV) when that NAV is newer than the last settlement or a request
+   waits for more than `--propose-every`, and replaces it if a new NAV overtakes it before the
+   watchdog settles it.
 3. Health: valuation, halted feed, price age against the adapter's max_age,
    fill-loss budget use, unbooked USDC, in_transit unchanged for 20 h,
    reporter XLM balance. Each check is independent.
-4. Sweep (only with `--curator` and `--operator`): when the queue is empty,
-   allocates the vault's liquid USDC to the private-credit adapter, then dispatches the
-   adapter's idle USDC through CCTP. Each leg runs only above `--sweep-min`
-   USDC, because every CCTP burn costs one mint transaction on Ethereum; the
-   engine still enforces the reserve floor and the caps, and the adapter keeps
-   what the queue needs. Both are simulated first and skipped on refusal.
+4. Sweep (only with `--curator` and `--operator`): allocates the vault's liquid USDC that no redemption
+   needs to the private-credit adapter, then dispatches the adapter's idle USDC through CCTP. Each leg
+   runs above `--sweep-min` USDC, because every CCTP burn costs one mint transaction on Ethereum, or
+   above `--sweep-floor` once it has waited `--sweep-max-wait`; the engine still enforces the reserve
+   floor and the caps. Both are simulated first and skipped on refusal. Nothing moves while a
+   valuation is proposed and not settled.
 5. Reconciliation (deployments with a `treasury` Safe): the Safe's fund shares,
    read with the same RPC quorum at a pinned block, against the adapter's
    `units` less a redemption in flight (sold on Ethereum, not yet received;
@@ -51,21 +52,22 @@ Each round:
    contract's Wasm code TTL; a failure on one contract does not stop the rest.
 
 A move larger than the feed's deviation bound halts the feed on-chain (the
-vault freezes, claims still pay) until the owner pauses, books any write-off,
+vault freezes) until the owner pauses, books any write-off,
 sets the price with `force_price` and unpauses. The keeper alerts on it.
 
 Alerts go to stdout and, with `--webhook URL`, are POSTed as JSON
 ({"level", "msg", "deployment", "time"}).
 
 Signers (stellar-cli identities): `--reporter` pushes prices (an allowed
-reporter on the oracle). `--caller` (default `agv-keeper`) pays for
-`process_redeems` and TTL extensions and is the simulation source: it needs no
-role, any funded account works, so do not use a privileged key there.
+reporter on the oracle). `--caller` (default `agv-keeper`) is the vault's
+valuation manager: it proposes valuations, pays for the claims and the TTL
+extensions, and is the simulation source. It cannot settle what it proposes:
+that is the watchdog's `--settler` key.
 
-`--dry-run` simulates everything and sends nothing (no price push, no queue
-processing, no TTL extension). With `--state FILE` the round state (last
-block, pending confirmation, last push, in-transit tracking, queue stall
-count) survives restarts, which `--once` from cron needs.
+`--dry-run` simulates everything and sends nothing (no price push, no
+proposal, no claim, no TTL extension). With `--state FILE` the round state (last
+block, pending confirmation, last push, in-transit tracking, requests,
+proposal, exit plan) survives restarts, which `--once` from cron needs.
 """
 
 import argparse
@@ -79,6 +81,7 @@ import time
 import urllib.request
 
 import activity  # noqa: E402  (Soroban RPC getEvents and ScVal decoding)
+import epochs  # noqa: E402  (the asynchronous vault's steps)
 
 ONE = 10_000_000
 BPS = 10_000
@@ -106,11 +109,9 @@ RECEIPT_KEEP = 14 * 86_400  # unmatched redemption receipts are forgotten after 
 WATCH_BLIND_ROUNDS = 6  # watch rounds in a row with no reconciliation or NAV verdict before watch.blind (30 min)
 RECON_NOTICE_BPS = 20  # a gap above 0.2% alerts a human; above --recon-bps the guardian freezes
 RECON_ALERT_ROUNDS = 2  # a gap is reported from its second round in a row: one round can be a read race
-# Exits are paid only in a round whose NAV read and Safe reconciliation passed (Keeper.settle_hold): these codes
-# hold the queue, as does any recon.* code and a fall the oracle refused (Keeper.price_hold). Held longer than
-# SETTLE_HOLD_ROUNDS rounds (1 h at 15 min), it alerts.
+# A valuation is proposed only in a round whose NAV read and Safe reconciliation passed (Keeper.settle_hold): these
+# codes hold it, as does any recon.* code and a fall the oracle refused (Keeper.price_hold).
 SETTLE_HOLD = {"nav.read", "nav.stale", "price.held", "price.source_old", "feed.halted", "feed.empty"}
-SETTLE_HOLD_ROUNDS = 4
 HEAD_LAG_MAX = 20  # an RPC whose head is this many blocks under the median is set aside
 PIN_RETRY_SECS = 15  # a bit more than one Ethereum block
 RPC_DOWN_ALONE = 6 * 3600  # one RPC down this long is reported; two or more down at once are reported at once
@@ -133,9 +134,9 @@ FSHARE = '{"Other":"FSHARE"}'
 EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
-def sh(args, timeout=300):
+def sh(args, timeout=300, tries=4):
     err = ""
-    for attempt in range(4):
+    for attempt in range(tries):
         try:
             p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -147,7 +148,8 @@ def sh(args, timeout=300):
         if not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN",
                                       "queue full")):
             raise RuntimeError(err)
-        time.sleep(4 * (attempt + 1))
+        if attempt + 1 < tries:
+            time.sleep(4 * (attempt + 1))
     raise RuntimeError(err)
 
 
@@ -203,7 +205,7 @@ class Disagreement(Exception):
     pass
 
 
-class Keeper:
+class Keeper(epochs.Epochs):
     def __init__(self, a):
         d = json.load(open(a.deployment))
         if os.environ.get("PARTNER_RPCS") and not a.rpcs:
@@ -232,16 +234,23 @@ class Keeper:
         self.nav_checked = False  # watch: this round's NAV check reached a verdict
         self.partner_ready = True  # the partner's decimals are known (watch: possibly from the cached state)
         self.price_hold = None  # this round's fall that did not reach the oracle (Keeper.push)
+        self.nav = None  # this round's fund NAV: {price, ts, stale} (partner, price_check)
+        self.req = self.owed = None  # this round's requests, and the USDC redemptions need beyond pending deposits
+        self.proposal_open = True  # a valuation is proposed, or not known: nothing is invested meanwhile
+        self.propose_every, self.settle_delay = a.propose_every, a.settle_delay
+        self.redeem_wait_days, self.tolerance_bps = a.redeem_wait_days, a.tolerance_bps
+        self.repropose_every, self.settler, self.max_picks = a.repropose_every, a.settler, a.max_picks
         self.allow_stale_nav = a.allow_stale_nav
         if a.allow_stale_nav and self.net != "testnet":
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
-        self.stall_rounds = a.stall_rounds
         self.min_xlm = a.min_xlm
         self.state_file = a.state
         self.curator = a.curator
         self.operator = a.operator
         self.sweep_min = int(round(a.sweep_min * ONE))
         self.sweep_every = getattr(a, "sweep_every", 3600)
+        self.sweep_max_wait = a.sweep_max_wait
+        self.sweep_floor = int(round(min(a.sweep_floor, a.sweep_min) * ONE))
         self.treasury = d.get("treasury")
         self.guardian = a.guardian
         self.cycle_state = a.cycle_state
@@ -250,7 +259,7 @@ class Keeper:
         if self.net == "mainnet" and (a.curator or a.operator) and a.sweep_min < 1000:
             raise SystemExit("mainnet sweep needs --sweep-min of at least 1000 USDC (one Ethereum mint per dispatch)")
         self.s = {"round": 0, "last_block": 0, "last_log_count": None, "pending": None,
-                  "last_pushed": None, "transit": None, "stall": 0, "last_ttl": 0, "recon": 0}
+                  "last_pushed": None, "transit": None, "last_ttl": 0, "recon": 0}
         if self.state_file and os.path.exists(self.state_file):
             self.s.update(json.load(open(self.state_file)))
         if not a.watch and d.get("reporter") and d["reporter"] != self.reporter:
@@ -276,12 +285,16 @@ class Keeper:
 
     # ------------------------------------------------------------ stellar
 
-    def call(self, source, contract, fn, *args, send=True):
+    def address(self, alias):
+        return sh(["stellar", "keys", "address", alias])
+
+    def call(self, source, contract, fn, *args, send=True, once=False):
+        """`once`: never sent again on a network error, which does not say whether it landed."""
         cmd = ["stellar", "contract", "invoke", "--network", self.net, "--source", source,
                "--id", contract]
         if not send:
             cmd += ["--send", "no"]
-        out = sh(cmd + ["--", fn, *[str(x) for x in args]])
+        out = sh(cmd + ["--", fn, *[str(x) for x in args]], tries=1 if once else 4)
         try:
             return json.loads(out) if out else None
         except json.JSONDecodeError:
@@ -499,6 +512,7 @@ class Keeper:
                 self.alert("nav.stale", msg + "; not relaying (the vault freezes once the feed passes max_age)")
                 return
             self.log("WARN", msg + "; relaying anyway (--allow-stale-nav)")
+        self.nav = {"price": price, "ts": nav_ts, "stale": nav_age is None or nav_age > NAV_MAX_AGE}
         ts = min(bts, int(time.time()) - 5)
         self.push(FSHARE, "fund share", price, ts, n, number)
 
@@ -557,7 +571,7 @@ class Keeper:
                       "--asset", feed, "--price", price, "--timestamp", ts)
         except Exception as err:
             if price < lp:
-                # the price in force is above the NAV just read: exits must not be paid on it this round
+                # the price in force is above the NAV just read: no valuation is proposed against it
                 self.price_hold = (f"{name} fall to {price / ONE:.7f} not on the oracle yet "
                                    f"(in force {lp / ONE:.7f})")
             if "#4009" in str(err):
@@ -566,7 +580,7 @@ class Keeper:
                 return
             if "#4016" in str(err):
                 self.log("INFO", f"{name}: last push too recent for the oracle's min_interval; next round"
-                         + ("; the queue waits for it" if price < lp else ""))
+                         + ("; the valuation waits for it" if price < lp else ""))
                 return
             if "#4015" in str(err):
                 self.alert("price.source_old", f"{name}: source timestamp {ts} older than the oracle's max_source_age "
@@ -587,41 +601,6 @@ class Keeper:
                              "watchdog confirms it against the fund's NAV")
             return
         self.log("INFO", f"{name}: pushed {price / ONE:.7f} @ {ts} ({why})")
-
-    def queue(self):
-        pending = int(self.view(self.c["vault"], "pending_shares"))
-        self.status["queue_shares"] = pending / ONE
-        if pending == 0:
-            self.s["stall"] = self.s["held"] = 0  # emptied by cancellations or another caller: nothing held
-            self.log("INFO", "queue: empty")
-            return
-        n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20, send=False))
-        if n == 0:
-            head, tail = self.view(self.c["vault"], "queue_bounds")
-            self.s["held"] = 0  # nothing payable, so nothing held: the hold count restarts when cash comes
-            self.s["stall"] += 1
-            msg = (f"queue: {pending} shares pending in {tail - head} requests, waiting for "
-                   f"liquidity for {self.s['stall']} rounds")
-            if self.s["stall"] > self.stall_rounds:
-                self.alert("queue.stalled", msg)
-            else:
-                self.log("INFO", msg)
-            return
-        hold = self.settle_hold()
-        if hold:
-            self.s["held"] = self.s.get("held", 0) + 1
-            msg = f"queue: {n} requests payable, held: {hold} (round {self.s['held']})"
-            if self.s["held"] > SETTLE_HOLD_ROUNDS:
-                self.alert("queue.held", msg)
-            else:
-                self.log("WARN", msg + "; paid once a round verifies the NAV and the Safe")
-            return
-        self.s["stall"] = self.s["held"] = 0
-        if self.dry:
-            self.log("INFO", f"queue: DRY-RUN would process {n} requests")
-            return
-        n = int(self.call(self.caller, self.c["vault"], "process_redeems", "--max", 20))
-        self.log("INFO", f"queue: processed {n} requests")
 
     def bond_relay(self):
         """Relays the Etherfuse bond price (USD per token) to the bond feed. Etherfuse is trusted on its own price
@@ -693,67 +672,75 @@ class Keeper:
             return
         self.log("INFO", f"bond: pushed {price / ONE:.7f} @ {ts} ({len(kept)} Etherfuse sources)")
 
-    def unwind(self):
-        """Exits first: while the queue waits, the curator brings the adapter's
-        withdrawable USDC (CCTP redemptions received) back to the vault, up to
-        what the queue is short of, so `queue` can pay it in the same round."""
-        if not self.curator or int(self.view(self.c["vault"], "pending_shares")) == 0:
-            return
-        a = self.c["privateCreditAdapter"]
-        deployed = int(self.view(self.c["allocationEngine"], "total_value"))
-        short = int(self.view(self.c["vault"], "queue_shortfall_given", "--deployed", deployed))
-        amount = min(short, int(self.view(a, "available")))
-        if amount <= 0:
-            self.log("INFO", f"unwind: queue short {short / ONE:.2f} USDC, nothing withdrawable on the adapter")
-            return
-        if self.dry:
-            self.log("INFO", f"unwind: DRY-RUN would deallocate {amount / ONE:.2f} USDC")
-            return
-        self.call(self.curator, self.c["allocationEngine"], "deallocate", "--adapter", a, "--amount", amount)
-        self.log("INFO", f"unwind: deallocated {amount / ONE:.2f} USDC for the queue")
-
     def sweep(self):
         if not (self.curator and self.operator):
             return
-        if int(self.view(self.c["vault"], "pending_shares")) > 0:
-            self.log("INFO", "sweep: queue not empty, USDC stays for exits")
+        if self.proposal_open:
+            self.log("INFO", "sweep: a valuation is being settled, nothing moves")
+            return
+        if self.owed is None:
+            self.log("INFO", "sweep: redemptions or NAV unknown this round, USDC stays")
             return
         a = self.c["privateCreditAdapter"]
         amount, reserve = self.allocatable()
-        # One decision per --sweep-every (1 h): at least --sweep-min waiting is invested, less waits for the next
-        # one. Batching saves the Ethereum transactions each investment costs; the partner fills on its own
-        # schedule anyway (docs/MAINNET.md, "Investing cadence").
+        # One decision per --sweep-every (1 h). Batching saves the Ethereum transactions each investment costs; the
+        # partner fills on its own schedule anyway (docs/MAINNET.md, "Investing cadence").
         now = time.time()
         last = self.s.get("sweep_at") or 0
+        go = self.sweep_ready("allocate", amount, now)  # also when no decision is due: the waiting time runs
         if now - last < self.sweep_every:
             self.log("INFO", f"sweep: {max(amount, 0) / ONE:,.2f} USDC to invest above the {reserve / ONE:,.2f} USDC "
                              f"reserve; next decision in {(self.sweep_every - (now - last)) / 60:.0f} min")
         else:
             self.s["sweep_at"] = now
-            if amount >= self.sweep_min:
-                self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
-                                  "--adapter", a, "--amount", amount, amount=amount)
+            if go:
+                waits = self.s["sweep_since"]
+                if amount < self.sweep_min:  # its wait is over for the CCTP leg too; saved before anything is sent
+                    waits["dispatch"] = min(waits["allocate"], waits.get("dispatch", now))
+                    self.save()
+                if self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
+                                     "--adapter", a, "--amount", amount, amount=amount):
+                    waits.pop("allocate", None)
             else:
-                self.log("INFO", f"sweep: {max(amount, 0) / ONE:,.2f} USDC above the {reserve / ONE:,.2f} USDC reserve, "
-                                 f"under {self.sweep_min / ONE:,.0f}: waits for the next hour")
-        usdc = self.view(self.c["privateCreditAdapter"], "config")["asset"]
-        idle = int(self.view(usdc, "balance", "--id", a)) - int(self.view(a, "unbooked"))
+                self.log("INFO", f"sweep: {max(amount, 0) / ONE:,.2f} USDC above the {reserve / ONE:,.2f} USDC reserve: "
+                                 + self.sweep_wait("allocate", amount, now))
+        idle = int(self.view(self.d["usdc"], "balance", "--id", a)) - int(self.view(a, "unbooked"))
+        short = max(0, self.owed - int(self.view(self.c["vault"], "liquid_assets")))
+        if short:  # what redemptions need stays withdrawable on the adapter
+            idle = min(idle, int(self.view(a, "available")) - short)
+        idle = max(idle, 0)
         idle -= idle % 10  # CCTP moves whole 6-decimal units
-        if idle >= self.sweep_min:
-            self.send_or_skip("dispatch", self.operator, a, "dispatch", "--amount", idle, amount=idle)
+        if self.sweep_ready("dispatch", idle, now):
+            if self.send_or_skip("dispatch", self.operator, a, "dispatch", "--amount", idle, amount=idle):
+                self.s["sweep_since"].pop("dispatch", None)
         else:
-            self.log("INFO", f"sweep: adapter idle {idle / ONE:.2f} USDC under --sweep-min, not dispatched")
+            self.log("INFO", f"sweep: adapter idle {idle / ONE:,.2f} USDC: " + self.sweep_wait("dispatch", idle, now))
+
+    def sweep_ready(self, leg, amount, now):
+        """Whether `amount` leaves now: --sweep-min at once, or --sweep-floor once something has been waiting for
+        --sweep-max-wait. The start of the wait is in the state file."""
+        since = self.s.setdefault("sweep_since", {})
+        if amount < self.sweep_floor:
+            since.pop(leg, None)
+            return False
+        start = since.setdefault(leg, now)
+        return amount >= self.sweep_min or now - start >= self.sweep_max_wait
+
+    def sweep_wait(self, leg, amount, now):
+        if amount < self.sweep_floor:
+            return f"under the {self.sweep_floor / ONE:,.0f} USDC floor, stays"
+        left = max(0, self.sweep_max_wait - (now - self.s["sweep_since"][leg]))
+        return f"under {self.sweep_min / ONE:,.0f}, leaves once it reaches that or in {left / 3600:.1f} h at most"
 
     def allocatable(self):
-        """(USDC the engine lets the sweep allocate, the reserve kept): what stays free for new exits above the
-        engine's reserve floor (a share of total assets), as the engine checks it."""
+        """(USDC the sweep can allocate, the reserve kept): the vault's free USDC less what the pending redemptions
+        need beyond the pending deposits, above the engine's reserve floor (a share of the value)."""
         engine = self.c["allocationEngine"]
         deployed = int(self.view(engine, "total_value"))
         liquid = int(self.view(self.c["vault"], "liquid_assets"))
-        free = int(self.view(self.c["vault"], "free_liquidity_given", "--deployed", deployed))
         floor = int(self.view(engine, "reserve_floor_bps"))
         reserve = -(-floor * (liquid + deployed) // BPS)
-        return min(free - reserve, liquid), reserve
+        return liquid - self.owed - reserve, reserve
 
     def send_or_skip(self, step, source, contract, fn, *args, amount):
         try:
@@ -771,7 +758,7 @@ class Keeper:
 
     def health(self):
         a = self.c["privateCreditAdapter"]
-        checks = [("valuation", self.check_valuation), ("feed", self.check_feed),
+        checks = [("valuation", self.check_valuation), ("mode", self.check_mode), ("feed", self.check_feed),
                   ("loss budget", lambda: self.check_loss_budget(a)), ("unbooked", lambda: self.check_unbooked(a)),
                   ("in transit", lambda: self.check_transit(a)), ("reporter balance", self.check_reporter_xlm)]
         for name, fn in checks:
@@ -787,11 +774,12 @@ class Keeper:
     def check_valuation(self):
         try:
             ta = int(self.view(self.c["vault"], "total_assets"))
+            live = int(self.view(self.c["vault"], "live_valuation"))
             liquid = int(self.view(self.c["vault"], "liquid_assets"))
         except RuntimeError as e:
             self.alert("vault.valuation", f"vault valuation failing: {str(e).splitlines()[-1][:200]}")
             return
-        self.log("INFO", f"vault: total {ta / ONE:,.2f} USDC, liquid {liquid / ONE:,.2f}")
+        self.log("INFO", f"vault: total {ta / ONE:,.2f} USDC settled, {live / ONE:,.2f} live, liquid {liquid / ONE:,.2f}")
         self.status.update(total=ta / ONE, liquid=liquid / ONE)
         try:
             self.status["supply"] = int(self.view(self.c["vault"], "total_supply")) / ONE
@@ -1159,11 +1147,12 @@ class Keeper:
             return
         raw = int(last["price"])
         try:
-            nav, _, _, number, _ = self.read_partner()
+            nav, _, nav_ts, number, bts = self.read_partner()
         except Disagreement as e:
             self.log("WARN", f"nav check: no consistent NAV read this round ({e})")
             return
         self.nav_checked = True
+        self.nav = {"price": nav, "ts": nav_ts, "stale": nav_ts is None or bts - nav_ts > NAV_MAX_AGE}
         self.s["last_block"] = number
         gap = (raw - nav) * BPS / nav  # + : Stellar above the fund's NAV
         prev = self.s.get("last_nav")
@@ -1253,9 +1242,13 @@ class Keeper:
         self.s["round"] += 1
         self.codes, self.failed, self.price_hold = set(), set(), None
         self.recon_checked = self.nav_checked = False
-        watch_steps = (self.reconcile, self.price_check, self.liveness) if self.partner_ready else (self.liveness,)
+        self.nav = self.req = self.owed = None
+        self.proposal_open = True  # until the chain says otherwise
+        watch_steps = ((self.reconcile, self.price_check, self.liveness, self.settle) if self.partner_ready
+                       else (self.liveness, self.settle))
         steps = watch_steps if self.watch else (
-            self.reconcile, self.partner, self.bond_relay, self.unwind, self.queue, self.sweep, self.health, self.ttl)
+            self.reconcile, self.partner, self.bond_relay, self.epochs, self.unwind, self.claims, self.propose,
+            self.sweep, self.health, self.ttl)
         for step in steps:
             try:
                 step()
@@ -1282,9 +1275,9 @@ class Keeper:
             self.log("WARN", msg)
 
     def settle_hold(self):
-        """Why exits must not be paid this round, or None. Like an ERC-7540 settlement (Lagoon settles at the NAV
-        the Safe just accepted), the queue is paid only in a round whose own reconciliation and fund NAV read
-        passed: a price being confirmed (a fall), an RPC disagreement or a Safe/adapter gap holds it."""
+        """Why no valuation may be proposed this round, or None. The keeper proposes only the NAV of a round whose own
+        reconciliation and fund NAV read passed: a price being confirmed (a fall), an RPC disagreement or a
+        Safe/adapter gap holds it."""
         failed = self.failed & {"reconcile", "partner"}
         if failed:
             return f"{', '.join(sorted(failed))} failed this round"
@@ -1333,18 +1326,24 @@ def main():
     ap.add_argument("--deployment", required=True, help="deployment JSON with a `partner` section")
     ap.add_argument("--reporter", default="agv-reporter")
     ap.add_argument("--caller", default="agv-keeper",
-                    help="fee payer and simulation source; needs no role, any funded account works")
+                    help="the vault's valuation manager: proposes, claims, pays fees; simulation source")
     ap.add_argument("--refresh", type=int, default=3600,
-                    help="re-push an unchanged price after this many seconds (well under the vault's "
-                         "trade_max_age, 6 h, past which deposits stop)")
+                    help="re-push an unchanged price after this many seconds (the watchdog reads it as the keeper "
+                         "being alive)")
     ap.add_argument("--interval", type=int, default=300)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="simulate only, send no transaction")
     ap.add_argument("--state", help="JSON file keeping round state across restarts")
     ap.add_argument("--webhook", help="POST alerts as JSON to this URL")
     ap.add_argument("--status", help="JSON file the round's key figures are written to (daily report)")
-    ap.add_argument("--stall-rounds", type=int, default=12,
-                    help="alert when the queue waits on liquidity for more rounds than this")
+    ap.add_argument("--propose-every", type=int, default=86_400,
+                    help="propose a valuation when a request has waited this many seconds since the last settlement")
+    ap.add_argument("--repropose-every", type=int, default=900,
+                    help="least seconds between two proposals when a new NAV overtakes the pending one")
+    ap.add_argument("--settle-delay", type=int, default=3600,
+                    help="alert when a proposed valuation is not settled after this many seconds")
+    ap.add_argument("--redeem-wait-days", type=float, default=3,
+                    help="alert when a redemption has waited for liquidity for more than this many days")
     ap.add_argument("--min-xlm", type=float, default=50.0, help="alert below this reporter XLM balance")
     ap.add_argument("--allow-stale-nav", action="store_true",
                     help="relay even when the partner's fund NAV is older than 14 days (testnet staging)")
@@ -1354,6 +1353,16 @@ def main():
                     help="smallest USDC amount the sweep allocates or dispatches (mainnet: at least 1000)")
     ap.add_argument("--sweep-every", type=int, default=3600,
                     help="seconds between two investment decisions (each invests what waits if >= --sweep-min)")
+    ap.add_argument("--sweep-max-wait", type=int, default=86_400,
+                    help="seconds after which an amount under --sweep-min leaves too")
+    ap.add_argument("--sweep-floor", type=float, default=10.0,
+                    help="USDC under which nothing leaves, however long it waits (dust)")
+    ap.add_argument("--settler", help="watch: identity of the vault's settler; settles the valuations it can verify")
+    ap.add_argument("--max-picks", type=int, default=epochs.MAX_PICKS,
+                    help="watch: most redemptions paid by one settlement")
+    ap.add_argument("--tolerance-bps", type=float, default=10,
+                    help="largest gap between a proposed valuation and the one computed here: past it the watchdog "
+                         "does not settle, and the keeper replaces its proposal")
     ap.add_argument("--guardian", help="identity of the guardian: freezes on a Safe/adapter gap")
     ap.add_argument("--cycle-state", default="cycle-state.json",
                     help="partner_cycle state file (a redemption in flight is not a gap)")
@@ -1362,8 +1371,8 @@ def main():
     ap.add_argument("--recon-rounds", type=int, default=2,
                     help="consecutive breaching rounds before the guardian freezes")
     ap.add_argument("--watch", action="store_true",
-                    help="watchdog mode (separate machine, guardian key only): reconciliation and keeper "
-                         "liveness, nothing else")
+                    help="watchdog mode (separate machine, guardian and settler keys): reconciliation, NAV check, "
+                         "keeper liveness, settlement, nothing else")
     ap.add_argument("--rpcs", help="comma-separated Ethereum RPCs replacing the deployment's (watchdog: its own set)")
     ap.add_argument("--silent-after", type=int, default=3 * 3600,
                     help="watch: alert when the fund share price is older than this (keeper down)")

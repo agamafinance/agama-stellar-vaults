@@ -42,8 +42,8 @@ RUNBOOK = "docs/RUNBOOK.md"
 CATALOG = {
     # --- the vault or a price is frozen
     "feed.halted": (URGENT, "Le prix du fonds est gelé : le vault est gelé",
-                    "Le prix a bougé au-delà de la borne autorisée, ou le guardian l'a arrêté. Dépôts, file et "
-                    "allocation sont bloqués ; les réclamations (claim) marchent toujours.",
+                    "Le prix a bougé au-delà de la borne autorisée, ou le guardian l'a arrêté. Valorisations, "
+                    "règlements et allocation sont bloqués.",
                     f"Le multisig vérifie la NAV sur Ethereum, enregistre une éventuelle perte, puis force_price "
                     f"et unpause ({RUNBOOK}).", True),
     "feed.empty": (URGENT, "Le prix du fonds n'a jamais été ouvert",
@@ -60,7 +60,7 @@ CATALOG = {
                       "Un écart dure et cette machine n'a pas la clé du guardian.",
                       "Vérifier que le watchdog tourne (c'est lui qui gèle), sinon le multisig met en pause.", False),
     "vault.valuation": (URGENT, "Le vault ne sait plus calculer sa valeur",
-                        "total_assets échoue : dépôts et file sont bloqués.",
+                        "Une vue du vault échoue : aucune valorisation ne peut être proposée ni réglée.",
                         "Lire le détail (souvent un prix périmé ou gelé) et suivre le runbook.", True),
     # --- money in the wrong place
     "recon.gap": (URGENT, "Le Safe et l'adaptateur ne concordent pas",
@@ -89,7 +89,7 @@ CATALOG = {
     "adapter.unbooked": (WATCH, "Des USDC reçus ne sont pas enregistrés",
                          "L'adaptateur a reçu des USDC d'un rachat qui ne sont pas encore comptés.",
                          "L'operator enregistre la réception (runbook).", True),
-    "partner.queue_short": (URGENT, "La file attend des USDC et il n'y a rien à racheter",
+    "partner.queue_short": (URGENT, "Des rachats attendent des USDC et il n'y a rien à racheter",
                             "Des rachats attendent mais l'adaptateur ne détient plus de parts du fonds.",
                             "Vérifier où est l'argent (en transit ? perte ?) avant toute autre action.", True),
     # --- prices
@@ -107,12 +107,11 @@ CATALOG = {
                   "vault gèlera quand le prix sera trop vieux.", "Contacter le partenaire.", True),
     "nav.read": (WATCH, "Lecture de la NAV impossible",
                  "Les RPC Ethereum ne sont pas d'accord (même après une seconde lecture) ou pas assez nombreux : le "
-                 "prix n'est pas relayé et, si c'est au démarrage du tour, le tour s'arrête (rachats payés au "
-                 "tour suivant).",
+                 "prix n'est pas relayé et aucune valorisation n'est proposée ni réglée ce tour-ci.",
                  "Rien si c'est ponctuel ; si ça dure, le détail dit quel RPC répond autrement : le retirer de "
                  "partner.rpcs (deployments/*.json) ou de WATCH_RPCS.", True),
     "price.age": (URGENT, "Le prix du fonds va bientôt être trop vieux",
-                  "Le dernier prix publié approche la limite : au-delà, les dépôts s'arrêtent.",
+                  "Le dernier prix publié approche la limite : au-delà, le vault ne peut plus se valoriser.",
                   "Vérifier que le keeper publie (logs Fly) et que le reporter a des XLM.", True),
     "price.held": (INFO, "Baisse du prix détectée, en attente de confirmation",
                    "Une baisse ou un gros mouvement de la NAV est retenu un tour, pour être relu sur un bloc plus "
@@ -141,7 +140,7 @@ CATALOG = {
                     "dans WATCH_RPCS, ou vérifier partner.matchingEngine dans le fichier de déploiement.", True),
     "rpc.low": (URGENT, "Presque plus de RPC Ethereum",
                 "Il reste juste le minimum de RPC Ethereum qui répondent (ou moins) : un de plus qui tombe et la "
-                "NAV n'est plus lue, donc plus de prix relayé ni de rachats payés.",
+                "NAV n'est plus lue, donc plus de prix relayé ni de règlement.",
                 "Remplacer les RPC en panne (liste ci-dessous) dans deployments/*.json partner.rpcs (keeper) ou "
                 "WATCH_RPCS (watchdog), puis redéployer.", True),
     "rpc.down": (WATCH, "Des RPC Ethereum ne répondent plus",
@@ -181,14 +180,57 @@ CATALOG = {
                     "Les achats et ventes du fonds ont utilisé plus de 80 % de la marge de pertes autorisée sur la fenêtre en cours. "
                     "Au-delà, les opérations sont refusées.",
                     "Vérifier les derniers achats et ventes (prix, slippage).", True),
-    "queue.stalled": (WATCH, "Des rachats attendent depuis longtemps",
-                      "La file attend des USDC depuis plus de 3 h.",
-                      "Vérifier que le rachat chez le partenaire est parti (cycle partenaire).", True),
-    "queue.held": (WATCH, "Des rachats payables sont retenus",
-                   "La caisse peut payer la file, mais le keeper ne paie que dans un tour où la NAV du fonds et le "
-                   "Safe ont été vérifiés. Depuis plus d'une heure, aucun tour n'a pu le faire.",
-                   "Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur).",
-                   True),
+    # --- epochs: valuation, settlement, claims
+    "valuation.pending": (URGENT, "Une valorisation proposée n'est pas réglée",
+                          "Le keeper a proposé une valorisation et le watchdog ne l'a pas réglée dans le délai prévu. "
+                          "Les demandes figées ne sont ni servies ni annulables, et rien n'est investi en attendant.",
+                          "Lire les alertes du watchdog (règlement refusé, écart de valorisation) et vérifier qu'il "
+                          f"tourne ; sinon le multisig règle lui-même ({RUNBOOK}, section 7).", True),
+    "valuation.mismatch": (URGENT, "La valorisation proposée ne correspond pas à celle du watchdog",
+                           "Le watchdog a recalculé la valeur du vault avec la NAV publiée par le partenaire et trouve "
+                           "un autre chiffre. Il ne règle pas. Si le partenaire vient de publier une NAV, le keeper "
+                           "repropose tout seul en 15 à 30 min ; sinon, clé du keeper compromise ?",
+                           "Si ça dure plus de 30 min : comparer les deux chiffres du détail avec la NAV sur Ethereum. Si la proposition est "
+                           f"fausse, changer la clé du keeper ; si elle est juste, le multisig règle ({RUNBOOK}, "
+                           "section 7).", True),
+    "valuation.replaced": (WATCH, "Une valorisation est reproposée sans cesse",
+                           "Le keeper remplace sa proposition quand la NAV change avant le règlement. Il l'a fait plus de "
+                           "3 fois sans qu'aucune ne soit réglée.",
+                           "Regarder pourquoi le watchdog ne règle pas (ses alertes, ses logs) et si la NAV du "
+                           "partenaire bouge vraiment aussi souvent.", True),
+    "valuation.gap": (URGENT, "Valorisation refusée : trop loin de la valeur calculée par le vault",
+                      "La valeur à la NAV publiée par le partenaire s'écarte de la valeur calculée par le vault au prix "
+                      "de l'oracle de plus que la borne max_nav_gap_bps. Aucun règlement n'est possible tant que "
+                      "l'écart dure.",
+                      "Vérifier la NAV sur Ethereum et le prix sur Stellar. Une forte hausse se résorbe en 7 jours "
+                      "(lissage de l'oracle) ; si la NAV est juste, le multisig peut relever la borne avec "
+                      "set_max_nav_gap_bps.", True),
+    "valuation.refused": (URGENT, "Valorisation refusée par le vault",
+                          "Le vault a refusé la proposition du keeper pour une autre raison que l'écart avec sa propre "
+                          "valeur : variation du prix de la part hors des garde-fous, vault en pause, clé non "
+                          "autorisée.",
+                          "Lire le code d'erreur du détail. Si la variation est réelle (perte de crédit), le multisig "
+                          "propose avec owner_propose_valuation.", True),
+    "valuation.held": (WATCH, "Une valorisation est due mais retenue",
+                       "Le keeper ne propose que dans un tour où la NAV du fonds et le Safe ont été vérifiés, et une "
+                       "fois la valorisation précédente expirée. Depuis plus d'une heure, aucun tour n'a pu le faire.",
+                       "Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur, "
+                       "valorisation encore valide que le watchdog doit expirer).", True),
+    "settle.failed": (WATCH, "Le règlement d'une valorisation n'a pas eu lieu",
+                      "Le watchdog n'a pas pu vérifier la valorisation proposée (pas assez de RPC d'accord, Safe non "
+                      "vérifié, clé du settler absente) ou la transaction a été refusée. Il réessaie au tour suivant.",
+                      "Rien si c'est ponctuel ; sinon lire la raison dans le détail : RPC de WATCH_RPCS, secret "
+                      "SETTLER_KEY, XLM du compte settler.", True),
+    "redeem.waiting": (WATCH, "Des rachats attendent des USDC depuis plusieurs jours",
+                       "Les USDC disponibles ne couvrent pas les demandes de rachat, et la plus ancienne attend depuis "
+                       "plus longtemps que le délai prévu (REDEEM_WAIT_DAYS).",
+                       "Vérifier que le rachat chez le partenaire est parti (cycle partenaire, plafond du jour, "
+                       "fenêtre du partenaire).", True),
+    "claim.failed": (WATCH, "Des versements aux déposants échouent",
+                     "Le keeper n'arrive pas à remettre des agUSD ou des USDC réglés à leur destinataire. L'argent reste "
+                     "réservé pour lui dans le vault ; les autres versements continuent.",
+                     "Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même "
+                     "plus tard.", True),
     "health.error": (WATCH, "Un contrôle de santé a échoué",
                      "Le keeper n'a pas pu lire un indicateur.", "Lire le détail ; souvent un RPC.", False),
     # --- the partner cycle
@@ -200,7 +242,7 @@ CATALOG = {
                           "Les USDC restent en transit ; le cycle réessaie au tour suivant.",
                           "Lire le détail si ça se répète.", True),
     "partner.redeem": (WATCH, "Le rachat chez le partenaire a échoué",
-                       "La file peut attendre plus longtemps ; le cycle réessaie au tour suivant.",
+                       "Les rachats attendent plus longtemps ; le cycle réessaie au tour suivant.",
                        "Lire le détail si ça se répète.", True),
     "partner.preflight": (WATCH, "Le partenaire n'est pas utilisable",
                           "Contrats du partenaire en pause, ou compte non autorisé : rien n'est envoyé.",
@@ -458,9 +500,9 @@ def summary(path, now=None):
         gap = st["adapter_units"] - st.get("in_flight", 0) - st.get("safe_shares", 0)
         lines.append(f"Safe {fnum(st.get('safe_shares', 0), 6)} parts, adaptateur {fnum(st['adapter_units'], 6)} "
                      f"unités : {'concordent' if abs(gap) <= 1e-6 else f'écart de {fnum(gap, 6)}'}")
-    if st.get("queue_shares") is not None:
-        q = st["queue_shares"]
-        lines.append("File de rachat : vide" if q == 0 else f"File de rachat : {fnum(q)} agUSD en attente")
+    if st.get("pending_deposits") is not None:
+        lines.append(f"Demandes en attente : {fnum(st['pending_deposits'])} USDC de dépôts, "
+                     f"{fnum(st.get('queue_shares', 0))} agUSD de rachats")
     if st.get("reporter_xlm") is not None:
         lines.append(f"XLM du reporter : {fnum(st['reporter_xlm'])}")
     if not st:

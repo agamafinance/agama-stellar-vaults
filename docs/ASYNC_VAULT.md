@@ -207,6 +207,32 @@ settlements are close: a weekly NAV step of +0.19% (10%/yr) settled one day afte
 5. The keeper claims settled requests on behalf of their controllers, then allocates the newly liquid USDC. An amount
    under the sweep minimum still leaves after a maximum wait (24 h by default), so a small deposit never stays idle.
 
+Readings the scripts rely on (`scripts/epochs.py`), where the interface above leaves a choice:
+
+- **Finding the controllers.** `deposit_request_bounds()` / `redeem_request_bounds() -> (u64, u64)` (first, next) and
+  `deposit_request_at(seq)` / `redeem_request_at(seq) -> Option<{controller, epoch, requested_at}>`, `None` for a gap.
+  Amounts come from the four `*_request(controller)` views. Increasing a request moves it to the back; a partial
+  payment keeps its number, so the sequence is the order redemptions are paid in. A settled deposit stays listed until
+  claimed; a redemption paid whole leaves the list, so the keeper takes its controller from the `redeem_picked` events
+  and keeps it in its state until claimed.
+- **Frozen or not.** `epoch_ids()` returns the epochs now open: a request is frozen when its epoch is lower, and only
+  while a proposal is pending. The watchdog reads the requests again just before it builds the picks.
+- **`redeem_picks`** is a `Vec<(Address, i128)>` (controller, shares), strictly ascending in the host's address order:
+  accounts before contracts, then raw key bytes, not the text of the address. At most `MAX_PICKS` (30) per settlement;
+  the others wait for the next one.
+- **Mode.** `Both` when a redemption is paid (with or without frozen deposits), else `Deposit` when deposits are frozen,
+  else `None`.
+- **A proposal overtaken by a NAV.** A new proposal replaces the pending one and freezes again. The keeper replaces its
+  own when the value it computes is further from it than the watchdog's tolerance, at most every `REPROPOSE_EVERY`
+  (15 min). It never replaces one made by the owner.
+- **When a valuation is due:** the partner's NAV timestamp is later than that of the last settled valuation, or a
+  request has waited `PROPOSE_EVERY` (24 h) since it was made and since the last settlement. Redemptions alone, with no
+  USDC to pay any, do not make one due.
+- **Who expires a fresh valuation.** Only the settler or the owner can, so the watchdog does it (`expire_total_assets(caller)`) when it finds, from its
+  own reads, that a valuation is due. The keeper then proposes at its next round.
+- **Claims:** `operator` is the keeper's own address, `receiver` the controller.
+- **Adapters other than the partner's** count at their on-chain `total_value()`.
+
 ## App
 
 - Deposit: "Request deposit" (pending, cancellable before freeze), then "Claim agUSD" (the keeper usually claims for
