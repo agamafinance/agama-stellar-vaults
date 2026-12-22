@@ -138,53 +138,77 @@ def p_impaired_monotonic(s):
     return Implies(impaired(S1, T2), impaired(S2, T1))
 
 
-# ------------------------------------------------------------------ queue
-# One `process` step on the head request (shares sh, quote q): it is paid
-# min(floor(sh*(T+1)/(S+1)), q) if that fits in liquid L, then T, S, L
-# move by what was paid (queue.rs: `process`).
+# ------------------------------------------------------------------ settlements
+# settlement.rs, requests.rs: a side is settled in bulk at (T, S), then each
+# request is priced on its own at the same (T, S).
 
 
-def queue_step(s):
-    T, S, L, sh, q = Ints("T S L sh q")
-    s.add(0 <= L, L <= T, 0 < sh, sh <= S, q >= 0)
-    s.add(Not(impaired(S, T)))  # `process` pays nothing while impaired
-    worth = floor_div(s, sh * (T + 1), S + 1, "worth")
-    paid = If(worth < q, worth, q)
-    s.add(paid <= L)  # otherwise the loop breaks
-    return T, S, L, sh, q, worth, paid
+def p_claims_le_settlement(s):
+    # floor(x*k) + floor(y*k) <= floor((x+y)*k), both ways of the price
+    T, S, x, y = Ints("T S x y")
+    nonneg(s, T, S, x, y)
+    a = floor_div(s, x * (T + 1), S + 1, "a")
+    b = floor_div(s, y * (T + 1), S + 1, "b")
+    both = floor_div(s, (x + y) * (T + 1), S + 1, "both")
+    return a + b <= both
 
 
-def p_queue_paid_le_quote(s):
-    T, S, L, sh, q, worth, paid = queue_step(s)
-    return And(paid >= 0, paid <= q, paid <= worth, L - paid >= 0)
+def p_fees_ge_settlement(s):
+    # the fee of the parts, rounded up one by one, covers the fee of the whole
+    x, y, bps = Ints("x y bps")
+    nonneg(s, x, y, bps)
+    s.add(bps <= 200)
+    a = ceil_div(s, x * bps, BPS, "a")
+    b = ceil_div(s, y * bps, BPS, "b")
+    both = ceil_div(s, (x + y) * bps, BPS, "both")
+    return And(a + b >= both, a <= x, both <= x + y)
 
 
-def p_queue_price_never_falls(s):
-    # Remaining holders: (T - paid + 1) / (S - sh + 1) >= (T + 1) / (S + 1).
-    T, S, L, sh, q, worth, paid = queue_step(s)
-    return (T - paid + 1) * (S + 1) >= (T + 1) * (S - sh + 1)
+def p_redeem_le_assets(s):
+    T, S, x = Ints("T S x")
+    nonneg(s, T, S, x)
+    s.add(x <= S)
+    return floor_div(s, x * (T + 1), S + 1, "a") <= T
 
 
-def p_queue_quote_ge_min(s):
-    # `request` refuses quotes below MIN_REQUEST_ASSETS; the quote is the
-    # floor value at request time, never more than the shares were worth.
-    T, S, sh = Ints("T S sh")
-    nonneg(s, T, S)
-    s.add(sh > 0)
-    quote = floor_div(s, sh * (T + 1), S + 1, "quote")
-    s.add(quote >= 10_000_000)
-    return quote * (S + 1) <= sh * (T + 1)
+def p_deposit_price_never_falls(s):
+    # (T + a + 1) / (S + sh + 1) >= (T + 1) / (S + 1)
+    T, S, a = Ints("T S a")
+    nonneg(s, T, S, a)
+    sh = floor_div(s, a * (S + 1), T + 1, "sh")
+    return (T + a + 1) * (S + 1) >= (T + 1) * (S + sh + 1)
 
 
-def p_cancel_delay(s):
-    # cancel is refused while seq < saturating(ledger + delay), u32 range,
-    # delay <= MAX_CANCEL_DELAY_LEDGERS; once it passes, ledger + delay <= seq.
-    seq, ledger, delay = Ints("seq ledger delay")
-    U32 = 2**32 - 1
-    s.add(0 <= seq, seq <= U32, 0 <= ledger, ledger <= seq, 0 <= delay, delay <= 17_280)
-    unlock = If(ledger + delay > U32, U32, ledger + delay)
-    allowed = Not(seq < unlock)
-    return Implies(allowed, Or(seq - ledger >= delay, seq == U32))
+def p_redeem_price_never_falls(s):
+    # (T - paid + 1) / (S - x + 1) >= (T + 1) / (S + 1)
+    T, S, x = Ints("T S x")
+    nonneg(s, T, S, x)
+    s.add(x <= S)
+    paid = floor_div(s, x * (T + 1), S + 1, "paid")
+    return (T - paid + 1) * (S + 1) >= (T + 1) * (S - x + 1)
+
+
+def p_partial_claim(s):
+    # requests.rs `part`: taking x of the claim's shares pays floor(assets *
+    # x / shares); what is left per share never falls below what was
+    assets, shares, x = Ints("assets shares x")
+    nonneg(s, assets, x)
+    s.add(shares > 0, x <= shares)
+    paid = floor_div(s, assets * x, shares, "paid")
+    return And(paid <= assets, (assets - paid) * shares >= assets * (shares - x),
+               Implies(x == shares, paid == assets))
+
+
+def p_guardrails_widen(s):
+    cur, nxt, t, up, low = Ints("cur nxt t up low")
+    nonneg(s, cur, nxt, up)
+    s.add(t > 0, low <= 0)
+    change = (nxt - cur) * BPS * 31_536_000
+
+    def ok(t):
+        return And(change <= cur * t * up, change >= cur * t * low)
+
+    return Implies(ok(t), ok(t + 1))
 
 
 # ------------------------------------------------------------------ value_of
@@ -354,10 +378,13 @@ if __name__ == "__main__":
     prove("vault: withdraw burns shares worth >= assets", p_withdraw_redeem)
     prove("vault: deposit never impairs", p_deposit_never_impairs)
     prove("vault: impaired monotonic (less total, more supply)", p_impaired_monotonic)
-    prove("queue: paid <= quote, <= value now, <= liquid", p_queue_paid_le_quote)
-    prove("queue: processing never lowers the remaining share price", p_queue_price_never_falls)
-    prove("queue: a quote is the floor value at request time", p_queue_quote_ge_min)
-    prove("queue: cancel allowed only after the delay", p_cancel_delay)
+    prove("settle: the claims never exceed the settlement", p_claims_le_settlement)
+    prove("settle: the fees of the claims cover the settlement's", p_fees_ge_settlement)
+    prove("settle: a redemption never exceeds the assets", p_redeem_le_assets)
+    prove("settle: a deposit never lowers the share price", p_deposit_price_never_falls)
+    prove("settle: a redemption never lowers the remaining share price", p_redeem_price_never_falls)
+    prove("claim: a part never costs the rest", p_partial_claim)
+    prove("guardrails: widen with time", p_guardrails_widen)
     prove("value_of: monotonic in units and price (any scale)", p_value_of_monotonic)
     prove("value_of: no i128 overflow at realistic bounds", p_value_of_no_overflow)
     prove("engine: within == (v <= floor(cap*total/BPS))", p_within)

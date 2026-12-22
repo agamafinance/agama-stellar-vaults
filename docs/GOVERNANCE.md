@@ -33,15 +33,46 @@ by the owner on three contracts:
 
 | Contract | Guardian call | Effect | Undone by (owner only) |
 | --- | --- | --- | --- |
-| oracle | `halt(guardian, asset)` | the feed returns no price: the vault cannot value the adapter, deposits and exits stop, claims still pay | `force_price` |
+| oracle | `halt(guardian, asset)` | the feed returns no price: the vault cannot value the adapter: no valuation is proposed or settled; claims still pay | `force_price` |
 | engine | `guardian_pause(guardian)` | `allocate` stops; `deallocate` keeps working, so capital can always come back | `unpause` |
-| vault | `guardian_pause(guardian)` | deposits, queue requests and processing stop; claims and agUSD transfers work | `unpause` |
+| vault | `guardian_pause(guardian)` | requests, cancellations, claims, proposals, settlements and synchronous operations stop; agUSD transfers work | `unpause` |
 
 All three are idempotent, so a repeated alarm never fails. A leaked guardian key can stop the system, never move or
 price anything. `set_guardian(None)` removes it: if the guardian key itself is suspect, remove it first, then
 `unpause`, or it pauses again right after. The guardian does not stop the operator's booking calls
 (`confirm_subscription`, `receive_redemption`, `book_received`); every fill stays within the slippage band and the
 loss budget, and bad units are removed with `write_off_units` (below).
+
+## The vault's settings
+
+Roles, each set by the owner with an event:
+
+| Role | Key | Can | Cannot |
+| --- | --- | --- | --- |
+| valuation manager (`set_valuation_manager`) | `agv-keeper`, keeper machine | propose a valuation within `max_nav_gap_bps` of the live one and inside the guardrails; this freezes the requests | settle |
+| settler (`set_settler`) | `agv-settler`, watchdog machine | settle the proposed number, choose the redemptions paid, expire a fresh valuation, close a closing vault | propose, or settle another number |
+| fee receiver (`set_fee_receiver`) | the multisig on testnet | hold the fee shares | |
+
+The two keys stay on two machines. The owner can take either role at any time by naming its own address. To settle a
+real loss beyond the guardrails the owner calls `owner_propose_valuation`; the settler still settles it. The cross-check
+applies to the owner too: `force_price` first when the oracle does not show the loss.
+
+| Setting | Deployed | Bounds |
+| --- | --- | --- |
+| `set_sync_mode` | `None`: requests only | reversible until `set_async_only`, which is final |
+| `set_total_assets_lifespan` | 0 | at most 15 days; no proposal while the valuation is fresh |
+| `set_guardrails`, `set_guardrails_active` | +100% / −50% a year, active | basis points a year since the last settlement |
+| `set_max_nav_gap_bps` | 50 | 10000 = no cross-check |
+| `set_redeem_cherry_pick` | on | |
+| `set_max_cap` | none | 0 closes deposits, exits stay open |
+| `set_min_deposit`, `set_min_redeem` | 1 USDC, 1 agUSD | not negative; a high `min_redeem` keeps small holders out of redemptions |
+| `set_fee_rates` | every rate 0 | management 5% a year, performance 30%, entry 2%, exit 2%, haircut 2% |
+
+**The exit rate can only decrease after deployment.** It is set by the constructor (`FEE_EXIT_BPS` in
+`scripts/deploy-testnet.sh`). Deployed at 0, as the scripts do by default, the vault can never charge an exit fee. The
+other four rates can go up later, within their caps.
+
+`initiate_closing` cannot be undone: no request is accepted afterwards, and the vault waits for `close`.
 
 ## Repairs (owner, vault paused)
 
@@ -66,7 +97,7 @@ Lowering a cap blocks new money; what the adapter holds still comes back (`deall
 Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter needs no price, a funded one does.
 
 **The Etherfuse cap stays at 0% for now.** The adapter has the private-credit protections (loss budget on every fill,
-no dispatch while paused or while the queue waits, `recognise_bonds` only while paused), its own operator key and a
+no dispatch while paused or of what redemption requests need, `recognise_bonds` only while paused), its own operator key and a
 300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
 `set_max_transit`, 0 by default. Its price is trusted (no confirmer, docs/NAV_PROTECTION.md): the keeper relays
 Etherfuse's own price (`bond_relay`) once the feed is open, bounded and refused when stale; a stale bond price stops
@@ -104,9 +135,8 @@ NAV read on Ethereum through its own providers (`WATCH_RPCS`): the keeper relays
 smooths rises below it, so a Stellar price above the NAV (a forged rise, or a fall not relayed) freezes after
 45 minutes, and a gap of 50 bps either way freezes at once; a price 25 bps below for 45 minutes alerts. The same key
 is the oracle's **confirmer** (docs/NAV_PROTECTION.md): a rise the reporter proposes applies only when the watchdog
-confirms it within 2 bps of the NAV it reads, and a fall reaches deposits only once it accepts it. The reporter key
-alone can no longer raise the price; a stopped watchdog leaves the last confirmed price ageing until the vault's
-freshness gate (6 h) stops deposits. The keeper itself still reconciles every round and alerts on a gap
+confirms it within 2 bps of the NAV it reads. The reporter key alone cannot raise the price; a stopped watchdog also
+settles nothing, so no request is served at an old price. The keeper itself still reconciles every round and alerts on a gap
 (above 0.2% a notice, above 2% a breach), without the power to freeze. A compromised keeper machine can no longer
 both cause a gap and suppress the freeze.
 

@@ -36,6 +36,9 @@ final; change them here first.
 1. **Cross-check of the proposal.** `propose_valuation(total_assets)` reverts unless it is within `max_nav_gap_bps`
    (owner-set, default 50, max 10000 = off) of the live on-chain valuation: free vault USDC + the engine's deployed
    value at the oracle price. A compromised valuation key cannot settle an invented number even with the settler.
+   The check runs again in `settle` and `close`, so a proposal left pending while the assets moved is not settled at
+   the old price. With no share out, the live valuation and the only accepted proposal are 0: USDC sent to an empty
+   vault does not set the price of the first deposit.
 2. **Claim on behalf.** Anyone may claim a claimable deposit or redemption **to the controller itself** (`receiver ==
    controller`), so the keeper can deliver shares and USDC without the user coming back. Any other receiver needs the
    controller or its operator.
@@ -77,6 +80,47 @@ These bind over anything looser elsewhere in this document.
    `total_assets`. Then `redeem` pays any holder at the final price without a request.
 9. **Pause** stops requests, cancellations, claims, proposals, settlements and sync operations.
 
+## Details fixed by the contract
+
+- **Claims are already priced.** A settled request becomes a claim: an amount of assets against an amount of shares,
+  fee taken off. A partial pick adds to the claim and leaves the rest of the request waiting, so two picks at two prices
+  are each paid at their own, and the claim can be taken while the rest waits. Part of a claim is paid pro rata,
+  rounded against the claimer; the whole claim is paid whole.
+- **One rule for frozen requests.** Both sides, standby or not: a request is frozen while a proposal is pending and its
+  epoch is not the open one. It can then be neither cancelled nor increased. A proposal settled without it lets it go.
+- **Increasing a request** dates it again and sends it to the back of the list: added shares never gain a place.
+- **Requests only in one's own name.** Every request, new or increased, on both sides, needs `owner == controller` or an
+  `owner` the controller approved as operator (`NotOperator`). This is stricter than the reference, which accepts any
+  controller: a controller has one request per side, so with one stroop anyone could take that place until the next
+  settlement, or have its claim paid at a moment it did not choose.
+- **Minimums.** `min_deposit` (1 USDC) and `min_redeem` (1 agUSD) apply to the request as stored, after the addition. Each
+  settled request costs a claim and each redemption a pick: without them, dust from throwaway accounts would hold back
+  the honest exits behind it. A smaller position leaves through the Soroswap pool or a transfer. What a partial pick
+  leaves may be smaller and is still paid. A closed vault has no minimum.
+- **Switching cherry-pick** keeps the requests already made in their kind. A controller with a request of the other
+  kind cancels it or waits for its settlement (`OnlyOneRequest`).
+- **Pick order** is the host's address order: accounts before contracts, then the raw 32 bytes. It is not the order of
+  the text form, where `C...` sorts before `G...`.
+- **Size of a settlement.** At most 55 picks fit in a mainnet transaction with every fee at 0, and 50 with every fee on:
+  the 16,384 bytes of events bind first (`tests/integration/src/cost.rs`). 45 is safe in both cases. Deposits and requests settled with their epoch cost the
+  same whatever their number.
+- **Guardrails** are in basis points a year, on 365 days. They do not apply while no share exists.
+- **Fees.** The constructor takes the five first rates. **The exit rate can only decrease after deployment: deployed at
+  0, the exit fee stays off for good.** The deploy scripts take it as a parameter (`FEE_EXIT_BPS`, 0 by default,
+  mandatory on mainnet). Changing the rates starts the management fee over from that moment: a new rate never reaches
+  back, and the owner settles first to keep what the old one earned. Management and performance fees round down; entry,
+  exit and haircut round up.
+- **Lifespan** is at most 15 days.
+- **A written-off vault** (share price below 1% of par) takes no synchronous deposit and settles no deposit request
+  (`NoAssets`): shares at almost nothing would take any recovery from the holders. The proposal is settled without that
+  side and the depositors cancel. `close` leaves them out by itself, and they cancel afterwards.
+- **Closing** also refuses new deposit requests and any release to the engine. Once closed, `total_assets()` is the
+  USDC left for the holders, so what comes home late reaches them. Redeeming for someone else then needs its operator
+  approval or its allowance: it is not a claim.
+- **Synchronous redemptions** take liquid USDC even while redemption requests wait.
+- **A donation** counts at the next settlement. One large enough can put the live valuation out of the guardrails; the
+  owner then proposes, and the holders keep the donation.
+
 ## Contract interface (vault)
 
 Amounts in the asset's units (USDC, 7 dp) and shares (7 dp). `controller` owns the request; `owner` gives the
@@ -85,24 +129,40 @@ asset or shares.
 Requests and claims:
 - `request_deposit(assets, controller, owner) -> u64` (request id = epoch id); `owner.require_auth()`; USDC to the vault, counted as pending, not liquid
 - `request_redeem(shares, controller, owner) -> u64`; shares into the vault's custody
-- `cancel_request_deposit(controller)`, `cancel_request_redeem(controller)`: only while the request's epoch is not frozen
+- `cancel_request_deposit(controller)`, `cancel_request_redeem(controller)`; signed by the controller; refused while frozen
+  (rule 6)
 - `pending_deposit_request(controller) -> i128`, `claimable_deposit_request(controller) -> i128` (assets)
 - `pending_redeem_request(controller) -> i128`, `claimable_redeem_request(controller) -> i128` (shares)
 - SEP-56 `deposit(assets, receiver, from, operator)` and `mint(shares, receiver, from, operator)` claim deposit
   requests of controller `from`; `redeem(shares, receiver, owner, operator)` and `withdraw(assets, receiver, owner,
   operator)` claim redemptions of controller `owner`
 - `set_operator(controller, operator, approved)`, `is_operator(controller, operator) -> bool`
+- `open_requests(controller) -> (Option<Request>, Option<Request>)`: what waits, deposit then redemption, with
+  `amount`, `epoch`, `requested_at`, `standby`, `seq`
+
+Open requests, oldest first, whatever their age:
+- `deposit_request_bounds() -> (u64, u64)`, `redeem_request_bounds() -> (u64, u64)`: `(first, end)`, every open request
+  has its number in `first..end`
+- `deposit_request_at(seq) -> Option<RequestRef>`, `redeem_request_at(seq) -> Option<RequestRef>`, with
+  `RequestRef { controller, epoch, requested_at }`; `None` for a number that is gone
+- A request takes the next number when it is made or increased. A partial pick keeps it. The entry goes away when the
+  request is claimed, cancelled or picked whole; a settled deposit is listed until its claim. Numbers are stored in
+  pages of 32: a page of gaps is skipped in one step, at most 4 pages a call, so nobody can make a call expensive
 
 Valuation and settlement:
 - `propose_valuation(total_assets)`: valuation manager; freezes the pending requests; checks the cross-check
 - `owner_propose_valuation(total_assets)`: owner; same without the guardrails
-- `expire_total_assets()`: settler or owner
-- `settle(total_assets, mode, redeem_picks)`: settler; `mode` in `Deposit | Redeem | Both | None` (None: valuation only); must equal
+- `expire_total_assets(caller)`: `caller` is the settler or the owner, and signs (a Soroban contract cannot tell which of
+  two addresses signed without being told)
+- `settle(total_assets, mode, redeem_picks)`: settler; `redeem_picks` is a `Vec<(Address, i128)>` (controller, shares); `mode` in `Deposit | Redeem | Both | None` (None: valuation only); must equal
   the proposal; takes management and performance fees; settles the chosen sides; sets
   `total_assets_expiration = now + lifespan` unless async-only
+- `close(total_assets)`: settler, after `initiate_closing`; the final settlement (rule 8)
 - views: `total_assets()` (settled), `live_valuation()`, `proposed_valuation() -> Option<i128>`,
   `epoch_ids() -> (deposit_epoch, redeem_epoch)`, `settle_data(settle_id)`, `is_total_assets_valid()`,
-  `is_sync_deposit_allowed()`, `is_sync_redeem_allowed()`, `total_assets_expiration()`
+  `is_sync_deposit_allowed()`, `is_sync_redeem_allowed()`, `total_assets_expiration()`, `last_settlement()`, `state()`,
+  `epoch_settle_id(epoch)`, `settle_ids()`, `pending_assets()`, `pending_shares()`, `reserved_assets()`, and one view per
+  setting (`settler()`, `sync_mode()`, `fee_rates()`, `max_nav_gap_bps()`, ...)
 
 Synchronous paths:
 - `sync_deposit(assets, receiver, from) -> i128` at the stored valuation, increases `total_assets`
@@ -111,19 +171,24 @@ Synchronous paths:
 
 Owner (multisig): `set_valuation_manager`, `set_settler`, `set_sync_mode`, `set_total_assets_lifespan`,
 `set_async_only` (irreversible), `set_guardrails(upper_rate, lower_rate)`, `set_guardrails_active`,
-`set_fee_rates`, `set_fee_receiver`, `set_max_cap`, `set_min_deposit`, `set_max_nav_gap_bps`, `initiate_closing`,
-`set_engine`, `set_guardian`, pause/unpause. Guardian: pause only.
+`set_fee_rates`, `set_fee_receiver`, `set_max_cap`, `set_min_deposit`, `set_min_redeem`, `set_max_nav_gap_bps`, `initiate_closing`,
+`set_engine`, `set_guardian`, `set_redeem_cherry_pick`, pause/unpause. Guardian: pause only. `set_max_cap(0)` closes
+deposits and leaves exits open.
+
+Constructor: `owner, asset, name, symbol, valuation_manager, settler, fee_receiver, fee_rates`. The other settings start
+at the launch values below.
 
 Liquidity seen by the engine: `liquid_assets()` = vault USDC − pending deposit USDC − USDC reserved for settled,
-unclaimed redemptions. Pending deposits become liquid only when settled.
+unclaimed redemptions. Pending deposits become liquid only when settled. `release` gives the engine only what the
+redemption requests do not need, and `queue_shortfall_given(deployed)` tells the adapters what to keep back for them.
 
 Removed with the queue: `process_redeems`, `process_overdue`, `open_after`, `cancel_delay`, `queue_bounds`,
-`redeem_request`, `claim`, `claimable`, `held_surplus`, `Limits` (`trade_max_age`, `queue_max_age`; replaced by the
+`redeem_request`, `claim`, `claimable`, `held_surplus`, `set_deposits_closed`, `deposits_closed`, `Limits` (`trade_max_age`, `queue_max_age`; replaced by the
 lifespan for sync operations and the oracle's own `max_age` for the live valuation).
 
 Launch settings: `SyncMode::None` (async only, reversible), lifespan 0 while the mode is `None` (a fresh valuation would
 only block the next proposal), redeem cherry-pick on, guardrails active (+100%/yr, −50%/yr), every fee 0,
-`max_nav_gap_bps` 50. The guardrails are annualised over the time since the last settlement, so they tighten when
+`max_nav_gap_bps` 50, `min_deposit` 1 USDC, `min_redeem` 1 agUSD. The guardrails are annualised over the time since the last settlement, so they tighten when
 settlements are close: a weekly NAV step of +0.19% (10%/yr) settled one day after the previous settlement reads as
 +70%/yr, and 10 bps of swap cost over one day as −37%/yr. +30%/−10% would have blocked normal operation.
 

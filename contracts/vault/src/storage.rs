@@ -1,74 +1,130 @@
 //! Agama-specific storage. Token balances, allowances, supply, the vault
 //! asset, ownership and the pause flag live in the OpenZeppelin modules.
 
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, IntoVal, Map, TryFromVal, Val};
 
-use crate::queue::RedeemRequest;
+use crate::{fees::FeeRates, settlement::Guardrails, State, SyncMode};
 
 const DAY_IN_LEDGERS: u32 = 17_280;
 pub const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 pub const TTL_EXTEND_TO: u32 = 60 * DAY_IN_LEDGERS;
 
+/// A deposit (`amount` in assets) or a redemption (`amount` in shares) that
+/// waits for a settlement.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub amount: i128,
+    /// The epoch it joined. A proposal moves the open epoch on: the request
+    /// is frozen while a proposal is pending and its epoch is no longer the
+    /// open one.
+    pub epoch: u64,
+    /// Ledger time it was made, or last increased.
+    pub requested_at: u64,
+    /// Redemption in the standby pool: settled by picks, not with its epoch.
+    pub standby: bool,
+    /// Its place in the list of open requests (`index`).
+    pub seq: u64,
+}
+
+/// What a controller can claim, already priced: `assets` against `shares`,
+/// net of the entry or exit fee. Settlements at different prices add up here,
+/// each at its own price.
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Claim {
+    pub assets: i128,
+    pub shares: i128,
+}
+
+/// The terms of one settlement of one side.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettleData {
+    /// The price: total assets and supply after the management and
+    /// performance fees, before this side was settled.
+    pub total_assets: i128,
+    pub total_supply: i128,
+    /// Deposits settled, or USDC reserved for the redemptions.
+    pub assets: i128,
+    /// Shares minted, or burned, entry or exit fee included.
+    pub shares: i128,
+    /// Entry or exit rate applied, basis points.
+    pub fee_bps: u32,
+    pub settled_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    // --- instance: roles and settings
     Engine,
-    /// Next id to process.
-    QueueHead,
-    /// Next id to assign.
-    QueueTail,
-    /// Shares in custody for pending requests.
-    PendingShares,
-    CancelDelay,
-    DepositsClosed,
-    QueueSurplus,
-    /// USDC owed to processed requests.
-    ReservedAssets,
-    Request(u64),
-    Claimable(Address),
     /// May pause the vault, never unpause it.
     Guardian,
-    /// [`Limits`]: freshness gates.
-    Limits,
-    /// May call `process_redeems` (the keeper's caller key).
+    ValuationManager,
     Settler,
-    /// Seconds after which anyone may pay a request (`process_overdue`).
-    OpenAfter,
-}
-
-/// The vault's price freshness gates (docs/NAV_PROTECTION.md, measure 3).
-/// Owner-set, bounded.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Limits {
-    /// Oldest price a deposit may be valued at, seconds.
-    pub trade_max_age: u64,
-    /// Oldest price queue processing may pay at, seconds.
-    pub queue_max_age: u64,
-}
-
-pub const DEFAULT_LIMITS: Limits = Limits {
-    trade_max_age: 6 * 3_600,
-    queue_max_age: 24 * 3_600,
-};
-
-/// No gate beyond the adapters' own: for tests written before NAV
-/// protection, and the widest a deployment may set.
-pub const OPEN_LIMITS: Limits = Limits {
-    trade_max_age: 15 * 86_400,
-    queue_max_age: 15 * 86_400,
-};
-
-pub fn limits(e: &Env) -> Limits {
-    e.storage()
-        .instance()
-        .get(&DataKey::Limits)
-        .unwrap_or(DEFAULT_LIMITS)
-}
-
-pub fn set_limits(e: &Env, l: &Limits) {
-    e.storage().instance().set(&DataKey::Limits, l);
-    bump_instance(e);
+    FeeReceiver,
+    FeeRates,
+    SyncMode,
+    AsyncOnly,
+    Lifespan,
+    Guardrails,
+    GuardrailsActive,
+    MaxCap,
+    MinDeposit,
+    MinRedeem,
+    MaxNavGapBps,
+    RedeemCherryPick,
+    // --- instance: state
+    State,
+    TotalAssets,
+    Expiration,
+    Proposed,
+    /// Ledger time of the last settlement (0: none yet).
+    LastSettlement,
+    /// The management fee accrues from here.
+    FeesSince,
+    HighWaterMark,
+    /// USDC of the deposit requests not settled yet.
+    PendingAssets,
+    /// The part of it frozen by the pending proposal.
+    FrozenAssets,
+    /// Shares of the redemption requests settled with their epoch.
+    BatchShares,
+    /// The part of it frozen by the pending proposal.
+    FrozenShares,
+    /// Shares of the redemption requests settled by picks.
+    StandbyShares,
+    /// USDC owed to settled redemptions.
+    ReservedAssets,
+    // Open epochs, next settlement ids, last settled epochs. Deposits use odd
+    // numbers, redemptions even ones.
+    DepositEpoch,
+    RedeemEpoch,
+    DepositSettleId,
+    RedeemSettleId,
+    DepositSettled,
+    RedeemSettled,
+    /// The settlement `close` priced the standby pool at.
+    ClosingSettleId,
+    /// Lists of open requests (`index`): next number, first page in use.
+    DepositNext,
+    DepositFirstPage,
+    RedeemNext,
+    RedeemFirstPage,
+    // --- persistent
+    /// Settlement id an epoch was frozen for.
+    EpochSettle(u64),
+    Settle(u64),
+    DepositRequest(Address),
+    RedeemRequest(Address),
+    DepositClaim(Address),
+    RedeemClaim(Address),
+    /// Sequence number -> controller.
+    DepositPage(u64),
+    RedeemPage(u64),
+    /// (controller, operator)
+    Operator(Address, Address),
 }
 
 pub fn bump_instance(e: &Env) {
@@ -77,163 +133,296 @@ pub fn bump_instance(e: &Env) {
         .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
-fn get_i128(e: &Env, key: &DataKey) -> i128 {
-    e.storage().instance().get(key).unwrap_or(0)
+fn get<V: TryFromVal<Env, Val>>(e: &Env, key: &DataKey) -> Option<V> {
+    e.storage().instance().get(key)
 }
 
-fn set_i128(e: &Env, key: &DataKey, v: i128) {
-    e.storage().instance().set(key, &v);
+fn set<V: IntoVal<Env, Val>>(e: &Env, key: &DataKey, v: &V) {
+    e.storage().instance().set(key, v);
     bump_instance(e);
+}
+
+fn set_option<V: IntoVal<Env, Val>>(e: &Env, key: &DataKey, v: &Option<V>) {
+    match v {
+        Some(v) => set(e, key, v),
+        None => e.storage().instance().remove(key),
+    }
+}
+
+fn pget<V: TryFromVal<Env, Val>>(e: &Env, key: &DataKey) -> Option<V> {
+    e.storage().persistent().get(key)
+}
+
+fn pset<V: IntoVal<Env, Val>>(e: &Env, key: &DataKey, v: Option<&V>) {
+    let s = e.storage().persistent();
+    match v {
+        Some(v) => {
+            s.set(key, v);
+            s.extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        None => s.remove(key),
+    }
+}
+
+/// Getter and setter of an instance entry with a default.
+macro_rules! entry {
+    ($get:ident, $set:ident, $key:ident, $t:ty, $default:expr) => {
+        pub fn $get(e: &Env) -> $t {
+            get(e, &DataKey::$key).unwrap_or($default)
+        }
+        pub fn $set(e: &Env, v: $t) {
+            set(e, &DataKey::$key, &v);
+        }
+    };
+}
+
+/// Same for an entry the constructor always writes.
+macro_rules! required {
+    ($get:ident, $set:ident, $key:ident, $t:ty) => {
+        pub fn $get(e: &Env) -> $t {
+            get(e, &DataKey::$key).unwrap()
+        }
+        pub fn $set(e: &Env, v: &$t) {
+            set(e, &DataKey::$key, v);
+        }
+    };
+}
+
+required!(
+    valuation_manager,
+    set_valuation_manager,
+    ValuationManager,
+    Address
+);
+required!(settler, set_settler, Settler, Address);
+required!(fee_receiver, set_fee_receiver, FeeReceiver, Address);
+required!(fee_rates, set_fee_rates, FeeRates, FeeRates);
+required!(guardrails, set_guardrails, Guardrails, Guardrails);
+required!(max_nav_gap_bps, set_max_nav_gap_bps, MaxNavGapBps, u32);
+
+entry!(state, set_state, State, State, State::Open);
+entry!(sync_mode, set_sync_mode, SyncMode, SyncMode, SyncMode::None);
+entry!(async_only, set_async_only, AsyncOnly, bool, false);
+entry!(lifespan, set_lifespan, Lifespan, u64, 0);
+entry!(
+    guardrails_active,
+    set_guardrails_active,
+    GuardrailsActive,
+    bool,
+    true
+);
+entry!(max_cap, set_max_cap, MaxCap, i128, i128::MAX);
+entry!(
+    min_deposit,
+    set_min_deposit,
+    MinDeposit,
+    i128,
+    crate::DEFAULT_MIN_DEPOSIT
+);
+entry!(
+    min_redeem,
+    set_min_redeem,
+    MinRedeem,
+    i128,
+    crate::DEFAULT_MIN_REDEEM
+);
+entry!(
+    redeem_cherry_pick,
+    set_redeem_cherry_pick,
+    RedeemCherryPick,
+    bool,
+    true
+);
+
+entry!(total_assets, set_total_assets, TotalAssets, i128, 0);
+entry!(expiration, set_expiration, Expiration, u64, 0);
+entry!(last_settlement, set_last_settlement, LastSettlement, u64, 0);
+entry!(fees_since, set_fees_since, FeesSince, u64, 0);
+entry!(
+    high_water_mark,
+    set_high_water_mark,
+    HighWaterMark,
+    i128,
+    crate::accounting::PPS_SCALE
+);
+entry!(pending_assets, set_pending_assets, PendingAssets, i128, 0);
+entry!(frozen_assets, set_frozen_assets, FrozenAssets, i128, 0);
+entry!(batch_shares, set_batch_shares, BatchShares, i128, 0);
+entry!(frozen_shares, set_frozen_shares, FrozenShares, i128, 0);
+entry!(standby_shares, set_standby_shares, StandbyShares, i128, 0);
+entry!(
+    reserved_assets,
+    set_reserved_assets,
+    ReservedAssets,
+    i128,
+    0
+);
+entry!(deposit_epoch, set_deposit_epoch, DepositEpoch, u64, 1);
+entry!(redeem_epoch, set_redeem_epoch, RedeemEpoch, u64, 2);
+entry!(
+    deposit_settle_id,
+    set_deposit_settle_id,
+    DepositSettleId,
+    u64,
+    1
+);
+entry!(
+    redeem_settle_id,
+    set_redeem_settle_id,
+    RedeemSettleId,
+    u64,
+    2
+);
+entry!(deposit_settled, set_deposit_settled, DepositSettled, u64, 0);
+entry!(redeem_settled, set_redeem_settled, RedeemSettled, u64, 0);
+entry!(
+    closing_settle_id,
+    set_closing_settle_id,
+    ClosingSettleId,
+    u64,
+    0
+);
+
+/// Shares of every redemption request not settled yet.
+pub fn pending_shares(e: &Env) -> i128 {
+    batch_shares(e) + standby_shares(e)
 }
 
 pub fn engine(e: &Env) -> Option<Address> {
-    e.storage().instance().get(&DataKey::Engine)
+    get(e, &DataKey::Engine)
 }
 
 pub fn set_engine(e: &Env, engine: &Address) {
-    e.storage().instance().set(&DataKey::Engine, engine);
-    bump_instance(e);
-}
-
-/// (amount, start, end) of the queue surplus being released.
-pub fn queue_surplus(e: &Env) -> Option<(i128, u64, u64)> {
-    e.storage().instance().get(&DataKey::QueueSurplus)
-}
-
-pub fn set_queue_surplus(e: &Env, s: (i128, u64, u64)) {
-    e.storage().instance().set(&DataKey::QueueSurplus, &s);
-}
-
-/// Deposits closed by the owner while exits stay open (wind-down, migration).
-pub fn deposits_closed(e: &Env) -> bool {
-    e.storage()
-        .instance()
-        .get(&DataKey::DepositsClosed)
-        .unwrap_or(false)
-}
-
-pub fn set_deposits_closed(e: &Env, closed: bool) {
-    e.storage()
-        .instance()
-        .set(&DataKey::DepositsClosed, &closed);
-}
-
-/// Ledgers a queued request waits before it can be cancelled.
-pub fn cancel_delay(e: &Env) -> u32 {
-    e.storage()
-        .instance()
-        .get(&DataKey::CancelDelay)
-        .unwrap_or(crate::queue::CANCEL_DELAY_LEDGERS)
-}
-
-pub fn set_cancel_delay(e: &Env, ledgers: u32) {
-    e.storage().instance().set(&DataKey::CancelDelay, &ledgers);
-}
-
-pub fn pending_shares(e: &Env) -> i128 {
-    get_i128(e, &DataKey::PendingShares)
-}
-
-pub fn set_pending_shares(e: &Env, v: i128) {
-    set_i128(e, &DataKey::PendingShares, v)
-}
-
-pub fn reserved_assets(e: &Env) -> i128 {
-    get_i128(e, &DataKey::ReservedAssets)
-}
-
-pub fn set_reserved_assets(e: &Env, v: i128) {
-    set_i128(e, &DataKey::ReservedAssets, v)
-}
-
-pub fn queue_head(e: &Env) -> u64 {
-    e.storage().instance().get(&DataKey::QueueHead).unwrap_or(0)
-}
-
-pub fn queue_tail(e: &Env) -> u64 {
-    e.storage().instance().get(&DataKey::QueueTail).unwrap_or(0)
-}
-
-pub fn set_queue_head(e: &Env, v: u64) {
-    e.storage().instance().set(&DataKey::QueueHead, &v);
-    bump_instance(e);
-}
-
-pub fn set_queue_tail(e: &Env, v: u64) {
-    e.storage().instance().set(&DataKey::QueueTail, &v);
-    bump_instance(e);
-}
-
-pub fn request(e: &Env, id: u64) -> Option<RedeemRequest> {
-    e.storage().persistent().get(&DataKey::Request(id))
-}
-
-pub fn set_request(e: &Env, id: u64, r: &RedeemRequest) {
-    let key = DataKey::Request(id);
-    e.storage().persistent().set(&key, r);
-    e.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-}
-
-pub fn remove_request(e: &Env, id: u64) {
-    e.storage().persistent().remove(&DataKey::Request(id));
-}
-
-pub fn claimable(e: &Env, owner: &Address) -> i128 {
-    e.storage()
-        .persistent()
-        .get(&DataKey::Claimable(owner.clone()))
-        .unwrap_or(0)
-}
-
-pub fn set_claimable(e: &Env, owner: &Address, v: i128) {
-    let key = DataKey::Claimable(owner.clone());
-    if v == 0 {
-        e.storage().persistent().remove(&key);
-    } else {
-        e.storage().persistent().set(&key, &v);
-        e.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-    }
-}
-
-pub fn settler(e: &Env) -> Option<Address> {
-    e.storage().instance().get(&DataKey::Settler)
-}
-
-pub fn set_settler(e: &Env, settler: &Option<Address>) {
-    match settler {
-        Some(a) => e.storage().instance().set(&DataKey::Settler, a),
-        None => e.storage().instance().remove(&DataKey::Settler),
-    }
-    bump_instance(e);
-}
-
-/// Default `open_after`: three days (docs/NAV_PROTECTION.md §6).
-pub const OPEN_AFTER_SECS: u64 = 3 * 86_400;
-
-pub fn open_after(e: &Env) -> u64 {
-    e.storage()
-        .instance()
-        .get(&DataKey::OpenAfter)
-        .unwrap_or(OPEN_AFTER_SECS)
-}
-
-pub fn set_open_after(e: &Env, secs: u64) {
-    e.storage().instance().set(&DataKey::OpenAfter, &secs);
-    bump_instance(e);
+    set(e, &DataKey::Engine, engine);
 }
 
 pub fn guardian(e: &Env) -> Option<Address> {
-    e.storage().instance().get(&DataKey::Guardian)
+    get(e, &DataKey::Guardian)
 }
 
 pub fn set_guardian(e: &Env, guardian: &Option<Address>) {
-    match guardian {
-        Some(g) => e.storage().instance().set(&DataKey::Guardian, g),
-        None => e.storage().instance().remove(&DataKey::Guardian),
+    set_option(e, &DataKey::Guardian, guardian);
+}
+
+pub fn proposed(e: &Env) -> Option<i128> {
+    get(e, &DataKey::Proposed)
+}
+
+pub fn set_proposed(e: &Env, total_assets: Option<i128>) {
+    set_option(e, &DataKey::Proposed, &total_assets);
+}
+
+// ---------------------------------------------------------------- persistent
+
+pub fn epoch_settle(e: &Env, epoch: u64) -> Option<u64> {
+    pget(e, &DataKey::EpochSettle(epoch))
+}
+
+pub fn set_epoch_settle(e: &Env, epoch: u64, settle_id: u64) {
+    pset(e, &DataKey::EpochSettle(epoch), Some(&settle_id));
+}
+
+pub fn settle_data(e: &Env, id: u64) -> Option<SettleData> {
+    pget(e, &DataKey::Settle(id))
+}
+
+pub fn set_settle_data(e: &Env, id: u64, d: &SettleData) {
+    pset(e, &DataKey::Settle(id), Some(d));
+}
+
+/// The two sides keep the same records under their own keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Deposit,
+    Redeem,
+}
+
+impl Side {
+    fn request_key(self, controller: &Address) -> DataKey {
+        match self {
+            Side::Deposit => DataKey::DepositRequest(controller.clone()),
+            Side::Redeem => DataKey::RedeemRequest(controller.clone()),
+        }
     }
-    bump_instance(e);
+
+    fn next_key(self) -> DataKey {
+        match self {
+            Side::Deposit => DataKey::DepositNext,
+            Side::Redeem => DataKey::RedeemNext,
+        }
+    }
+
+    fn first_page_key(self) -> DataKey {
+        match self {
+            Side::Deposit => DataKey::DepositFirstPage,
+            Side::Redeem => DataKey::RedeemFirstPage,
+        }
+    }
+
+    fn page_key(self, page: u64) -> DataKey {
+        match self {
+            Side::Deposit => DataKey::DepositPage(page),
+            Side::Redeem => DataKey::RedeemPage(page),
+        }
+    }
+
+    fn claim_key(self, controller: &Address) -> DataKey {
+        match self {
+            Side::Deposit => DataKey::DepositClaim(controller.clone()),
+            Side::Redeem => DataKey::RedeemClaim(controller.clone()),
+        }
+    }
+}
+
+/// Next sequence number of a side's list.
+pub fn next_seq(e: &Env, side: Side) -> u64 {
+    get(e, &side.next_key()).unwrap_or(0)
+}
+
+pub fn set_next_seq(e: &Env, side: Side, v: u64) {
+    set(e, &side.next_key(), &v);
+}
+
+pub fn first_page(e: &Env, side: Side) -> u64 {
+    get(e, &side.first_page_key()).unwrap_or(0)
+}
+
+pub fn set_first_page(e: &Env, side: Side, v: u64) {
+    set(e, &side.first_page_key(), &v);
+}
+
+pub fn page(e: &Env, side: Side, page: u64) -> Option<Map<u64, Address>> {
+    pget(e, &side.page_key(page))
+}
+
+pub fn set_page(e: &Env, side: Side, page: u64, v: Option<&Map<u64, Address>>) {
+    pset(e, &side.page_key(page), v);
+}
+
+pub fn request(e: &Env, side: Side, controller: &Address) -> Option<Request> {
+    pget(e, &side.request_key(controller))
+}
+
+pub fn set_request(e: &Env, side: Side, controller: &Address, r: Option<&Request>) {
+    pset(e, &side.request_key(controller), r);
+}
+
+pub fn claim(e: &Env, side: Side, controller: &Address) -> Claim {
+    pget(e, &side.claim_key(controller)).unwrap_or_default()
+}
+
+pub fn set_claim(e: &Env, side: Side, controller: &Address, c: Option<&Claim>) {
+    pset(e, &side.claim_key(controller), c);
+}
+
+pub fn is_operator(e: &Env, controller: &Address, operator: &Address) -> bool {
+    pget(e, &DataKey::Operator(controller.clone(), operator.clone())).unwrap_or(false)
+}
+
+pub fn set_operator(e: &Env, controller: &Address, operator: &Address, approved: bool) {
+    pset(
+        e,
+        &DataKey::Operator(controller.clone(), operator.clone()),
+        approved.then_some(&true),
+    );
 }

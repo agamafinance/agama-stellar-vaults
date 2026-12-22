@@ -2,32 +2,44 @@
 
 ## Invariants
 
-1. `total_assets = (USDC on vault - reserved_assets) + Σ adapter.total_value() - held queue surplus` (the held
-   surplus at most half the gross, the total floored at 0); an adapter's value is
-   `min(idle + in_transit + units × unlocked price - deferred fill differences, idle + in_transit + units × raw)`.
-2. `reserved_assets` equals the sum of `claimable` over all holders, and is never released to the engine.
-3. `pending_shares` equals the sum of shares in open requests, and the agUSD held by the vault is at least that
-   (agUSD sent to the vault address directly is stuck, not counted).
-4. No capital leaves the vault beyond free liquidity (liquid USDC minus the current value of `pending_shares`).
-5. Synchronous exits never exceed free liquidity, and are zero while paused.
-6. A `process_redeems(max)` call (settler only) or `process_overdue(max)` call (anyone, requests at least
-   `open_after` old) reads at most `max` queue entries, cancelled or not, and always saves the head.
-   Nothing is processed, and nothing deposited, while the share price is below 1% of par (`IMPAIRED_PRICE_DEN`):
-   a bare zero test was reopened by donating one stroop. A real write-down is done with the vault paused, and
-   unpaused once the recovery is valued.
-7. After every `allocate`: free liquidity (liquid USDC minus what the queue is owed) ≥ floor, and each adapter /
-   originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
+The vault's interface and rules are in [ASYNC_VAULT.md](ASYNC_VAULT.md).
+
+1. The vault's USDC has three owners, counted apart: `balance = liquid_assets + pending_assets + reserved_assets`.
+   `pending_assets` is the sum of the waiting deposit requests. `reserved_assets` covers every settled redemption not
+   claimed yet, and exceeds their sum only by rounding.
+2. The agUSD held by the vault covers the waiting redemption requests (`pending_shares`) and the settled deposits not
+   claimed yet. agUSD sent to the vault address directly is stuck, not counted.
+3. The claims of a settlement never add up to more than it minted or reserved, entry and exit fees included.
+4. `total_assets` changes only in a settlement, in a synchronous operation, or in an exit from a closed vault. A price
+   move or a donation waits for the next settlement.
+5. Settling requests never lowers the share price, and neither does a synchronous operation. Only the valuation and the
+   management and performance fees do.
+6. A settled valuation was proposed by the valuation manager (or the owner), was within `max_nav_gap_bps` of the live
+   valuation both when proposed and when settled, and moved the share price within the guardrails (the owner excepted).
+7. No synchronous operation can happen between a proposal and its settlement.
+8. No capital leaves the vault beyond the liquid USDC the redemption requests do not need, and none at all once the vault
+   is closing.
+9. After every `allocate`: free liquidity (liquid USDC minus what the redemption requests are worth) ≥ floor, and each
+   adapter / originator / jurisdiction is within its cap. Caps are allocation-time limits: exits shrink the total and can
    push an adapter's share above its cap without any allocation; the curator rebalances, nothing is forced.
-8. A missing or stale price makes `total_assets` panic while the adapter holds units: no entry or exit happens
-   at an unpriced NAV, and the `max_*` views return 0 instead of reverting.
-9. A queued request is worth at least 1 USDC when it is made, with no exception: queue spam costs 1 USDC of
-   locked value per entry. Positions under 1 USDC leave through `redeem` / `withdraw` or the agUSD/USDC pool.
-10. The partner `dispatch` keeps idle what the queue is owed beyond the vault's liquidity; the rest can leave.
+10. A missing or stale price stops proposals and settlements while an adapter holds units. Requests, cancellations and
+    claims go on: they need no price.
+11. A settlement moves no USDC out and costs the same whatever the number of deposits. Only picks are walked, and the
+    settler chooses how many.
+12. The adapters' `dispatch` keeps idle what the redemption requests need beyond the vault's liquidity.
+13. An adapter's value is `min(idle + in_transit + units × unlocked price - deferred fill differences, idle + in_transit
+    + units × raw)`.
 
 ## Trust assumptions
 
 - **Owner** (intended: multisig) can change the engine, register adapters, set caps, pause, change the
   adapter operator and force an oracle price. A compromised owner can redirect capital via a malicious adapter.
+- **Valuation manager** (keeper key) proposes the valuation. Alone it can freeze requests and block settlements by
+  proposing wrong numbers, never settle one. A frozen request cannot be cancelled until a settlement.
+- **Settler** (watchdog key) settles the proposed number or nothing. Alone it can refuse to settle, and choose which
+  redemptions are paid and in what order.
+- **Both together** can bias a settlement by at most `max_nav_gap_bps` from the live valuation, within the guardrails.
+  Repeated, the bias does not add up: each proposal is compared with the live valuation, not with the last one.
 - **Curator** decides allocations, bounded by caps and the reserve floor.
 - **Bridge route** (`set_bridge`, owner): decides the Ethereum account bridged USDC is minted to. With the owner
   compromised it can be pointed elsewhere; production puts it behind the owner multisig, and the recipient must
@@ -45,11 +57,16 @@
   ownable, `stellar-contract-utils` pausable and fixed-point math).
 - Decimals offset 0: agUSD has USDC's 7 decimals. The OpenZeppelin virtual share still applies, and
   **deployment must seed the vault with a first deposit that is never redeemed** (inflation / donation attack;
-  see `donation_attack_is_unprofitable_after_seed_deposit`).
-- Queued redemptions are priced when processed, not when requested (superseded by the seventh pass: paid the lower of the two values; the holder
-  until then).
-- No fees in this version.
-- Deposits are refused when shares exist but `total_assets` is zero (a full write-down).
+  see `inflating_the_price_does_not_pay`). The first deposit itself cannot be
+  mispriced: with no share out, the only valuation accepted is 0 (`a_donation_before_the_first_deposit_is_ignored`).
+- Requests are priced at settlement, the same for everyone in it. Depositors and leavers carry the price risk until then.
+- Fees exist and are 0 at deployment, each with a cap in the code. The exit rate can only decrease after deployment.
+- Below 1% of par no deposit is settled or taken: it would buy the recovery for almost nothing. Redemptions still settle.
+- Requests are at least 1 USDC and 1 agUSD, and only in one's own name or with the controller's approval.
+- Not built: deposit picks, a claim path that works while paused, a timelock on the owner's settings.
+
+The passes below are a log. Those before the twentieth describe the vault as it was then (deposits at once, redeem
+queue); their findings on the oracle, the engine and the adapters still apply.
 
 ## Review fixes (Dec 2026)
 
@@ -604,3 +621,43 @@ Contracts not deployed yet: testnet redeploy and the mainnet deploy carry them.
   private-credit adapter does.
 - **Not changed.** Request, claimable and guard entries are extended only when written: archived persistent entries
   are restored, never read as missing, so no check is bypassed.
+
+## Twentieth pass (asynchronous vault, 2026-12-22)
+
+The redeem queue and the deposits at the oracle price are replaced by requests settled at a proposed valuation
+([ASYNC_VAULT.md](ASYNC_VAULT.md)). Contracts not deployed yet. This is a rewrite of the vault, reviewed by its author and
+its tests only: it needs an independent review.
+
+- **What it closes.** The held surplus, the quote at request time, the cancel delay, the entry and exit valuations read by
+  the vault and the permissionless overdue path are gone, and with them the findings that came from their interactions
+  (F2, F-D, F-F, the nineteenth pass' deposit after processing). A request earns until it is settled and is paid the
+  settled price, so it leaves nothing behind to be timed (`deposit_after_a_redemption_takes_nothing_from_the_holders`).
+- **Stolen keys.** `a_stolen_valuation_key_moves_nothing`, `a_stolen_settler_key_moves_nothing`
+  (`tests/integration/src/flow.rs`).
+- **Settlement checks.** `a_settlement_cannot_erase_a_synchronous_deposit`, `a_whale_does_not_block_small_redemptions`,
+  `a_real_loss_beyond_the_guardrails_settles_through_the_owner`,
+  `an_account_without_a_trustline_does_not_block_a_settlement`, `partial_picks_are_each_paid_at_their_own_price`,
+  `a_stale_proposal_is_not_settled`, `a_written_off_vault_settles_no_deposit`, `a_written_off_vault_still_closes`,
+  `only_the_controller_or_its_operator_makes_a_request` (`contracts/vault/src/test.rs`).
+- **Property tests.** Random sequences of twenty operations with random fee rates, invariants 1 to 5 and 7 checked after
+  each step, and two exits for everyone: through requests and through a closing. The system fuzzer now models a
+  settlement exactly (shares minted, USDC reserved, credits).
+- **Resource limits.** Measured on Wasm: 45 picks fit in a mainnet transaction whatever the fees; the ceiling is 55 without
+  fees and 50 with all of them, set by the events (`cost.rs`).
+
+Known and accepted:
+
+- **Donations against the guardrails.** USDC sent to the vault or an adapter raises the live valuation. On a small vault a
+  few USDC exceed what the guardrails allow in a day, and valuations then need the owner until enough time has passed.
+  The holders keep the donation. Mitigation: seed the vault, and let it grow before relying on the guardrails alone.
+- **A frozen request waits for the settler.** While a proposal is pending its requests cannot be cancelled. If both keys
+  stop, the owner names itself settler and settles.
+- **Dust.** Redemptions under 1 agUSD are refused, so holding back an exit costs 1 agUSD of locked value per place in the
+  list (`dust_redemptions_are_refused`). With 45 picks a settlement, 1,000 such requests ahead of an honest one still take
+  about 23 settlements if the settler follows the order strictly. The settler may skip them; the owner can raise the
+  minimum. A position under it leaves through the pool or a transfer.
+- **A deposit settled at the end of a rise** is priced at the published NAV while the live valuation still shows the
+  smoothed price; the gap is inside `max_nav_gap_bps`.
+- **Pause stops claims.** A leaked guardian key can delay claims until the owner unpauses.
+- **Archival.** A request or claim untouched for 60 days is archived, and restored automatically by the transaction that
+  uses it, at a fee.

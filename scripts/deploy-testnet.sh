@@ -5,19 +5,23 @@
 # adapter, registered at a 0% cap that the owner can raise.
 #
 #   SOURCE=<stellar keys alias> USDC=<USDC SAC id> \
-#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [SETTLER=<G..>] [GUARDIAN=<G..>] [CONFIRMER=<G..>] \
-#   [OPEN_AFTER=<s, default 259200>] [OUT=deployments/x.json] \
+#   [CURATOR=<G..>] [OPERATOR=<G..>] [REPORTER=<G..>] [GUARDIAN=<G..>] [CONFIRMER=<G..>] \
+#   [VALUATION_MANAGER=<G..>] [SETTLER=<G..>] [FEE_RECEIVER=<G.. or C..>] [OUT=deployments/x.json] \
+#   [FEE_MANAGEMENT_BPS=0 FEE_PERFORMANCE_BPS=0 FEE_ENTRY_BPS=0 FEE_EXIT_BPS=0 FEE_HAIRCUT_BPS=0] \
 #   [RESERVE_BPS=0] [LOSS_BUDGET_BPS=10] [ORACLE_RESOLUTION=172800] \
 #   [FSHARE_MAX_AGE=<s>] [FSHARE_MAX_DEV_BPS=30] [FSHARE_UNLOCK_SECS=604800] \
 #   [BOND=<Stablebond SAC id, e.g. CETES> BOND_CAP_BPS=0 BOND_OPERATOR=<G..> BOND_MAX_DEV_BPS=300] \
-#   [CANCEL_DELAY=<ledgers, default 720>] \
 #   [CCTP_MESSENGER=<C..> CCTP_DOMAIN=0 CCTP_RECIPIENT=<0x 20-byte EVM address> \
 #    CCTP_TRANSMITTER=<C.. MessageTransmitter>] \
 #   [PARTNER_JSON=<the deployment's "partner" section; default: Sepolia staging>] \
 #   ./scripts/deploy-testnet.sh
 #
 # SOURCE is the owner. Roles default to the owner; on mainnet the owner is a
-# multisig and every role is a dedicated account. With CCTP_* set, `dispatch`
+# multisig and every role is a dedicated account; the valuation manager (the
+# keeper's key) and the settler (the watchdog's) must be two different ones.
+# FEE_EXIT_BPS is final: the exit rate can only decrease after deployment, so
+# deployed at 0 it stays 0. The other rates can be set later, within their
+# caps. With CCTP_* set, `dispatch`
 # burns USDC through Circle CCTP to CCTP_RECIPIENT on the given domain (0 =
 # Ethereum Sepolia) at standard finality and no fee; without them it hands
 # USDC to the operator. Addresses are written to $OUT (default
@@ -42,6 +46,9 @@ if [ "$NET" = mainnet ]; then
   : "${CURATOR:?mainnet: set CURATOR}" "${OPERATOR:?mainnet: set OPERATOR}" "${REPORTER:?mainnet: set REPORTER}"
   : "${GUARDIAN:?mainnet: set GUARDIAN}" "${PARTNER_JSON:?mainnet: set PARTNER_JSON}"
   : "${CCTP_RECIPIENT:?mainnet: set CCTP_RECIPIENT (the treasury Safe)}"
+  : "${VALUATION_MANAGER:?mainnet: set VALUATION_MANAGER (the keeper key)}" "${SETTLER:?mainnet: set SETTLER (the watchdog key)}"
+  : "${FEE_RECEIVER:?mainnet: set FEE_RECEIVER}" "${FEE_EXIT_BPS:?mainnet: set FEE_EXIT_BPS (it can only decrease later)}"
+  [ "$VALUATION_MANAGER" != "$SETTLER" ] || { echo "mainnet: the valuation manager and the settler must differ" >&2; exit 1; }
   [ "$USDC" = CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75 ] \
     || { echo "mainnet: USDC is not Circle's USDC contract" >&2; exit 1; }
   echo "$PARTNER_JSON" | jq -e '.evmChainId == 1' >/dev/null || { echo "mainnet: partner.evmChainId must be 1" >&2; exit 1; }
@@ -76,10 +83,14 @@ BOND_CAP_BPS=${BOND_CAP_BPS:-0}
 BOND_OPERATOR=${BOND_OPERATOR:-$OPERATOR}
 BOND_MAX_DEV_BPS=${BOND_MAX_DEV_BPS:-300}
 GUARDIAN=${GUARDIAN:-}
-# The settler pays the queue (`process_redeems`): the keeper's caller key, which pays only in a round whose NAV
-# and Safe checks passed. Without one the owner settles. Anyone may pay a request OPEN_AFTER seconds old.
-SETTLER=${SETTLER:-}
-OPEN_AFTER=${OPEN_AFTER:-}
+# docs/ASYNC_VAULT.md: the valuation manager proposes the total assets, the settler recomputes and settles them.
+# Neither can do the other's part.
+VALUATION_MANAGER=${VALUATION_MANAGER:-$ME}
+SETTLER=${SETTLER:-$ME}
+FEE_RECEIVER=${FEE_RECEIVER:-$ME}
+FEE_RATES=$(jq -cn --argjson m "${FEE_MANAGEMENT_BPS:-0}" --argjson p "${FEE_PERFORMANCE_BPS:-0}" \
+  --argjson n "${FEE_ENTRY_BPS:-0}" --argjson x "${FEE_EXIT_BPS:-0}" --argjson h "${FEE_HAIRCUT_BPS:-0}" \
+  '{management: $m, performance: $p, entry: $n, exit: $x, haircut: $h}')
 # the fund share's NAV steps once a week and the step is public on Ethereum before the
 # push: the vault's valuation releases each rise over a week, so a deposit
 # timed around the push earns only the share of the step it held through.
@@ -126,11 +137,11 @@ save() { # $1 = partial | complete
     --argjson reserve "$RESERVE_BPS" --argjson bridge "$BRIDGE" --argjson partner "$PARTNER_JSON" \
     --arg vault "$VAULT" --arg engine "$ENGINE" --arg oracle "$ORACLE" --arg adapter "$PARTNER" \
     --arg bonds "$BONDS" --arg bond "$BOND" --arg guardian "$GUARDIAN" --argjson res "$ORACLE_RESOLUTION" \
-    --arg settler "$SETTLER" \
+    --arg settler "$SETTLER" --arg vm "$VALUATION_MANAGER" --arg feer "$FEE_RECEIVER" --argjson fees "$FEE_RATES" \
     --arg bop "$BOND_OPERATOR" --arg status "$1" --arg seed "$SEED" --arg net "$NET" '
     {network: $net, usdc: $usdc, owner: $me, curator: $cur, operator: $op, reporter: $rep,
      guardian: (if $guardian == "" then null else $guardian end), oracleResolution: $res,
-     settler: (if $settler == "" then null else $settler end),
+     valuationManager: $vm, settler: $settler, feeReceiver: $feer, feeRates: $fees,
      bond: (if $bond == "" then null else $bond end),
      bondOperator: (if $bond == "" then null else $bop end),
      reserveFloorBps: $reserve, partnerBridge: $bridge,
@@ -179,7 +190,8 @@ deploy() { # deploy <var> <wasm> <ctor args...>
 }
 
 save partial
-deploy VAULT agama_vault --owner "$ME" --asset "$USDC" --name "Agama USD" --symbol agUSD
+deploy VAULT agama_vault --owner "$ME" --asset "$USDC" --name "Agama USD" --symbol agUSD \
+  --valuation_manager "$VALUATION_MANAGER" --settler "$SETTLER" --fee_receiver "$FEE_RECEIVER" --fee_rates "$FEE_RATES"
 deploy ENGINE agama_allocation_engine --owner "$ME" --curator "$CURATOR" --vault "$VAULT" --asset "$USDC"
 deploy ORACLE agama_oracle --owner "$ME" --base "{\"Stellar\":\"$USDC\"}" --decimals 7 --resolution "$ORACLE_RESOLUTION"
 
@@ -204,17 +216,24 @@ if [ "$BRIDGE" != null ]; then
 fi
 
 step "[ \"\$(view $VAULT engine)\" = '\"$ENGINE\"' ]" invoke "$VAULT" set_engine --engine "$ENGINE"
-# Ledgers before a queued request can be cancelled (contract default 720, ~1 h).
-if [ -n "${CANCEL_DELAY:-}" ]; then
-  step "" invoke "$VAULT" set_cancel_delay --ledgers "$CANCEL_DELAY"
-fi
-if [ -n "$SETTLER" ]; then
-  step "[ \"\$(view $VAULT settler)\" = '\"$SETTLER\"' ]" \
-    invoke "$VAULT" set_settler --settler "\"$SETTLER\""
-fi
-if [ -n "$OPEN_AFTER" ]; then
-  step "[ \"\$(view $VAULT open_after)\" = '$OPEN_AFTER' ]" invoke "$VAULT" set_open_after --secs "$OPEN_AFTER"
-fi
+# The constructor sets the launch settings of docs/ASYNC_VAULT.md; check them rather than trust the build.
+is() { # is <view> <expected JSON>
+  local got; got=$(view "$VAULT" "$1" | jq -cS .)
+  [ "$got" = "$(jq -cnS "$2")" ] || { echo "vault $1 is $got, expected $2" >&2; exit 1; }
+}
+is valuation_manager "\"$VALUATION_MANAGER\""
+is settler "\"$SETTLER\""
+is fee_receiver "\"$FEE_RECEIVER\""
+is fee_rates "$FEE_RATES"
+is sync_mode '"None"'
+is total_assets_lifespan 0
+is redeem_cherry_pick true
+is guardrails_active true
+is guardrails '{"upper_rate": 10000, "lower_rate": -5000}'
+is max_nav_gap_bps 50
+# 1 USDC and 1 agUSD (7 decimals)
+is min_deposit '"10000000"'
+is min_redeem '"10000000"'
 step "view $ENGINE adapter_info --adapter $PARTNER" \
   invoke "$ENGINE" register_adapter --adapter "$PARTNER" --originator PARTNER --jurisdiction LU --cap_bps 10000
 step "" invoke "$ENGINE" set_reserve_floor --bps "$RESERVE_BPS"
@@ -252,8 +271,7 @@ fi
 # NAV protection (docs/NAV_PROTECTION.md): reporter rises apply, and falls reach
 # deposits, once the confirmer (the guardian watchdog, which reads the fund NAV
 # on its own RPCs) confirms them. Without one, rises never apply. The oracle
-# guard (source age, push interval, entry floor) and the vault limits (freshness
-# gates) start at their contract defaults. Exits are queue-only.
+# guard (source age, push interval, entry floor) starts at its contract defaults.
 CONFIRMER=${CONFIRMER:-$GUARDIAN}
 if [ -n "$CONFIRMER" ]; then
   step "[ \"\$(view $ORACLE confirmer)\" = '\"$CONFIRMER\"' ]" \
@@ -262,4 +280,5 @@ fi
 
 save complete
 cat "$OUT"
-echo "Next: the owner opens the FSHARE feed (force_price), then seeds the vault with a first deposit that is never redeemed."
+echo "Next: the owner opens the FSHARE feed (force_price), then seeds the vault: request_deposit, propose_valuation 0"
+echo "(valuation manager), settle 0 Deposit (settler), deposit to claim. The seed is never redeemed."

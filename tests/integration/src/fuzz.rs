@@ -18,30 +18,30 @@
 //!
 //! Invariants (see `check`):
 //!
-//! - I1-I4: vault books (USDC >= reserved, claimables, queue custody, supply)
+//! - I1-I4: vault books (USDC = liquid + pending deposits + reserved, claims
+//!   covered, custody, supply); the settled valuation moves only when settled
 //! - I5-I7: adapter books (`available` keeps a positive deferral as cash),
-//!   engine = adapter, `total_assets = gross - min(held surplus, gross/2)`
-//!   with the surplus release modelled (weighted-end merges), adapter value
+//!   engine = adapter, live valuation = liquid + deployed, adapter value
 //!   `min(cash + units x unlocked - deferred, cash + units x raw)`, deferral
 //!   changes per fill
 //! - I8: loss budget, exact model of the two-window accounting (carried loss
 //!   judged on its own window's base), plus a sliding 7-day bound on what
 //!   fills lose
-//! - I10: no share-price step beyond rounding, up or down, on any single
-//!   action, except value that comes from outside (a donation, a fill above
-//!   the raw price) or goes outside (a fill below it, a price fall), time
-//!   releases, and owner repricing (write-off, hold/release of unbooked
-//!   USDC, forced fall); see `Exempt`. Findings F-A to F-E are fixed and
-//!   checked strictly (regressions at the end)
+//! - I10: no step of the live share price beyond rounding, up or down, on any
+//!   single action, except value that comes from outside (a donation, a fill
+//!   above the raw price) or goes outside (a fill below it, a price fall), time
+//!   releases, owner repricing (write-off, hold/release of unbooked USDC,
+//!   forced fall; see `Exempt`), and a settlement at a proposal the live
+//!   valuation has left, for the part of the requests settled
 //! - I9: pro-rata ledger: no user gains more than their holdings' share
 //! - I11: unlocked price <= raw, released no faster than the schedule;
 //!   `set_unlock_secs` never speeds up a running release; every drop of the
 //!   target is dated (`last_fall`)
-//! - I12: `max_*` never revert, are zero when paused / closed / unvaluable
-//! - I13: `process_redeems` matches an exact model (FIFO, capped at the
-//!   quote, surplus held)
+//! - I12: `max_*` never revert, are zero when paused
+//! - I13: a settlement matches an exact model (deposits first, picks at the
+//!   settled price, all or nothing)
 //! - per call: refusals and successes match the contracts' documented rules
-//!   (cancel delay per request, deposits closed, dispatch while paused,
+//!   (cancel until frozen, deposits closed, dispatch while paused,
 //!   `max_age` cap, owner-only and paused-only calls, fill bounds)
 extern crate std;
 
@@ -52,7 +52,7 @@ use agama_oracle::{AgamaOracle, AgamaOracleClient, Unlock};
 use agama_private_credit_adapter::{
     Config as PcConfig, PrivateCreditAdapter, PrivateCreditAdapterClient,
 };
-use agama_vault::{AgamaVaultContract, AgamaVaultContractClient, RedeemRequest};
+use agama_vault::{AgamaVaultContract, AgamaVaultContractClient, SettleMode};
 use proptest::prelude::*;
 use proptest::test_runner::{
     Config as PtConfig, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner,
@@ -82,9 +82,7 @@ const BPS: i128 = 10_000;
 const MAX_AGE: u64 = 14 * DAY;
 const DEV_BPS: i128 = 500;
 const LOSS_WINDOW: u64 = 7 * DAY;
-const MAX_PAID_PER_CALL: u32 = 40;
-const MIN_REQUEST_ASSETS: i128 = 10_000_000;
-const SURPLUS_RELEASE: u64 = 7 * DAY;
+const GAP_BPS: i128 = 50;
 
 // ---------------------------------------------------------------- mock CCTP
 
@@ -194,14 +192,18 @@ fn amt() -> impl Strategy<Value = Amt> {
 
 #[derive(Clone, Debug)]
 pub enum A {
-    Deposit(u8, Amt),
-    Mint(u8, Amt),
-    Withdraw(u8, Amt),
-    Redeem(u8, Amt),
-    Request(u8, Amt),
-    Cancel(u8, bool),
-    Process(u8),
-    Claim(u8),
+    RequestDeposit(u8, Amt),
+    RequestRedeem(u8, Amt),
+    CancelDeposit(u8),
+    CancelRedeem(u8),
+    ClaimShares(u8, Amt),
+    ClaimAssets(u8, Amt),
+    /// Off the live valuation by so many tenths of a basis point.
+    Propose(i16),
+    /// Settles the pending proposal; how much of each request to pick.
+    SettleProposed(u8, u8),
+    /// Proposes the live valuation and settles it at once.
+    Epoch(u8, u8),
     Allocate(Amt),
     Deallocate(Amt),
     Dispatch(Amt),
@@ -216,7 +218,6 @@ pub enum A {
     Pause,
     Unpause,
     SetDepositsClosed(bool),
-    SetCancelDelay(u8),
     SetUnlockSecs(u8),
     ForcePrice(i16),
     SetLossBudget(u8),
@@ -242,14 +243,15 @@ fn off() -> impl Strategy<Value = i16> {
 fn action() -> impl Strategy<Value = A> {
     let u = any::<u8>();
     prop_oneof![
-        6 => (u, amt()).prop_map(|(u, a)| A::Deposit(u, a)),
-        2 => (u, amt()).prop_map(|(u, a)| A::Mint(u, a)),
-        3 => (u, amt()).prop_map(|(u, a)| A::Withdraw(u, a)),
-        3 => (u, amt()).prop_map(|(u, a)| A::Redeem(u, a)),
-        4 => (u, amt()).prop_map(|(u, a)| A::Request(u, a)),
-        2 => (any::<u8>(), any::<bool>()).prop_map(|(p, b)| A::Cancel(p, b)),
-        3 => (0u8..12).prop_map(A::Process),
-        2 => u.prop_map(A::Claim),
+        7 => (u, amt()).prop_map(|(u, a)| A::RequestDeposit(u, a)),
+        8 => (u, amt()).prop_map(|(u, a)| A::RequestRedeem(u, a)),
+        1 => u.prop_map(A::CancelDeposit),
+        1 => u.prop_map(A::CancelRedeem),
+        5 => (u, amt()).prop_map(|(u, a)| A::ClaimShares(u, a)),
+        6 => (u, amt()).prop_map(|(u, a)| A::ClaimAssets(u, a)),
+        3 => (-600i16..=600).prop_map(A::Propose),
+        4 => (0u8..4, any::<u8>()).prop_map(|(m, p)| A::SettleProposed(m, p)),
+        7 => (0u8..4, any::<u8>()).prop_map(|(m, p)| A::Epoch(m, p)),
         4 => amt().prop_map(A::Allocate),
         3 => amt().prop_map(A::Deallocate),
         5 => amt().prop_map(A::Dispatch),
@@ -264,7 +266,6 @@ fn action() -> impl Strategy<Value = A> {
         1 => Just(A::Pause),
         3 => Just(A::Unpause),
         1 => prop_oneof![1 => Just(true), 3 => Just(false)].prop_map(A::SetDepositsClosed),
-        1 => any::<u8>().prop_map(A::SetCancelDelay),
         1 => any::<u8>().prop_map(A::SetUnlockSecs),
         2 => (-3000i16..3000).prop_map(A::ForcePrice),
         1 => any::<u8>().prop_map(A::SetLossBudget),
@@ -286,7 +287,6 @@ pub struct Setup {
     users: Vec<u32>, // initial USDC, whole units
     unlock_secs: u8, // selector
     floor_bps: u8,   // selector
-    seed_deposit: bool,
     pre_yield: u32,
     price0: u16,
     /// selector: how much of a larger deployment seed is already invested
@@ -299,22 +299,12 @@ fn setup_strategy() -> impl Strategy<Value = Setup> {
         proptest::collection::vec(10u32..2_000_000, 3..=6),
         any::<u8>(),
         any::<u8>(),
-        any::<bool>(),
         0u32..100_000_000,
         0u16..2_000,
         any::<u8>(),
     )
         .prop_map(
-            |(
-                honest,
-                users,
-                unlock_secs,
-                floor_bps,
-                seed_deposit,
-                pre_yield,
-                price0,
-                seed_invest,
-            )| Setup {
+            |(honest, users, unlock_secs, floor_bps, pre_yield, price0, seed_invest)| Setup {
                 seed_invest,
                 pre_yield,
                 price0,
@@ -322,7 +312,6 @@ fn setup_strategy() -> impl Strategy<Value = Setup> {
                 users,
                 unlock_secs,
                 floor_bps,
-                seed_deposit,
             },
         )
 }
@@ -376,8 +365,9 @@ struct W<'a> {
     down_acc: i128,
     jump_skip: Option<&'static str>,
     loss: LossModel,
-    /// queue surplus (amount, start, end), modelled
-    surplus: Option<(i128, u64, u64)>,
+    /// (assets, shares) each user can claim: the vault's own views read 0
+    /// while paused, and claims do not move then
+    claims: core::cell::RefCell<Vec<(i128, i128)>>,
     /// (time, loss, budget it was charged against)
     losses: Vec<(u64, i128, i128)>,
     log: Vec<String>,
@@ -393,13 +383,14 @@ struct Base {
 #[derive(Clone, Debug)]
 struct Snap {
     t: u64,
-    seq: u32,
     ta: Option<i128>,
     supply: i128,
     liquid: i128,
     reserved: i128,
-    /// `held_surplus` (0 when the vault cannot be valued)
-    held: i128,
+    /// the settled valuation
+    settled: i128,
+    proposed: Option<i128>,
+    pending_assets: i128,
     vault_usdc: i128,
     pending: i128,
     vault_self: i128,
@@ -421,15 +412,18 @@ struct Snap {
     halted: bool,
     paused: bool,
     closed: bool,
-    cancel_delay: u32,
     max_age: u64,
     slippage: u32,
     bal: Vec<i128>,
-    claimable: Vec<i128>,
+    /// waiting requests: assets of deposits, shares of redemptions
+    pend_assets: Vec<i128>,
+    pend_shares: Vec<i128>,
+    /// frozen by the pending proposal, or pickable once it is settled
+    frozen_dep: Vec<bool>,
+    frozen_red: Vec<bool>,
+    claim_assets: Vec<i128>,
+    claim_shares: Vec<i128>,
     uusdc: Vec<i128>,
-    head: u64,
-    tail: u64,
-    requests: Vec<(u64, RedeemRequest)>,
     loss_window: (u64, i128),
     loss_carried: i128,
     loss_base: i128,
@@ -452,20 +446,8 @@ fn fshare() -> Asset {
     Asset::Other(symbol_short!("FSHARE"))
 }
 
-/// What an entry paid above the exit value of the shares it got: a deposit
-/// during an unconfirmed fall pays the price before it (the entry floor,
-/// docs/NAV_PROTECTION.md), and the difference raises the share price of the
-/// holders already in.
-fn entry_premium(paid: i128, shares: i128, ta: i128, supply: i128) -> i128 {
-    (paid - shares * (ta + 1) / (supply + 1)).max(0)
-}
-
 fn val(units: i128, price: i128) -> i128 {
     units * price / 1_000_000
-}
-
-fn impaired(supply: i128, total: i128) -> bool {
-    supply > 0 && total.saturating_mul(100) < supply
 }
 
 impl<'a> W<'a> {
@@ -492,6 +474,10 @@ impl<'a> W<'a> {
                 usdc_id.clone(),
                 SStr::from_str(&e, "Agama USD"),
                 SStr::from_str(&e, "agUSD"),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                agama_vault::FeeRates::default(),
             ),
         );
         let engine_id = e.register(
@@ -534,7 +520,11 @@ impl<'a> W<'a> {
             ),
         );
         let vault = AgamaVaultContractClient::new(&e, &vault_id);
-        vault.set_limits(&agama_vault::OPEN_LIMITS);
+        // prices move by up to 30% at once here: the guardrails have their own tests
+        vault.set_guardrails_active(&false);
+        // no minimum: dust is where rounding shows
+        vault.set_min_deposit(&0);
+        vault.set_min_redeem(&0);
         vault.set_engine(&engine_id);
         let engine = AllocationEngineClient::new(&e, &engine_id);
         engine.register_adapter(
@@ -558,18 +548,17 @@ impl<'a> W<'a> {
             users.push(u);
             init.push(amt as i128 * USDC);
         }
-        if s.seed_deposit || s.honest {
-            // deployment seed (not a tracked user), then pre-existing yield so
-            // the share price is not exactly 1 and rounding is exercised
-            sac.mint(&donor, &(10 * USDC + s.pre_yield as i128 * 7));
-            vault.deposit(&(10 * USDC), &donor, &donor, &donor);
-            usdc_c.transfer(&donor, &vault.address, &(s.pre_yield as i128 * 7));
-        }
+        // deployment seed (not a tracked user), then pre-existing yield so the
+        // share price is not exactly 1 and rounding is exercised
+        sac.mint(&donor, &(10 * USDC + s.pre_yield as i128 * 7));
+        crate::enter(&vault, &donor, 10 * USDC);
+        usdc_c.transfer(&donor, &vault.address, &(s.pre_yield as i128 * 7));
+        crate::settle(&vault, SettleMode::None, &[]);
         let seed_units = [0i128, 0, 10_000, 500_000][(s.seed_invest % 4) as usize] * USDC;
         if seed_units > 0 && !s.honest {
             // a deployment seed already invested: units from the first step
             sac.mint(&donor, &seed_units);
-            vault.deposit(&seed_units, &donor, &donor, &donor);
+            crate::enter(&vault, &donor, seed_units);
             engine.set_reserve_floor(&0);
             engine.allocate(&partner_id, &seed_units);
             partner.dispatch(&seed_units);
@@ -582,6 +571,10 @@ impl<'a> W<'a> {
                 partner.cancel_transit(&back);
             }
             engine.set_reserve_floor(&[0u32, 0, 1_000, 2_500][(s.floor_bps % 4) as usize]);
+        }
+        // two users hold shares from the start, so that short sequences redeem
+        for (u, usdc) in users.iter().zip(&init).take(2) {
+            crate::enter(&vault, u, usdc / 2);
         }
         let n = users.len();
         W {
@@ -601,13 +594,15 @@ impl<'a> W<'a> {
             honest: s.honest,
             tainted: false,
             entitled: vec![0; n],
-            tol: vec![4; n],
+            // the first deposits' rounding: a share, worth up to 8 stroops
+            // after the pre-existing yield
+            tol: vec![24; n],
             base: None,
             up_acc: 0,
             down_acc: 0,
             jump_skip: None,
             loss: LossModel::default(),
-            surplus: None,
+            claims: core::cell::RefCell::new(vec![(0, 0); n]),
             losses: Vec::new(),
             log: Vec::new(),
             e,
@@ -618,55 +613,39 @@ impl<'a> W<'a> {
         self.e.ledger().timestamp()
     }
 
-    /// The queue surplus left at `now`, before the vault's cap.
-    fn raw_held(&self, now: u64) -> i128 {
-        match self.surplus {
-            Some((amount, start, end)) if now < end && end > start => {
-                amount * (end - now) as i128 / (end - start) as i128
-            }
-            _ => 0,
-        }
-    }
-
-    /// `hold_surplus`: the merged release ends at the amount-weighted
-    /// average of the remainder's end and a full week for the new part.
-    fn hold_surplus(&mut self, now: u64, amount: i128) {
-        let rem = self.raw_held(now);
-        let rem_left = self.surplus.map_or(0, |s| s.2.saturating_sub(now)) as i128;
-        let total = rem + amount;
-        let left = if total > 0 {
-            (rem * rem_left + amount * SURPLUS_RELEASE as i128) / total
-        } else {
-            0
-        };
-        self.surplus = Some((total, now, now + left.max(1) as u64));
-    }
-
     fn snap(&self) -> Snap {
         let v = &self.vault;
-        let (head, tail) = v.queue_bounds();
-        let mut requests = Vec::new();
-        for id in head..tail {
-            if let Some(r) = v.redeem_request(&id) {
-                requests.push((id, r));
-            }
+        let (de, re) = v.epoch_ids();
+        let open: Vec<_> = self.users.iter().map(|u| v.open_requests(u)).collect();
+        let amount = |r: &Option<agama_vault::Request>| r.as_ref().map_or(0, |r| r.amount);
+        let old =
+            |r: &Option<agama_vault::Request>, e: u64| r.as_ref().is_some_and(|r| r.epoch != e);
+        if !v.paused() {
+            *self.claims.borrow_mut() = self
+                .users
+                .iter()
+                .map(|u| (v.max_withdraw(u), v.max_mint(u)))
+                .collect();
         }
+        let claims = self.claims.borrow().clone();
+        let (liquid, engine_tv) = (v.liquid_assets(), ok(self.engine.try_total_value()));
         let adapter = self.partner.address.clone();
         let cfg = self.partner.config();
         let last = self.oracle.lastprice(&fshare());
         Snap {
             t: self.now(),
-            seq: self.e.ledger().sequence(),
-            ta: ok(v.try_total_assets()),
+            ta: engine_tv.map(|d| liquid + d),
             supply: v.total_supply(),
-            liquid: v.liquid_assets(),
+            liquid,
             reserved: v.reserved_assets(),
-            held: ok(v.try_held_surplus()).unwrap_or(0),
+            settled: v.total_assets(),
+            proposed: v.proposed_valuation(),
+            pending_assets: v.pending_assets(),
             vault_usdc: self.usdc.balance(&v.address),
             pending: v.pending_shares(),
             vault_self: v.balance(&v.address),
             seed_bal: v.balance(&self.donor),
-            engine_tv: ok(self.engine.try_total_value()),
+            engine_tv,
             partner_tv: ok(self.partner.try_total_value()),
             units: self.partner.units(),
             in_transit: self.partner.in_transit(),
@@ -682,22 +661,58 @@ impl<'a> W<'a> {
             last_fall: self.oracle.last_fall(&fshare()),
             halted: self.oracle.is_halted(&fshare()),
             paused: v.paused(),
-            closed: v.deposits_closed(),
-            cancel_delay: v.cancel_delay(),
+            closed: v.max_cap() == 0,
             max_age: cfg.max_age,
             slippage: cfg.max_slippage_bps,
             bal: self.users.iter().map(|u| v.balance(u)).collect(),
-            claimable: self.users.iter().map(|u| v.claimable(u)).collect(),
+            pend_assets: open.iter().map(|o| amount(&o.0)).collect(),
+            pend_shares: open.iter().map(|o| amount(&o.1)).collect(),
+            frozen_dep: open.iter().map(|o| old(&o.0, de)).collect(),
+            frozen_red: open.iter().map(|o| old(&o.1, re)).collect(),
+            claim_assets: claims.iter().map(|c| c.0).collect(),
+            claim_shares: claims.iter().map(|c| c.1).collect(),
             uusdc: self.users.iter().map(|u| self.usdc.balance(u)).collect(),
-            head,
-            tail,
-            requests,
             loss_window: self.partner.loss_window(),
             loss_carried: self.partner.loss_carried(),
             loss_base: self.partner.loss_base(),
             loss_prev_base: self.partner.loss_prev_base(),
             loss_bps: self.partner.loss_budget_bps(),
         }
+    }
+
+    /// Deposits through a settlement at the live valuation.
+    fn enter(&self, u: &Address, assets: i128) {
+        crate::enter(&self.vault, u, assets);
+    }
+
+    /// Redeems the whole position at the live valuation: what the liquid USDC
+    /// pays, plus what the rest is worth.
+    fn leave(&self, u: &Address) -> i128 {
+        let shares = self.vault.balance(u);
+        self.vault.request_redeem(&shares, u, u);
+        let live = self.vault.live_valuation();
+        let supply = self.vault.total_supply();
+        let pick = shares.min(self.vault.liquid_assets() * supply / (live + 1));
+        crate::settle(&self.vault, SettleMode::Redeem, &[(u.clone(), pick)]);
+        let out = crate::claim_assets(&self.vault, u);
+        out + (shares - pick) * (live + 1) / (supply + 1)
+    }
+
+    /// The position at the live valuation.
+    fn worth(&self, u: &Address) -> i128 {
+        let v = &self.vault;
+        v.balance(u) * (v.live_valuation() + 1) / (v.total_supply() + 1)
+    }
+
+    /// Usually a user for whom `has` is not 0, so that sequences reach the
+    /// redeem side; any user one time in four.
+    fn user_with(&self, i: u8, has: &[i128]) -> (usize, Address) {
+        let some: Vec<usize> = (0..has.len()).filter(|k| has[*k] > 0).collect();
+        if some.is_empty() || i.is_multiple_of(4) {
+            return self.user(i);
+        }
+        let k = some[i as usize % some.len()];
+        (k, self.users[k].clone())
     }
 
     fn user(&self, i: u8) -> (usize, Address) {
@@ -822,6 +837,169 @@ fn model_fill(w: &W, pre: &Snap, usdc: i128, units: i128, fill: Fill) -> Result<
     })
 }
 
+// ---------------------------------------------------------------- settlement model
+
+const MODES: [SettleMode; 4] = [
+    SettleMode::None,
+    SettleMode::Deposit,
+    SettleMode::Redeem,
+    SettleMode::Both,
+];
+
+/// What a settlement at `total` should leave.
+#[derive(Debug, PartialEq)]
+struct Settled {
+    total: i128,
+    supply: i128,
+    reserved: i128,
+    /// assets credited to each user
+    credits: Vec<i128>,
+    /// shares each deposit is worth
+    minted: Vec<i128>,
+    /// value moved in or out at the settled price
+    moved: i128,
+}
+
+/// `frozen`: the requests the settlement may take. `None`: refused (not enough
+/// USDC, or deposits in a written-off vault).
+fn model_settle(
+    pre: &Snap,
+    total: i128,
+    mode: u8,
+    picks: &[i128],
+    frozen: &[bool],
+) -> Option<Settled> {
+    let n = picks.len();
+    let (mut ta, mut supply, mut liquid) = (total, pre.supply, pre.liquid);
+    let (mut minted, mut credits) = (vec![0; n], vec![0; n]);
+    let mut moved = 0;
+    let deposits: i128 = (0..n)
+        .filter(|k| frozen[*k])
+        .map(|k| pre.pend_assets[k])
+        .sum();
+    if matches!(MODES[mode as usize], SettleMode::Deposit | SettleMode::Both) && deposits > 0 {
+        // a written-off vault settles no deposit
+        if ta * 100 < supply {
+            return None;
+        }
+        for k in (0..n).filter(|k| frozen[*k]) {
+            minted[k] = pre.pend_assets[k] * (supply + 1) / (ta + 1);
+        }
+        let shares = deposits * (supply + 1) / (ta + 1);
+        ta += deposits;
+        supply += shares;
+        liquid += deposits;
+        moved += deposits;
+    }
+    let mut reserved = pre.reserved;
+    let shares: i128 = picks.iter().sum();
+    if shares > 0 {
+        for k in 0..n {
+            credits[k] = picks[k] * (ta + 1) / (supply + 1);
+        }
+        let assets = shares * (ta + 1) / (supply + 1);
+        if assets > liquid {
+            return None;
+        }
+        ta -= assets;
+        supply -= shares;
+        reserved += assets;
+        moved += assets;
+    }
+    Some(Settled {
+        total: ta,
+        supply,
+        reserved,
+        credits,
+        minted,
+        moved,
+    })
+}
+
+/// Settles `total` and checks the outcome against the model.
+#[allow(clippy::too_many_arguments)]
+fn settle_step(
+    w: &mut W,
+    fx: &mut Fx,
+    pre: &Snap,
+    name: &str,
+    total: i128,
+    (mode, pick): (u8, u8),
+    frozen_dep: &[bool],
+    frozen_red: &[bool],
+    allowed: bool,
+) -> Result<String, TestCaseError> {
+    let n = w.users.len();
+    let redeems = matches!(MODES[mode as usize], SettleMode::Redeem | SettleMode::Both);
+    // each user's share of the pick varies with the selector
+    let picks: Vec<i128> = (0..n)
+        .map(
+            |k| match (redeems && frozen_red[k], (pick as usize + k) % 4) {
+                (false, _) | (_, 3) => 0,
+                (_, 0) => pre.pend_shares[k],
+                (_, 1) => pre.pend_shares[k] / 2,
+                _ => pre.pend_shares[k].min(1),
+            },
+        )
+        .collect();
+    let list: Vec<_> = w.users.iter().cloned().zip(picks.iter().copied()).collect();
+    let r = rec(
+        name,
+        w.vault
+            .try_settle(&total, &MODES[mode as usize], &crate::picks(&w.e, &list)),
+    );
+    let model = model_settle(pre, total, mode, &picks, frozen_dep);
+    if r.is_some() != (allowed && model.is_some()) {
+        return Err(fail(
+            w,
+            "I13 settle",
+            format!("{name}({total}) -> {r:?}, allowed {allowed}, model {model:?}"),
+        ));
+    }
+    if r.is_some() {
+        let m = model.unwrap();
+        let got = (
+            w.vault.total_assets(),
+            w.vault.total_supply(),
+            w.vault.reserved_assets(),
+        );
+        if got != (m.total, m.supply, m.reserved) {
+            return Err(fail(w, "I13 settle", format!("{got:?} but model {m:?}")));
+        }
+        for (k, u) in w.users.clone().iter().enumerate() {
+            let c = (
+                w.vault.max_withdraw(u) - pre.claim_assets[k],
+                w.vault.max_mint(u) - pre.claim_shares[k],
+            );
+            if c != (m.credits[k], m.minted[k]) {
+                return Err(fail(
+                    w,
+                    "I13 settle",
+                    format!("user {k} got {c:?}, model {m:?}"),
+                ));
+            }
+        }
+        // Requests settled at a price the live one has left move that part
+        // of the gap between those who pass and those who stay.
+        let live = pre.ta.unwrap();
+        let gap = (live - total).abs();
+        let shift = m.moved * gap / (total + 1) + 2 * n as i128 + 4;
+        fx.up += shift;
+        fx.down += shift;
+        for t in w.tol.iter_mut() {
+            *t += shift + 2 * ((live + 1 + pre.supply) / (pre.supply + 1));
+        }
+        if gap > 0 {
+            w.taint("settled off the live valuation");
+        }
+        fx.settled = true;
+    }
+    Ok(format!(
+        "{name}({total}, {:?}, {picks:?}) -> {r:?}",
+        MODES[mode as usize]
+    ))
+}
+
 // ---------------------------------------------------------------- one step
 
 /// Owner actions that are meant to move the share price at once: the step
@@ -850,10 +1028,9 @@ struct Fx {
     down: i128,
     exempt: Option<Exempt>,
     fill: Option<FillOk>,
-    processed: Option<(u32, Option<u32>)>,
+    /// a settlement ran in this step
+    settled: bool,
     user_op: Option<usize>,
-    /// the held-surplus cap (half of gross) bound before the step
-    pre_capped: bool,
     /// a price the oracle recorded in this step
     wrote: Option<i128>,
 }
@@ -913,10 +1090,7 @@ fn fill_outcome(
 
 fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
     let pre = w.snap();
-    let mut fx = Fx {
-        pre_capped: pre.ta.is_some() && w.raw_held(pre.t) > pre.held,
-        ..Fx::default()
-    };
+    let mut fx = Fx::default();
     let honest_mode = w.honest;
     let price = w.last_price();
     // honest sequences: no price moves, donations, off-fair fills or write-offs
@@ -943,158 +1117,145 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         a.clone()
     };
     let res: String = match &a {
-        A::Deposit(u, x) => {
+        A::RequestDeposit(u, x) => {
             let (k, u) = w.user(*u);
             fx.user_op = Some(k);
             let amount = x.of(pre.uusdc[k]);
-            let maxd = ok(w.vault.try_max_deposit(&u)).unwrap_or(-1);
-            let prev = ok(w.vault.try_preview_deposit(&amount));
-            let r = rec("deposit", w.vault.try_deposit(&amount, &u, &u, &u));
-            if r.is_none()
-                && maxd > 0
-                && amount > 0
-                && amount <= pre.uusdc[k]
-                && prev.unwrap_or(0) > 0
-            {
-                return Err(fail(w, "SEP56-max", format!("deposit {amount} <= balance, max_deposit {maxd}, preview {prev:?} but deposit failed")));
-            }
-            if r.is_some() && pre.closed {
+            let r = rec(
+                "request_deposit",
+                w.vault.try_request_deposit(&amount, &u, &u),
+            );
+            let locked = pre.pend_assets[k] > 0 && pre.frozen_dep[k] && pre.proposed.is_some();
+            let expect =
+                !pre.paused && !pre.closed && !locked && amount > 0 && amount <= pre.uusdc[k];
+            if r.is_some() != expect {
                 return Err(fail(
                     w,
-                    "deposits-closed",
-                    format!("deposit {amount} accepted with deposits closed"),
+                    "request",
+                    format!("request_deposit {amount} -> {r:?}, expected ok={expect}"),
                 ));
             }
-            if let (Some(sh), Some(ta)) = (r, pre.ta) {
-                fx.up += entry_premium(amount, sh, ta, pre.supply);
-            }
-            format!("deposit({k}, {amount}) -> {r:?}")
+            format!("request_deposit({k}, {amount}) -> {r:?}")
         }
-        A::Mint(u, x) => {
-            let (k, u) = w.user(*u);
-            fx.user_op = Some(k);
-            let maxs = ok(w.vault.try_preview_deposit(&pre.uusdc[k])).unwrap_or(0);
-            let shares = x.of(maxs);
-            let r = rec("mint", w.vault.try_mint(&shares, &u, &u, &u));
-            if r.is_some() && pre.closed {
-                return Err(fail(
-                    w,
-                    "deposits-closed",
-                    format!("mint {shares} accepted with deposits closed"),
-                ));
-            }
-            if let (Some(paid), Some(ta)) = (r, pre.ta) {
-                fx.up += entry_premium(paid, shares, ta, pre.supply);
-            }
-            format!("mint({k}, {shares}) -> {r:?}")
-        }
-        // exits are queue-only: the synchronous ones must always refuse
-        A::Withdraw(u, x) => {
-            let (k, u) = w.user(*u);
-            fx.user_op = Some(k);
-            let bal = w.vault.balance(&u);
-            let amount = x.of(bal).max(1);
-            let r = rec("withdraw", w.vault.try_withdraw(&amount, &u, &u, &u));
-            if r.is_some() {
-                return Err(fail(
-                    w,
-                    "queue-only",
-                    format!("withdraw {amount} succeeded"),
-                ));
-            }
-            format!("withdraw({k}, {amount}) -> refused")
-        }
-        A::Redeem(u, x) => {
-            let (k, u) = w.user(*u);
-            fx.user_op = Some(k);
-            let shares = x.of(w.vault.balance(&u)).max(1);
-            let r = rec("redeem", w.vault.try_redeem(&shares, &u, &u, &u));
-            if r.is_some() {
-                return Err(fail(w, "queue-only", format!("redeem {shares} succeeded")));
-            }
-            format!("redeem({k}, {shares}) -> refused")
-        }
-        A::Request(u, x) => {
-            let (k, u) = w.user(*u);
+        A::RequestRedeem(u, x) => {
+            let (k, u) = w.user_with(*u, &pre.bal);
             fx.user_op = Some(k);
             let shares = x.of(pre.bal[k]);
-            let r = rec("request_redeem", w.vault.try_request_redeem(&shares, &u));
-            if let Some(id) = r {
-                let req = w.vault.redeem_request(&id).unwrap();
-                let expect = pre.seq.saturating_add(pre.cancel_delay);
-                if req.unlock_ledger != expect || id != pre.tail {
-                    return Err(fail(
-                        w,
-                        "request",
-                        format!(
-                            "request id {id} (tail {}) unlock_ledger {} != seq {} + delay {}",
-                            pre.tail, req.unlock_ledger, pre.seq, pre.cancel_delay
-                        ),
-                    ));
-                }
-                if req.assets < MIN_REQUEST_ASSETS {
-                    return Err(fail(
-                        w,
-                        "request",
-                        format!("request quoted {} below the minimum", req.assets),
-                    ));
-                }
+            let r = rec(
+                "request_redeem",
+                w.vault.try_request_redeem(&shares, &u, &u),
+            );
+            let locked = pre.pend_shares[k] > 0 && pre.frozen_red[k] && pre.proposed.is_some();
+            let expect = !pre.paused && !locked && shares > 0 && shares <= pre.bal[k];
+            if r.is_some() != expect {
+                return Err(fail(
+                    w,
+                    "request",
+                    format!("request_redeem {shares} -> {r:?}, expected ok={expect}"),
+                ));
             }
             format!("request_redeem({k}, {shares}) -> {r:?}")
         }
-        A::Cancel(p, bogus) => {
-            if pre.requests.is_empty() || *bogus && p % 4 == 0 {
-                let id = pre.requests.last().map(|r| r.0 + 1).unwrap_or(0) + *p as u64;
-                let r = rec("cancel_redeem(bogus)", w.vault.try_cancel_redeem(&id));
-                if r.is_some() {
-                    return Err(fail(
-                        w,
-                        "cancel",
-                        format!("cancel of unknown id {id} succeeded"),
-                    ));
-                }
-                format!("cancel_redeem(bogus {id}) -> {r:?}")
-            } else {
-                let (id, req) = pre.requests[*p as usize % pre.requests.len()].clone();
-                // the delay is fixed per request: a later change of the
-                // owner's setting neither unlocks nor locks it
-                let unlocked = pre.seq >= req.unlock_ledger;
-                let r = rec("cancel_redeem", w.vault.try_cancel_redeem(&id));
-                if r.is_some() != unlocked {
-                    return Err(fail(
-                        w,
-                        "cancel-delay",
-                        format!(
-                        "cancel id {id} at seq {} (unlock_ledger {}, delay now {}) -> {r:?}, expected ok={unlocked}",
-                        pre.seq, req.unlock_ledger, pre.cancel_delay),
-                    ));
-                }
-                if let Some(k) = w.users.iter().position(|x| *x == req.owner) {
-                    fx.user_op = Some(k);
-                }
-                format!(
-                    "cancel_redeem({id}) seq {} unlock_ledger {} -> {r:?}",
-                    pre.seq, req.unlock_ledger
-                )
-            }
-        }
-        A::Process(m) => {
-            let r = rec("process_redeems", w.vault.try_process_redeems(&(*m as u32)));
-            fx.processed = Some((*m as u32, r));
-            format!("process_redeems({m}) -> {r:?}")
-        }
-        A::Claim(u) => {
-            let (k, u) = w.user(*u);
+        A::CancelDeposit(u) => {
+            let (k, u) = w.user_with(*u, &pre.pend_assets);
             fx.user_op = Some(k);
-            let r = rec("claim", w.vault.try_claim(&u));
-            if pre.claimable[k] > 0 && r != Some(pre.claimable[k]) {
+            let r = rec("cancel_deposit", w.vault.try_cancel_request_deposit(&u));
+            let locked = pre.frozen_dep[k] && pre.proposed.is_some();
+            if r.is_some() != (!pre.paused && pre.pend_assets[k] > 0 && !locked) {
+                return Err(fail(w, "cancel", format!("cancel deposit -> {r:?}")));
+            }
+            format!("cancel_request_deposit({k}) -> {r:?}")
+        }
+        A::CancelRedeem(u) => {
+            let (k, u) = w.user_with(*u, &pre.pend_shares);
+            fx.user_op = Some(k);
+            let r = rec("cancel_redeem", w.vault.try_cancel_request_redeem(&u));
+            let locked = pre.frozen_red[k] && pre.proposed.is_some();
+            if r.is_some() != (!pre.paused && pre.pend_shares[k] > 0 && !locked) {
+                return Err(fail(w, "cancel", format!("cancel redeem -> {r:?}")));
+            }
+            format!("cancel_request_redeem({k}) -> {r:?}")
+        }
+        A::ClaimShares(u, x) => {
+            let (k, u) = w.user_with(*u, &pre.claim_shares);
+            fx.user_op = Some(k);
+            let shares = x.of(pre.claim_shares[k]);
+            let r = rec("mint", w.vault.try_mint(&shares, &u, &u, &w.donor));
+            if r.is_some() != (!pre.paused && shares > 0 && shares <= pre.claim_shares[k]) {
+                return Err(fail(w, "claim", format!("mint {shares} -> {r:?}")));
+            }
+            format!("mint({k}, {shares}) -> {r:?}")
+        }
+        A::ClaimAssets(u, x) => {
+            let (k, u) = w.user_with(*u, &pre.claim_assets);
+            fx.user_op = Some(k);
+            let assets = x.of(pre.claim_assets[k]);
+            let r = rec("withdraw", w.vault.try_withdraw(&assets, &u, &u, &w.donor));
+            if r.is_some() != (!pre.paused && assets > 0 && assets <= pre.claim_assets[k]) {
+                return Err(fail(w, "claim", format!("withdraw {assets} -> {r:?}")));
+            }
+            format!("withdraw({k}, {assets}) -> {r:?}")
+        }
+        A::Propose(o) => {
+            let live = pre.ta.unwrap_or(pre.settled);
+            let total = live + live * *o as i128 / 100_000;
+            let r = rec("propose_valuation", w.vault.try_propose_valuation(&total));
+            let expect =
+                !pre.paused && pre.ta.is_some() && (total - live).abs() * BPS <= GAP_BPS * live;
+            if r.is_some() != expect {
                 return Err(fail(
                     w,
-                    "claim",
-                    format!("claimable {} but claim -> {r:?}", pre.claimable[k]),
+                    "propose",
+                    format!("propose {total} (live {live}) -> {r:?}, expected ok={expect}"),
                 ));
             }
-            format!("claim({k}) -> {r:?}")
+            format!("propose_valuation({total}) live {live} -> {r:?}")
+        }
+        A::SettleProposed(mode, pick) => match pre.proposed {
+            None => "settle -> skipped (nothing proposed)".into(),
+            Some(total) => {
+                let allowed = !pre.paused
+                    && pre
+                        .ta
+                        .is_some_and(|live| (total - live).abs() * BPS <= GAP_BPS * live);
+                let (fd, fr) = (pre.frozen_dep.clone(), pre.frozen_red.clone());
+                settle_step(
+                    w,
+                    &mut fx,
+                    &pre,
+                    "settle",
+                    total,
+                    (*mode, *pick),
+                    &fd,
+                    &fr,
+                    allowed,
+                )?
+            }
+        },
+        A::Epoch(mode, pick) => {
+            let r = pre
+                .ta
+                .and_then(|live| rec("propose_valuation", w.vault.try_propose_valuation(&live)));
+            if r.is_some() != (pre.ta.is_some() && !pre.paused) {
+                return Err(fail(w, "propose", format!("live valuation refused: {r:?}")));
+            }
+            match (r, pre.ta) {
+                (Some(_), Some(live)) => {
+                    let all = vec![true; w.users.len()];
+                    settle_step(
+                        w,
+                        &mut fx,
+                        &pre,
+                        "epoch",
+                        live,
+                        (*mode, *pick),
+                        &all,
+                        &all,
+                        true,
+                    )?
+                }
+                _ => "epoch -> no valuation".into(),
+            }
         }
         A::Allocate(x) => {
             let amount = x.of(pre.liquid);
@@ -1346,20 +1507,9 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
             format!("unpause -> {r:?}")
         }
         A::SetDepositsClosed(b) => {
-            let r = rec("set_deposits_closed", w.vault.try_set_deposits_closed(b));
-            format!("set_deposits_closed({b}) -> {r:?}")
-        }
-        A::SetCancelDelay(s) => {
-            let l = [0u32, 1, 10, 720, 17_280, 17_281][(*s % 6) as usize];
-            let r = rec("set_cancel_delay", w.vault.try_set_cancel_delay(&l));
-            if r.is_some() != (l <= 17_280) {
-                return Err(fail(
-                    w,
-                    "cancel-delay-cap",
-                    format!("set_cancel_delay({l}) -> {r:?}"),
-                ));
-            }
-            format!("set_cancel_delay({l}) -> {r:?}")
+            let cap = if *b { 0 } else { i128::MAX };
+            let r = rec("set_max_cap", w.vault.try_set_max_cap(&cap));
+            format!("set_max_cap({cap}) -> {r:?}")
         }
         A::SetUnlockSecs(s) => {
             let v = [0u64, 60, 3_600, DAY, 7 * DAY, 30 * DAY, 30 * DAY + 1][(*s % 7) as usize];
@@ -1530,7 +1680,6 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         A::Unauth(kind, u) => {
             let (k, u) = w.user(*u);
             w.e.set_auths(&[]);
-            let id = pre.requests.first().map(|r| r.0).unwrap_or(0);
             let msg = Bytes::from_slice(&w.e, &[0u8; 24]);
             let att = Bytes::from_slice(&w.e, b"ok");
             let (name, r): (&str, bool) = match kind % 20 {
@@ -1560,10 +1709,22 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                 ),
                 7 => (
                     "request_redeem",
-                    w.vault.try_request_redeem(&USDC, &u).is_ok(),
+                    w.vault.try_request_redeem(&USDC, &u, &u).is_ok(),
                 ),
-                8 => ("cancel_redeem", w.vault.try_cancel_redeem(&id).is_ok()),
-                9 => ("claim", w.vault.try_claim(&u).is_ok()),
+                8 => (
+                    "cancel_request_redeem",
+                    w.vault.try_cancel_request_redeem(&u).is_ok(),
+                ),
+                9 => (
+                    "settle",
+                    w.vault
+                        .try_settle(
+                            &pre.proposed.unwrap_or(pre.settled),
+                            &SettleMode::None,
+                            &crate::picks(&w.e, &[]),
+                        )
+                        .is_ok(),
+                ),
                 10 => (
                     "confirm_subscription",
                     w.partner
@@ -1584,8 +1745,8 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
                     w.partner.try_write_off_transit(&1).is_ok(),
                 ),
                 15 => (
-                    "set_deposits_closed",
-                    w.vault.try_set_deposits_closed(&true).is_ok(),
+                    "propose_valuation",
+                    w.vault.try_propose_valuation(&pre.settled).is_ok(),
                 ),
                 16 => ("set_limits", w.partner.try_set_limits(&DAY, &100).is_ok()),
                 17 => (
@@ -1654,20 +1815,11 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
         stat("note: unsmoothed rise (unlock_secs 0)".into());
     }
     if post.t > pre.t {
-        // released over time: the unlock, the queue surplus, the deferred
+        // released over time: the unlock, the deferred
         // fill differences (a positive one raises the value as it runs off,
         // a negative one lowers it)
-        fx.up += unit_time.max(0)
-            // the view reads 0 while the vault cannot be valued (halted
-            // feed): the modelled release counts too
-            + (pre.held - post.held)
-                .max(w.raw_held(pre.t) - w.raw_held(post.t))
-                .max(0)
-            + (pre.deferred - post.deferred).max(0)
-            + 3;
-        // the held surplus can grow back as its cap (half of gross)
-        // rises with time
-        fx.down += (post.deferred - pre.deferred).max(0) + (post.held - pre.held).max(0) + 3;
+        fx.up += unit_time.max(0) + (pre.deferred - post.deferred).max(0) + 3;
+        fx.down += (post.deferred - pre.deferred).max(0) + 3;
     }
     // a price fall applies at once, by design, to the unlocked valuation and
     // to the raw cap on it
@@ -1690,36 +1842,45 @@ fn step(w: &mut W, a: &A) -> Result<(), TestCaseError> {
 
 fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> {
     let n = w.users.len();
-    // I1 vault USDC >= reserved
-    if s.vault_usdc < s.reserved {
+    // I1 the vault's USDC has three owners, each counted once
+    let sp: i128 = s.pend_assets.iter().sum();
+    if s.vault_usdc != s.reserved + s.pending_assets + s.liquid
+        || s.pending_assets != sp
+        || s.liquid < 0
+    {
         return Err(fail(
             w,
-            "I1 usdc>=reserved",
-            format!("usdc {} < reserved {}", s.vault_usdc, s.reserved),
-        ));
-    }
-    // I2 sum claimable == reserved
-    let sc: i128 = s.claimable.iter().sum();
-    if sc != s.reserved {
-        return Err(fail(
-            w,
-            "I2 claimables",
-            format!("sum claimable {sc} != reserved {}", s.reserved),
-        ));
-    }
-    // I3 pending == vault-held shares == sum of open requests
-    let sr: i128 = s.requests.iter().map(|r| r.1.shares).sum();
-    if s.pending != s.vault_self || s.pending != sr {
-        return Err(fail(
-            w,
-            "I3 pending",
+            "I1 usdc",
             format!(
-                "pending {} vault-held {} requests {sr}",
+                "usdc {} reserved {} pending {} (requests {sp}) liquid {}",
+                s.vault_usdc, s.reserved, s.pending_assets, s.liquid
+            ),
+        ));
+    }
+    // I2 the claims are covered, but for rounding
+    let sc: i128 = s.claim_assets.iter().sum();
+    if sc > s.reserved {
+        return Err(fail(
+            w,
+            "I2 claims",
+            format!("claims {sc} > reserved {}", s.reserved),
+        ));
+    }
+    // I3 custody covers the waiting redemptions and the unclaimed deposits
+    let sr: i128 = s.pend_shares.iter().sum();
+    let sm: i128 = s.claim_shares.iter().sum();
+    if s.pending != sr || s.vault_self < sr + sm {
+        return Err(fail(
+            w,
+            "I3 custody",
+            format!(
+                "pending {} requests {sr} unclaimed {sm} vault-held {}",
                 s.pending, s.vault_self
             ),
         ));
     }
-    // I4 supply == sum of balances (users + vault + seed holder)
+    // I4 supply == sum of balances (users + vault + seed holder); the settled
+    // valuation moves only in a settlement
     let sb: i128 = s.bal.iter().sum::<i128>() + s.vault_self + s.seed_bal;
     if sb != s.supply {
         return Err(fail(
@@ -1728,88 +1889,15 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             format!("supply {} != sum balances {sb}", s.supply),
         ));
     }
-    // I13 process_redeems against an exact model
-    let mut process_tol = 0;
-    if let Some((max, r)) = fx.processed {
-        let model = pre.ta.filter(|_| !pre.paused).map(|ta| {
-            let mut supply = pre.supply;
-            let mut total = ta;
-            let mut liquid = pre.liquid;
-            let mut done = 0u32;
-            let mut paid = 0u32;
-            let mut surplus = 0i128;
-            let mut credits = vec![0i128; n];
-            if !impaired(supply, total) {
-                let mut id = pre.head;
-                while id < pre.tail && done < max && paid < MAX_PAID_PER_CALL {
-                    let Some((_, req)) = pre.requests.iter().find(|(j, _)| *j == id) else {
-                        id += 1;
-                        done += 1;
-                        continue;
-                    };
-                    let worth = req.shares * (total + 1) / (supply + 1);
-                    let assets = worth.min(req.assets);
-                    if assets > liquid {
-                        break;
-                    }
-                    surplus += worth - assets;
-                    supply -= req.shares;
-                    total -= worth;
-                    liquid -= assets;
-                    if let Some(k) = w.users.iter().position(|x| *x == req.owner) {
-                        credits[k] += assets;
-                    }
-                    paid += 1;
-                    id += 1;
-                    done += 1;
-                }
-            }
-            (done, surplus, credits, paid)
-        });
-        match (model, r) {
-            (None, Some(_)) => {
-                return Err(fail(
-                    w,
-                    "I13 process",
-                    "process_redeems ran while paused or unvaluable".into(),
-                ))
-            }
-            (Some((done, ..)), None) => {
-                return Err(fail(
-                    w,
-                    "I13 process",
-                    format!("process_redeems reverted; model consumes {done}"),
-                ))
-            }
-            (Some((done, surplus, credits, paid)), Some(got)) => {
-                if got != done || s.head != pre.head + done as u64 {
-                    return Err(fail(
-                        w,
-                        "I13 process",
-                        format!(
-                            "consumed {got} (head {} -> {}), model {done}",
-                            pre.head, s.head
-                        ),
-                    ));
-                }
-                for (k, c) in credits.iter().enumerate() {
-                    let d = s.claimable[k] - pre.claimable[k];
-                    if d != *c {
-                        return Err(fail(
-                            w,
-                            "I13 process",
-                            format!("user {k} credited {d}, model {c}"),
-                        ));
-                    }
-                }
-                if surplus > 0 {
-                    w.hold_surplus(s.t, surplus);
-                }
-                obs_max("queue surplus held per process call (stroops)", surplus);
-                process_tol = paid as i128;
-            }
-            (None, None) => {}
-        }
+    if !fx.settled && s.settled != pre.settled {
+        return Err(fail(
+            w,
+            "I4 settled",
+            format!(
+                "total_assets {} -> {} without a settlement",
+                pre.settled, s.settled
+            ),
+        ));
     }
     // I5 adapter books: the USDC is idle + unbooked; a positive deferral is
     // a gain still being released, kept on the adapter as cash
@@ -1837,33 +1925,13 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             format!("engine {:?} adapter {:?}", s.engine_tv, s.partner_tv),
         ));
     }
-    // I7 total_assets = gross - held surplus, gross = liquid + deployed, the
-    // held surplus = min(the modelled release, gross / 2); the adapter's
-    // value = min(cash + units x unlocked - deferred, cash + units x raw),
-    // cash = idle + in transit
+    // I7 the adapter's value = min(cash + units x unlocked - deferred, cash +
+    // units x raw), cash = idle + in transit; the vault's live view adds its
+    // liquid USDC
     if let Some(ta) = s.ta {
-        let Some(tv) = s.engine_tv else {
-            return Err(fail(
-                w,
-                "I7 total",
-                "total_assets valued but the engine did not".into(),
-            ));
-        };
-        let gross = s.liquid + tv;
-        let raw_held = w.raw_held(s.t);
-        let held = raw_held.min(gross.max(0) / 2);
-        if s.held != held || ta != (gross - held).max(0) {
-            return Err(fail(
-                w,
-                "I7 total",
-                format!(
-                    "ta {ta}, held {} (model raw {} cap {}), liquid {} deployed {tv}",
-                    s.held,
-                    raw_held,
-                    gross / 2,
-                    s.liquid
-                ),
-            ));
+        let tv = s.engine_tv.unwrap();
+        if ok(w.vault.try_live_valuation()) != Some(ta) {
+            return Err(fail(w, "I7 live", format!("live_valuation is not {ta}")));
         }
         let (unl, raw) = match (s.units, s.unlocked, s.raw) {
             (0, _, _) => (0, 0),
@@ -1894,19 +1962,8 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 unl - s.deferred - raw,
             );
         }
-    } else if s.engine_tv.is_some() {
-        return Err(fail(
-            w,
-            "I7 total",
-            "engine valued but total_assets failed".into(),
-        ));
-    }
-    let raw_held = w.raw_held(s.t);
-    if raw_held > 0 && s.ta.is_some() && s.held < raw_held {
-        obs_max(
-            "held surplus cap binding: raw held - held (stroops)",
-            raw_held - s.held,
-        );
+    } else if ok(w.vault.try_live_valuation()).is_some() {
+        return Err(fail(w, "I7 live", "valued without the engine".into()));
     }
     // I11 unlocked <= raw; same availability; matches the unlock state
     match (s.raw, s.unlocked) {
@@ -1947,7 +2004,7 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             ));
         }
     }
-    // I12 max_* never panic; zero when unvaluable, paused or closed
+    // I12 max_* never panic; zero when paused
     for (k, u) in w.users.clone().iter().enumerate() {
         let m = [
             w.vault.try_max_deposit(u),
@@ -1969,7 +2026,7 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             }
         }
         let zero = vals.iter().all(|v| *v == 0);
-        if (s.ta.is_none() || s.paused) && !zero {
+        if s.paused && !zero {
             return Err(fail(
                 w,
                 "I12 max-zero",
@@ -1979,13 +2036,6 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 ),
             ));
         }
-        if s.closed && (vals[0] != 0 || vals[1] != 0) {
-            return Err(fail(
-                w,
-                "I12 closed",
-                format!("deposits closed but max_deposit/mint = {vals:?}"),
-            ));
-        }
         if s.halted && s.ta.is_some() && s.units > 0 {
             return Err(fail(
                 w,
@@ -1993,16 +2043,6 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 format!(
                     "halted with {} units but total_assets = {:?}",
                     s.units, s.ta
-                ),
-            ));
-        }
-        if vals[2] != 0 || vals[3] != 0 {
-            return Err(fail(
-                w,
-                "I12 queue-only",
-                format!(
-                    "max_withdraw/max_redeem = {:?}, exits are queue-only",
-                    &vals[2..]
                 ),
             ));
         }
@@ -2065,20 +2105,9 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
     }
     // I10 share price steps
     let holdings: Vec<i128> = (0..n)
-        .map(|k| {
-            s.bal[k]
-                + s.requests
-                    .iter()
-                    .filter(|r| r.1.owner == w.users[k])
-                    .map(|r| r.1.shares)
-                    .sum::<i128>()
-        })
+        .map(|k| s.bal[k] + s.pend_shares[k] + s.claim_shares[k])
         .collect();
     let pps_tol = |ta: i128, sup: i128| 2 * ((ta + 1 + sup) / (sup + 1)) + 3;
-    if fx.pre_capped || (s.ta.is_some() && w.raw_held(s.t) > s.held) {
-        // strict all the same: recorded to see how often it binds
-        stat("note: held-surplus cap (gross/2) binding".into());
-    }
     if let Some(x) = fx.exempt {
         w.jump_skip.get_or_insert(match x {
             Exempt::WriteOff => "write-off",
@@ -2096,7 +2125,7 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
             // jn/(S0+1) = (TA1+1) - (S1+1)(TA0+1)/(S0+1): the change of the
             // share price times the shares now out, in stroops of value
             let jn = (ta1 + 1) * (s0 + 1) - (s.supply + 1) * (ta0 + 1);
-            let tol = pps_tol(ta0, s0) + pps_tol(ta1, s.supply) + process_tol + 2;
+            let tol = pps_tol(ta0, s0) + pps_tol(ta1, s.supply) + 2;
             let j = jn / (s0 + 1);
             if let Some(why) = w.jump_skip {
                 obs_max(
@@ -2107,25 +2136,32 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
                 if jn > (w.up_acc + tol) * (s0 + 1) {
                     return Err(fail(w, "I10 jump-up", format!(
                         "share price rose by {j} stroops of value in one step; allowed {} + rounding {tol}; \
-                         TA {ta0} -> {ta1}, supply {s0} -> {}, held {} -> {}, deferred {} -> {}, \
+                         TA {ta0} -> {ta1}, supply {s0} -> {}, deferred {} -> {}, \
                          unlocked {:?} -> {:?}, raw {:?}, units {} -> {}",
-                        w.up_acc, s.supply, pre.held, s.held, pre.deferred, s.deferred,
+                        w.up_acc, s.supply, pre.deferred, s.deferred,
                         pre.unlocked, s.unlocked, s.raw, pre.units, s.units)));
                 }
                 if -jn > (w.down_acc + tol) * (s0 + 1) {
                     return Err(fail(w, "I10 jump-down", format!(
                         "share price fell by {} stroops of value in one step; allowed {} + rounding {tol}; \
-                         TA {ta0} -> {ta1}, supply {s0} -> {}, held {} -> {}, deferred {} -> {}, \
+                         TA {ta0} -> {ta1}, supply {s0} -> {}, deferred {} -> {}, \
                          unlocked {:?} -> {:?}, raw {:?}, units {} -> {}",
-                        -j, w.down_acc, s.supply, pre.held, s.held, pre.deferred, s.deferred,
+                        -j, w.down_acc, s.supply, pre.deferred, s.deferred,
                         pre.unlocked, s.unlocked, s.raw, pre.units, s.units)));
                 }
             }
         }
         // I9 pro-rata ledger
         if let Some(b) = &w.base {
-            for k in 0..n {
-                let h = b.holdings[k];
+            for (k, now) in holdings.iter().enumerate() {
+                // Shares settled in this step left at the settled price: the
+                // step is borne by those that stay (what the leavers gained
+                // or lost on it is in the settlement's tolerance).
+                let h = if fx.settled {
+                    b.holdings[k].min(*now)
+                } else {
+                    b.holdings[k]
+                };
                 let d = h * (ta1 + 1) / (s.supply + 1) - h * (b.ta + 1) / (b.supply + 1);
                 w.entitled[k] += d;
                 w.tol[k] += 1; // floor on each side of the difference
@@ -2134,15 +2170,9 @@ fn check(w: &mut W, pre: &Snap, s: &Snap, fx: &Fx) -> Result<(), TestCaseError> 
         if let Some(k) = fx.user_op {
             w.tol[k] += 2 * ((ta1 + 1 + s.supply) / (s.supply + 1)) + 2;
         }
-        for k in 0..n {
-            let queued: i128 = s
-                .requests
-                .iter()
-                .filter(|r| r.1.owner == w.users[k])
-                .map(|r| (r.1.shares * (ta1 + 1) / (s.supply + 1)).min(r.1.assets))
-                .sum();
-            let held = s.bal[k] * (ta1 + 1) / (s.supply + 1) + queued;
-            let gain = s.uusdc[k] - w.init_usdc[k] + s.claimable[k] + held;
+        for (k, h) in holdings.iter().enumerate() {
+            let held = h * (ta1 + 1) / (s.supply + 1);
+            let gain = s.uusdc[k] - w.init_usdc[k] + s.claim_assets[k] + s.pend_assets[k] + held;
             let ent = w.entitled[k] + 1;
             if gain > ent + w.tol[k] {
                 return Err(fail(
@@ -2271,7 +2301,6 @@ fn poc_world<'a>() -> W<'a> {
         users: vec![2_000_000, 2_000_000, 2_000_000],
         unlock_secs: 3, // 7 days
         floor_bps: 0,
-        seed_deposit: false,
         pre_yield: 0,
         price0: 1_000, // 1.0
         seed_invest: 0,
@@ -2286,7 +2315,7 @@ fn poc_world<'a>() -> W<'a> {
 fn regression_f1_redemption_fill_during_unlock_is_deferred() {
     let w = poc_world();
     let (alice, mallory) = (w.users[0].clone(), w.users[2].clone());
-    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    w.enter(&alice, 1_000_000 * USDC);
     w.engine.allocate(&w.partner.address, &(1_000_000 * USDC));
     w.partner.dispatch(&(1_000_000 * USDC));
     w.partner.confirm_subscription(
@@ -2301,85 +2330,21 @@ fn regression_f1_redemption_fill_during_unlock_is_deferred() {
         .push(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
     // Mallory deposits just before the operator books a redemption of all units
     let d = 1_000_000 * USDC;
-    w.vault.deposit(&d, &mallory, &mallory, &mallory);
-    let ta0 = w.vault.total_assets();
+    w.enter(&mallory, d);
+    let ta0 = w.vault.live_valuation();
     let units = w.partner.units();
     let usdc = units * ONE * 1004 / 1000 / 1_000_000;
     w.fund_operator(usdc);
     w.partner.settle_redemption(&units, &usdc);
-    let ta1 = w.vault.total_assets();
+    let ta1 = w.vault.live_valuation();
     assert!(
         w.partner.deferred() > 3_000 * USDC,
         "the locked part is deferred"
     );
     assert!((ta1 - ta0).abs() <= 2, "settle moved TA {ta0} -> {ta1}");
-    // exits are queue-only: the whole position, quoted now, paid at processing
-    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
-    w.vault.process_redeems(&10);
-    let out = w.vault.claim(&mallory);
-    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
-    let profit = out + left - d;
+    // out at once, at the valuation right after
+    let profit = w.leave(&mallory) - d;
     assert!(profit <= 2, "Mallory profit {profit} stroops after 0 s");
-}
-
-/// Was F2: queued shares paid at their (lower) request-time quote handed the
-/// gap to the remaining holders in one step when `process_redeems` ran, so
-/// deposit -> process_redeems -> withdraw captured it. The gap is now held
-/// and released over 7 days: the sandwich earns nothing.
-#[test]
-fn regression_f2_process_redeems_surplus_is_released_over_time() {
-    let w = poc_world();
-    let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
-    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
-    w.partner.dispatch(&(2_000_000 * USDC));
-    w.partner.confirm_subscription(
-        &(2_000_000 * USDC),
-        &(2_000_000 * 1_000_000),
-        &crate::oid(&w.partner.env),
-    );
-    let shares = w.vault.balance(&bob);
-    w.vault.request_redeem(&shares, &bob);
-    // three weekly +0.4% steps, each fully unlocked
-    let mut p = ONE;
-    for _ in 0..3 {
-        let t = w.now() + 7 * DAY;
-        w.e.ledger().set_timestamp(t);
-        p = p * 1004 / 1000;
-        w.oracle.push(&w.reporter, &fshare(), &p, &t);
-    }
-    let t = w.now() + 7 * DAY;
-    w.e.ledger().set_timestamp(t);
-    w.oracle.push(&w.reporter, &fshare(), &p, &t);
-    // the operator brings 1.1M of units back
-    let units = 1_100_000 * 1_000_000;
-    let usdc = val(units, p);
-    w.fund_operator(usdc);
-    w.partner.settle_redemption(&units, &usdc);
-    w.engine.deallocate(&w.partner.address, &usdc);
-    let quote = w.vault.redeem_request(&0).unwrap().assets;
-    let value = w.vault.preview_redeem(&shares);
-    assert!(value - quote > 10_000 * USDC, "a real gap to release");
-    // sandwich, all in one ledger
-    let d = 1_000_000 * USDC;
-    w.vault.deposit(&d, &mallory, &mallory, &mallory);
-    let ta0 = w.vault.total_assets();
-    let s0 = w.vault.total_supply();
-    assert_eq!(w.vault.process_redeems(&5), 1);
-    let ta1 = w.vault.total_assets();
-    let s1 = w.vault.total_supply();
-    // price per share unchanged up to rounding
-    let jn = (ta1 + 1) * (s0 + 1) - (s1 + 1) * (ta0 + 1);
-    assert!(jn.abs() <= 3 * (s0 + 1), "process stepped the price");
-    assert!((w.vault.held_surplus() - (value - quote)).abs() <= 2);
-    // exits are queue-only: the whole position, quoted now, paid at processing
-    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
-    w.vault.process_redeems(&10);
-    let out = w.vault.claim(&mallory);
-    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
-    let profit = out + left - d;
-    assert!(profit <= 2, "Mallory sandwich profit {profit} stroops");
 }
 
 // ---------------------------------------------------------------- tenth-pass findings
@@ -2395,7 +2360,7 @@ fn regression_f2_process_redeems_surplus_is_released_over_time() {
 fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     let w = poc_world();
     let (alice, mallory) = (w.users[0].clone(), w.users[2].clone());
-    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
+    w.enter(&alice, 1_000_000 * USDC);
     w.engine.allocate(&w.partner.address, &(1_000_000 * USDC));
     w.partner.dispatch(&(1_000_000 * USDC));
     w.partner.confirm_subscription(
@@ -2409,16 +2374,12 @@ fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
     w.oracle
         .push(&w.reporter, &fshare(), &(ONE * 1004 / 1000), &t);
     let d = 1_000_000 * USDC;
-    w.vault.deposit(&d, &mallory, &mallory, &mallory);
-    let ta0 = w.vault.total_assets();
+    w.enter(&mallory, d);
+    let ta0 = w.vault.live_valuation();
     w.oracle.set_unlock_secs(&fshare(), &0);
-    let ta1 = w.vault.total_assets();
-    // exits are queue-only: the whole position, quoted now, paid at processing
-    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
-    w.vault.process_redeems(&10);
-    let out = w.vault.claim(&mallory);
-    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
-    let profit = out + left - d;
+    let ta1 = w.vault.live_valuation();
+    // out at once, at the valuation right after
+    let profit = w.leave(&mallory) - d;
     std::println!(
         "F-A: TA {ta0} -> {ta1} (+{} USDC) on set_unlock_secs(0); Mallory profit {profit} stroops after 0 s",
         (ta1 - ta0) / USDC
@@ -2437,8 +2398,8 @@ fn regression_fa_lowering_unlock_secs_does_not_release_the_locked_rise() {
 fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let w = poc_world();
     let (alice, bob) = (w.users[0].clone(), w.users[1].clone());
-    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    w.enter(&alice, 1_000_000 * USDC);
+    w.enter(&bob, 1_000_000 * USDC);
     w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
     w.partner.dispatch(&(2_000_000 * USDC));
     // +0.4% step, then a subscription at the raw price during the release
@@ -2458,12 +2419,12 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
     let market = w.partner.available() + w.partner.in_transit() + val(w.partner.units(), low);
     let booked = w.partner.total_value();
     let excess = booked - market;
-    let bob_now = w.vault.preview_redeem(&w.vault.balance(&bob));
+    let bob_now = w.worth(&bob);
     // six days on, with no further move, the deferral has run off
     let t = w.now() + 6 * DAY;
     w.e.ledger().set_timestamp(t);
     w.oracle.push(&w.reporter, &fshare(), &low, &t);
-    let bob_later = w.vault.preview_redeem(&w.vault.balance(&bob));
+    let bob_later = w.worth(&bob);
     std::println!(
         "F-B: deferred at the fill {deferred0}; after the fall the adapter is valued {booked} vs units x price {market} \
          ({} USDC above); Bob's shares worth {bob_now} right after the fall, {bob_later} six days later \
@@ -2486,8 +2447,8 @@ fn regression_fb_a_fall_after_a_deferred_subscription_applies_at_once() {
 fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let w = poc_world();
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
-    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    w.enter(&alice, 1_000_000 * USDC);
+    w.enter(&bob, 1_000_000 * USDC);
     w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
     w.partner.dispatch(&(2_000_000 * USDC));
     // +0.4% step, a subscription at the raw price during its release
@@ -2507,19 +2468,15 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     let t = w.now() + DAY;
     w.e.ledger().set_timestamp(t);
     let d = 1_000_000 * USDC;
-    w.vault.deposit(&d, &mallory, &mallory, &mallory);
-    let ta0 = w.vault.total_assets();
+    w.enter(&mallory, d);
+    let ta0 = w.vault.live_valuation();
     let deferred = w.partner.deferred();
     assert_eq!(deferred, 0, "the fall voided the subscription's deferral");
     w.oracle
         .push(&w.reporter, &fshare(), &(ONE * 999 / 1000), &t);
-    let ta1 = w.vault.total_assets();
-    // exits are queue-only: the whole position, quoted now, paid at processing
-    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
-    w.vault.process_redeems(&10);
-    let out = w.vault.claim(&mallory);
-    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
-    let profit = out + left - d;
+    let ta1 = w.vault.live_valuation();
+    // out at once, at the valuation right after
+    let profit = w.leave(&mallory) - d;
     std::println!(
         "F-C: deferral left {deferred}; TA {ta0} -> {ta1} (+{} USDC) on one set_price; Mallory profit {profit} stroops ({} USDC) after 0 s",
         (ta1 - ta0) / USDC,
@@ -2527,83 +2484,6 @@ fn regression_fc_a_rise_after_a_fall_does_not_release_the_deferral() {
     );
     assert!(ta1 - ta0 <= 2, "a reporter push stepped the share price");
     assert!(profit <= 2, "Mallory profit {profit}");
-}
-
-/// Was F-D: with `held_surplus` capped at a tenth of gross assets, a whale
-/// exit (1.9M queued against 50k, two weekly NAV steps) left a surplus above
-/// the cap, released in the permissionless `process_redeems` itself; while
-/// the cap bound, deposits and withdrawals stepped the price too. At half of
-/// gross the same exit stays below the cap.
-#[test]
-fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
-    let w = poc_world();
-    let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
-    w.vault.deposit(&(1_900_000 * USDC), &alice, &alice, &alice);
-    w.vault.deposit(&(50_000 * USDC), &bob, &bob, &bob);
-    w.engine.allocate(&w.partner.address, &(1_950_000 * USDC));
-    w.partner.dispatch(&(1_950_000 * USDC));
-    w.partner.confirm_subscription(
-        &(1_950_000 * USDC),
-        &(1_950_000 * 1_000_000),
-        &crate::oid(&w.partner.env),
-    );
-    let shares = w.vault.balance(&alice);
-    w.vault.request_redeem(&shares, &alice);
-    // two weekly +0.4% steps while she waits, each fully released
-    let mut p = ONE;
-    for _ in 0..2 {
-        let t = w.now() + 7 * DAY;
-        w.e.ledger().set_timestamp(t);
-        p = p * 1004 / 1000;
-        w.oracle.push(&w.reporter, &fshare(), &p, &t);
-    }
-    let t = w.now() + 7 * DAY;
-    w.e.ledger().set_timestamp(t);
-    w.oracle.push(&w.reporter, &fshare(), &p, &t);
-    // the operator brings back enough for her quote
-    let quote = w.vault.redeem_request(&0).unwrap().assets;
-    let units = quote * 1_000_000 / p + 1_000_000;
-    let usdc = val(units, p);
-    w.fund_operator(usdc);
-    w.partner.settle_redemption(&units, &usdc);
-    w.engine.deallocate(&w.partner.address, &usdc);
-    // Mallory deposits just before the permissionless process call
-    let d = 30_000 * USDC;
-    w.vault.deposit(&d, &mallory, &mallory, &mallory);
-    let (ta0, s0) = (w.vault.total_assets(), w.vault.total_supply());
-    let bob0 = w.vault.preview_redeem(&w.vault.balance(&bob));
-    assert_eq!(w.vault.process_redeems(&5), 1);
-    let (ta1, s1) = (w.vault.total_assets(), w.vault.total_supply());
-    let bob1 = w.vault.preview_redeem(&w.vault.balance(&bob));
-    // exits are queue-only: the whole position, quoted now, paid at processing
-    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
-    w.vault.process_redeems(&10);
-    let out = w.vault.claim(&mallory);
-    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
-    let profit = out + left - d;
-    // value change on the shares still out, in stroops
-    let step = ((ta1 + 1) * (s0 + 1) - (s1 + 1) * (ta0 + 1)) / (s0 + 1);
-    std::println!(
-        "F-D: surplus held {}; one process_redeems stepped the remaining shares' value by {} USDC; \
-         Bob {bob0} -> {bob1}; Mallory profit {profit} stroops ({} USDC) after 0 s",
-        w.vault.held_surplus(),
-        step / USDC,
-        profit / USDC
-    );
-    // a deposit after it does not move the share price either
-    let carol = Address::generate(&w.e);
-    w.sac.mint(&carol, &(100_000 * USDC));
-    let bob2 = w.vault.preview_redeem(&w.vault.balance(&bob));
-    w.vault.deposit(&(100_000 * USDC), &carol, &carol, &carol);
-    let bob3 = w.vault.preview_redeem(&w.vault.balance(&bob));
-    let carol_value = w.vault.preview_redeem(&w.vault.balance(&carol));
-    std::println!(
-        "F-D: a 100k deposit moves Bob {bob2} -> {bob3} ({} USDC); Carol's 100k is worth {carol_value}",
-        (bob3 - bob2) / USDC
-    );
-    assert!(step <= 3, "process_redeems stepped the share price");
-    assert!(profit <= 2, "Mallory profit {profit}");
-    assert!(bob2 - bob3 <= 2, "a deposit stepped the share price down");
 }
 
 // ---------------------------------------------------------------- open findings
@@ -2622,8 +2502,8 @@ fn regression_fd_whale_exit_surplus_stays_below_the_cap() {
 fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferral() {
     let w = poc_world();
     let (alice, bob, mallory) = (w.users[0].clone(), w.users[1].clone(), w.users[2].clone());
-    w.vault.deposit(&(1_000_000 * USDC), &alice, &alice, &alice);
-    w.vault.deposit(&(1_000_000 * USDC), &bob, &bob, &bob);
+    w.enter(&alice, 1_000_000 * USDC);
+    w.enter(&bob, 1_000_000 * USDC);
     w.engine.allocate(&w.partner.address, &(2_000_000 * USDC));
     w.partner.dispatch(&(2_000_000 * USDC));
     // +0.4% step, a subscription at the raw price during its release
@@ -2648,20 +2528,16 @@ fn regression_fe_a_rise_after_a_partial_retracement_does_not_release_the_deferra
     let deferred = w.partner.deferred();
     // then the NAV is back at +0.5%; Mallory deposits just before the push
     let d = 1_000_000 * USDC;
-    w.vault.deposit(&d, &mallory, &mallory, &mallory);
-    let ta0 = w.vault.total_assets();
+    w.enter(&mallory, d);
+    let ta0 = w.vault.live_valuation();
     let t = w.now() + 5;
     w.e.ledger().set_timestamp(t);
-    let ta0b = w.vault.total_assets();
+    let ta0b = w.vault.live_valuation();
     w.oracle
         .push(&w.reporter, &fshare(), &(ONE * 1005 / 1000), &t);
-    let ta1 = w.vault.total_assets();
-    // exits are queue-only: the whole position, quoted now, paid at processing
-    w.vault.request_redeem(&w.vault.balance(&mallory), &mallory);
-    w.vault.process_redeems(&10);
-    let out = w.vault.claim(&mallory);
-    let left = w.vault.preview_redeem(&w.vault.balance(&mallory));
-    let profit = out + left - d;
+    let ta1 = w.vault.live_valuation();
+    // out at once, at the valuation right after
+    let profit = w.leave(&mallory) - d;
     std::println!(
         "F-E: deferral left {deferred}; TA {ta0} (5 s later {ta0b}) -> {ta1} (+{} USDC) on one set_price; \
          Mallory profit {profit} stroops ({} USDC) after 5 s",
