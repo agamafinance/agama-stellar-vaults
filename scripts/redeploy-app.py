@@ -6,8 +6,9 @@
 1. Deploys vault, engine, oracle (FSHARE feed), the private-credit adapter and the
    Etherfuse adapter with `deploy-testnet.sh`: 100% to the partner, Etherfuse
    registered at 0% (the owner raises it), reserve floor 0, the guardian set on
-   vault, engine and oracle and made the oracle's confirmer (docs/NAV_PROTECTION.md), the keeper's
-   caller key (`agv-keeper`) set as the vault's settler, dispatch burns USDC through CCTP to the treasury
+   vault, engine and oracle and made the oracle's confirmer (docs/NAV_PROTECTION.md), the keeper's key
+   (`agv-keeper`) as the vault's valuation manager and the watchdog's (`agv-settler`) as its settler,
+   the multisig as fee receiver, every fee 0 (the exit rate for good), dispatch burns USDC through CCTP to the treasury
    Safe on Ethereum Sepolia. The CCTP settings
    (messenger, domain, recipient, messageTransmitter) and the `partner` section
    come from the current deployment file.
@@ -15,13 +16,14 @@
    (`MasterVault.convertToAssets(1e6)`, read from every RPC in the `partner`
    section, all must agree). Refused if it is more than 1% away from the old
    oracle's last price, unless `--force`.
-3. The owner seeds the vault (first deposit, never redeemed).
+3. The owner seeds the vault (first deposit, never redeemed) and deposits what the pool needs: one
+   request, proposed by `agv-keeper`, settled by `agv-settler`, claimed.
 4. Creates the agUSD/USDC Soroswap pool for the new agUSD.
 5. Hands ownership of every contract to the multisig owner (`agv-owner`, 2 of
    agv-ms1..3): `agama` proposes, the multisig accepts (scripts/stellar_ms.py).
-6. Retires the old vault: `set_deposits_closed --closed true` (holders can
-   still exit), or `pause` on an older Wasm without it. Aborts if neither
-   works. The old addresses go under "retired" and the file is rewritten.
+6. Retires the old vault: closes its deposits (`set_deposits_closed --closed true`,
+   or `set_max_cap --assets 0` on an asynchronous vault; holders can still
+   exit), or `pause` on an older Wasm without either. Aborts if none works. The old addresses go under "retired" and the file is rewritten.
 
 Resumable: the new system's addresses are kept in DEP.new as they are
 deployed; a rerun continues from there and skips every step whose effect is
@@ -29,7 +31,8 @@ already on-chain (feed open, vault seeded, pool funded).
 
 Roles (stellar-cli identities): agama = deployer (owner until step 5),
 agv-owner = multisig owner, agv-ms1..3 its signers, agv-curator, agv-operator,
-agv-reporter, agv-guardian, agv-keeper (the vault's settler: the keeper's caller key pays the queue),
+agv-reporter, agv-guardian, agv-keeper (the vault's valuation manager), agv-settler (its settler; create and
+fund it first: `stellar keys generate agv-settler --network testnet --fund`),
 agv-ef-operator (the Etherfuse adapter's own operator). The USDC is Circle's testnet USDC.
 """
 import argparse
@@ -135,10 +138,11 @@ partial = not os.path.exists(tmp) or json.load(open(tmp)).get("deployStatus") ==
 if partial:
     env = dict(os.environ, SOURCE="agama", USDC=USDC, CURATOR=addr("agv-curator"),
                OPERATOR=addr("agv-operator"), REPORTER=addr("agv-reporter"), RESERVE_BPS="0",
-               CANCEL_DELAY="12", OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
+               OUT=tmp, CCTP_MESSENGER=BR["cctpTokenMessenger"],
                CCTP_DOMAIN=str(BR["domain"]), CCTP_RECIPIENT=BR["recipient"],
                CCTP_TRANSMITTER=BR["messageTransmitter"], PARTNER_JSON=json.dumps(PARTNER),
-               GUARDIAN=addr("agv-guardian"), SETTLER=addr("agv-keeper"), BOND=CETES, BOND_CAP_BPS="0",
+               GUARDIAN=addr("agv-guardian"), VALUATION_MANAGER=addr("agv-keeper"), SETTLER=addr("agv-settler"),
+               FEE_RECEIVER=addr(MS), BOND=CETES, BOND_CAP_BPS="0",
                BOND_OPERATOR=addr("agv-ef-operator"))
     log("deploying" + (" (resuming)" if os.path.exists(tmp) else ""))
     print(sh(["./scripts/deploy-testnet.sh"], env=env))
@@ -175,13 +179,33 @@ def my_assets():
     return int(view(C["vault"], "convert_to_assets", "--shares", shares)) if shares else 0
 
 
+def deposit(assets):
+    """Deposits for the owner through a settlement of its own (docs/ASYNC_VAULT.md). Each step looks at the vault
+    first, so a rerun goes on where the last run stopped."""
+    v = C["vault"]
+
+    def amount(kind):
+        return int(view(v, f"{kind}_deposit_request", "--controller", ME))
+
+    if not amount("claimable"):
+        if not amount("pending"):
+            invoke("agama", v, "request_deposit", "--assets", assets, "--controller", ME, "--owner", ME, retry=False)
+        proposed = view(v, "proposed_valuation")
+        if proposed is None:
+            proposed = view(v, "live_valuation")
+            invoke("agv-keeper", v, "propose_valuation", "--total_assets", proposed, retry=False)
+        invoke("agv-settler", v, "settle", "--total_assets", proposed, "--mode", '"Deposit"', "--redeem_picks", "[]",
+               retry=False)
+    invoke("agama", v, "deposit", "--assets", amount("claimable"), "--receiver", ME, "--from", ME, "--operator", ME,
+           retry=False)
+
+
 # ---------------------------------------------------------------- 3. seed
-if int(view(C["vault"], "total_supply")) > 0:
+if int(view(C["vault"], "balance", "--account", ME)) > 0:
     log("vault already seeded")
 else:
-    invoke("agama", C["vault"], "deposit", "--assets", SEED, "--receiver", ME, "--from", ME, "--operator", ME,
-           retry=False)
-    log(f"seeded {SEED / ONE:.0f} USDC")
+    deposit(SEED + POOL)
+    log(f"deposited {(SEED + POOL) / ONE:.0f} USDC: the seed and the pool's side")
 
 # ---------------------------------------------------------------- 4. Soroswap pool
 try:
@@ -196,8 +220,7 @@ if funded:
 else:
     missing = SEED + POOL - my_assets()
     if missing > ONE:
-        invoke("agama", C["vault"], "deposit", "--assets", missing, "--receiver", ME, "--from", ME,
-               "--operator", ME, retry=False)
+        deposit(missing)
     invoke("agama", ROUTER, "add_liquidity", "--token_a", C["vault"], "--token_b", USDC,
            "--amount_a_desired", POOL, "--amount_b_desired", POOL, "--amount_a_min", POOL * 99 // 100,
            "--amount_b_min", POOL * 99 // 100, "--to", ME, "--deadline", int(time.time()) + 600, retry=False)
@@ -225,24 +248,35 @@ for name, cid in C.items():
 
 # ---------------------------------------------------------------- 6. retire the old system
 # Closing deposits keeps exits open; pausing would lock holders in, so it is
-# only the fallback for an old vault Wasm without set_deposits_closed.
+# only the fallback for an old vault Wasm that cannot close them.
 OLD_OWNER = view(OC["vault"], "get_owner")
-try:
-    if view(OC["vault"], "deposits_closed") is True:
-        log("old vault deposits already closed")
-    elif OLD_OWNER == MS_ADDR:  # a system deployed after the multisig: 2 of 3 close it
-        stellar_ms.invoke(MS, MS_SIGN, OC["vault"], ["set_deposits_closed", "--closed", "true"])
-        if view(OC["vault"], "deposits_closed") is not True:
-            raise RuntimeError("the multisig's set_deposits_closed did not land")
-        log("old vault retired with set_deposits_closed by the multisig (exits stay open)")
-    else:
-        invoke("agama", OC["vault"], "set_deposits_closed", "--closed", "true")
-        log("old vault retired with set_deposits_closed (exits stay open)")
-except RuntimeError as e:
-    if not any(s in str(e) for s in ("unrecognized subcommand", "not found in contract spec")):
+MISSING = ("unrecognized subcommand", "not found in contract spec")  # the Wasm has no such function
+
+
+def close_deposits(check, closed, *call):
+    """Closes the old vault's deposits with `call`. False when its Wasm has no such function."""
+    try:
+        if closed(view(OC["vault"], check)):
+            log("old vault deposits already closed")
+            return True
+        if OLD_OWNER == MS_ADDR:  # a system deployed after the multisig: 2 of 3 close it
+            stellar_ms.invoke(MS, MS_SIGN, OC["vault"], list(call))
+        else:
+            invoke("agama", OC["vault"], *call)
+        if not closed(view(OC["vault"], check)):
+            raise RuntimeError(f"{call[0]} did not land")
+        log(f"old vault retired with {call[0]} (exits stay open)")
+        return True
+    except RuntimeError as e:
+        if any(s in str(e) for s in MISSING):
+            return False
         raise SystemExit(f"ABORT: closing deposits on the old vault failed, deployment file not "
                          f"rewritten: {str(e)[-300:]}")
-    log("old vault has no set_deposits_closed (older Wasm): pausing it instead")
+
+
+if not (close_deposits("deposits_closed", lambda x: x is True, "set_deposits_closed", "--closed", "true")
+        or close_deposits("max_cap", lambda x: str(x) == "0", "set_max_cap", "--assets", "0")):
+    log("old vault cannot close its deposits (older Wasm): pausing it instead")
     if view(OC["vault"], "paused") is not True:
         try:
             invoke("agama", OC["vault"], "pause", "--caller", ME)
@@ -264,6 +298,8 @@ out = {
     "ownerThreshold": stellar_ms.show(MS)["thresholds"][1],
     "curator": new["curator"], "operator": new["operator"],
     "reporter": new["reporter"], "guardian": new.get("guardian"),
+    "valuationManager": new["valuationManager"], "settler": new["settler"],
+    "feeReceiver": new["feeReceiver"], "feeRates": new["feeRates"],
     "oracleResolution": new.get("oracleResolution"), "bond": new.get("bond"),
     "bondOperator": new.get("bondOperator"),
     "contracts": C,
