@@ -269,5 +269,20 @@ class Blind(unittest.TestCase):
         self.assertEqual(k.s["blind"], 0)
 
 
+class NewAdapter(unittest.TestCase):
+    def test_a_redeploy_drops_what_the_old_adapter_had_in_flight(self):
+        k = watchdog(Chain())
+        k.s.update(adapter="OLD", asks={"0xab": {"units": 5}}, receipts=[{"units": 1}], receipt_cursor="7", round=9)
+        k.rebind("NEW")
+        self.assertEqual((k.s["adapter"], k.s["transit"], k.s["round"]), ("NEW", None, 9))
+        self.assertFalse({"asks", "receipts", "receipt_cursor"} & set(k.s))
+
+    def test_the_same_adapter_keeps_them(self):
+        k = watchdog(Chain())
+        k.s.update(adapter="A", asks={"0xab": {"units": 5}})
+        k.rebind("A")
+        self.assertEqual(k.s["asks"], {"0xab": {"units": 5}})
+
+
 if __name__ == "__main__":
     unittest.main()
