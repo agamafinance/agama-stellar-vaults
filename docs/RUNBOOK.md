@@ -76,10 +76,9 @@ The guardian can also halt the feed (event `FeedHaltedByGuardian`): the keeper d
 fall short of the adapter's `units` ([GOVERNANCE.md](GOVERNANCE.md)); check that gap before `force_price`.
 
 **Effect.** `lastprice`, `price`, `prices`, `unlocked_price` return `None`. Whenever the adapter holds `units`,
-its `total_value` fails with `NoPrice` (6005), so `total_assets` fails and deposit, mint, withdraw, redeem,
-`request_redeem`, `process_redeems`, `allocate`, `dispatch`, `confirm_subscription`, `settle_redemption` and
-`book_received` all revert with 6005. `max_*` views return 0. Still working: `claim`, `cancel_redeem`,
-`deallocate`, `cancel_transit`, `receive_redemption` (holds the USDC unbooked, scenario 5a), agUSD transfers and
+its `total_value` fails with `NoPrice` (6005), so `live_valuation`, `propose_valuation`, `settle`, `close`, `allocate`,
+`dispatch`, `confirm_subscription`, `settle_redemption` and `book_received` all revert with 6005. Still working: requests,
+cancellations (unless frozen under a pending proposal), claims, `total_assets` (the last settled number), `deallocate`, `cancel_transit`, `receive_redemption` (holds the USDC unbooked, scenario 5a), agUSD transfers and
 the agUSD/USDC Soroswap pool (which keeps trading at the old price).
 
 **Who signs.** Owner (multisig) for everything below; reporter only to resume pushes.
@@ -116,11 +115,11 @@ the agUSD/USDC Soroswap pool (which keeps trading at the old price).
    stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT -- unpause --caller $OWNER | msig
    ```
 
-**Users see.** Deposits and exits revert (6005) during the halt, then `EnforcedPause` (1000) / `VaultExceededMax*`
-(407/408) while paused; claims and cancellations work. After unpause the share price reflects the new NAV.
+**Users see.** Requests wait: nothing is settled during the halt. While paused, requests, cancellations and claims fail
+with `EnforcedPause` (1000). The share price reflects the new NAV at the next settlement.
 
-**Back to normal.** `is_halted` = `false`, the keeper logs `INFO fund share: pushed ...` on its next round, the queue
-resumes (keeper `process_redeems`).
+**Back to normal.** `is_halted` = `false`, the keeper logs `INFO fund share: pushed ...` on its next round, then proposes
+a valuation. A loss beyond the guardrails is refused (3030): the owner proposes it (scenario 3).
 
 ## 2. fund share price stale
 
@@ -155,27 +154,30 @@ Never run the mainnet keeper with `--allow-stale-nav`.
 
 **Detection.** Keeper relays a lower price (`PriceUpdated{forced: false}` with a lower `price`), or halts on a
 fall larger than 50 bps (scenario 1). `unlock_state` shows `base = target = price`: a fall applies at once to
-`unlocked_price` and to the share price.
+`unlocked_price` and to the live valuation, and to the share price at the next settlement.
 
-**Immediate actions.** A fall within the bound needs no action: holders share it at once, queued requests are
-paid `min(value when requested, value when processed)` so the loss reaches them too. A fall beyond it: scenario 1
-with `force_price` at the confirmed NAV, vault paused.
+**Immediate actions.** A fall within the oracle's bound and the vault's guardrails needs no action: the next settlement
+shares it between everyone, waiting redemptions included. A fall beyond the oracle's bound: scenario 1 with
+`force_price` at the confirmed NAV. A fall beyond the guardrails (`GuardrailsViolated` 3030: more than 50% a year since
+the last settlement, 0.14% a day): check the NAV, then the owner proposes it and the watchdog settles it:
+
+```sh
+stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT -- owner_propose_valuation --total_assets <USDC_7DP> | msig
+```
+
+It must still be within `max_nav_gap_bps` of `view $VAULT live_valuation` (`NavGapExceeded` 3029).
 
 **Impaired state.** If `total_assets × 100 < total_supply` (share price below 1% of par, `IMPAIRED_PRICE_DEN`):
 
-- `deposit` / `mint` revert with `NoAssets` (3006); `max_deposit` / `max_mint` return 0;
-- `process_redeems` returns 0 and does nothing, with no event and no error (the keeper logs `waiting for
-  liquidity`, which is misleading here);
-- `cancel_redeem` and `claim` still work. Exits are queue-only, so the liquid USDC left stays in the vault until
-  the price recovers above 1% of par or the owner migrates (scenario 11).
+- `sync_deposit` reverts with `NoAssets` (3006), when synchronous deposits are on at all;
+- requests and settlements still work, at that price. The settler should leave the deposit side out: new shares at almost
+  nothing would take any recovery. Deposits left out can be cancelled.
 
-Owner actions: keep the vault paused while the recovery is assessed; if value is recovered (the partner repays, units
-revalued), force the recovered price while paused (a forced rise is released over `unlock_secs` like a push; a fall applies at once) and unpause once
-`total_assets × 100 ≥ total_supply`. If nothing will be recovered, there is no on-chain wind-down: holders exit by
-`cancel_redeem` (after `cancel_delay` ledgers) and the protocol migrates (scenario 11): exits are queue-only, and
-the queue pays nothing while the vault is impaired.
+Owner actions: close deposits (`set_max_cap --assets 0`) and keep the vault paused while the recovery is assessed. If value
+is recovered, force the recovered price (a forced rise is released over `unlock_secs` like a push; a fall applies at once)
+and unpause. If nothing more will be recovered, close the vault (scenario 11, "Closing").
 
-**Users see.** A lower share price; in the impaired state, deposits refused and a frozen queue.
+**Users see.** A lower share price; deposits closed.
 
 ## 4. Write-off of USDC in transit that will not come back
 
@@ -488,7 +490,8 @@ signer threshold itself is compromised, race the attacker: pause, revoke the rep
 
 Every write extends what it touches to 60 days (`TTL_EXTEND_TO` = 1,036,800 ledgers) once under 30 days; reads do
 not. The keeper extends each contract instance daily. Not covered by the keeper: the Wasm code entries, queued
-requests (`Request(id)`), unclaimed `Claimable(owner)`, oracle records, the halt flag, the unlock state.
+requests and claims (`DepositRequest`, `RedeemRequest`, `DepositClaim`, `RedeemClaim`, by controller), the list pages
+(`DepositPage`, `RedeemPage`), settlements (`Settle`, `EpochSettle`), oracle records, the halt flag, the unlock state.
 
 **Detection.** Simulation reports archived entries that need a restore (a restore preamble); stellar-cli submits
 the restore automatically when simulation asks for it, at a fee. Archived entries are never lost. Check a TTL with
@@ -502,8 +505,8 @@ stellar contract extend  --network $NET --source $VIEWER --id <C> --ledgers-to-e
 H=$(stellar contract info hash --network $NET --contract-id <C>)                              # Wasm code
 stellar contract restore --network $NET --source $VIEWER --wasm-hash $H
 stellar contract extend  --network $NET --source $VIEWER --wasm-hash $H --ledgers-to-extend 1036800
-# A persistent entry: build its key, e.g. vault Request(5) or Claimable(G...), oracle Halted(FSHARE)
-K=$(echo '{"vec":[{"symbol":"Request"},{"u64":5}]}' | stellar xdr encode --type ScVal)
+# A persistent entry: build its key, e.g. vault Settle(4) or RedeemRequest(G...), oracle Halted(FSHARE)
+K=$(echo '{"vec":[{"symbol":"Settle"},{"u64":4}]}' | stellar xdr encode --type ScVal)
 stellar contract restore --network $NET --source $VIEWER --id $VAULT --key-xdr $K
 stellar contract extend  --network $NET --source $VIEWER --id $VAULT --key-xdr $K --ledgers-to-extend 1036800
 ```
@@ -529,9 +532,9 @@ Events `paused` / `unpaused`.
 
 | While the vault is paused | Result |
 | --- | --- |
-| `deposit`, `mint`, `request_redeem`, `process_redeems` | `EnforcedPause` (1000) |
-| `withdraw`, `redeem` | `VaultExceededMaxWithdraw` (407), `VaultExceededMaxRedeem` (408); `max_*` return 0 |
-| `claim`, `cancel_redeem` (after `cancel_delay`), views | work |
+| requests, cancellations, claims (`deposit`, `mint`, `redeem`, `withdraw`), `sync_deposit`, `sync_redeem` | `EnforcedPause` (1000); `max_*` return 0 |
+| `propose_valuation`, `owner_propose_valuation`, `settle`, `close` | `EnforcedPause` (1000) |
+| `expire_total_assets`, `set_operator`, the owner's settings, views | work |
 | agUSD `transfer`, the Soroswap pool | work (the pool keeps trading at its own price) |
 | `allocate` | fails (`release` 1000) |
 | `dispatch` | refused (`VaultPaused` 6017) |
@@ -541,7 +544,7 @@ Events `paused` / `unpaused`.
 The engine's pause stops `allocate` only. To also stop the off-chain roles, revoke the reporter and rotate the
 operator (scenario 8).
 
-**Back to normal.** `view $VAULT total_assets` values, queue processing resumes, `unpause`.
+**Back to normal.** `view $VAULT live_valuation` values, `unpause`, the next proposal is settled.
 
 ## 11. Migrating to new contracts (no upgrade path)
 
@@ -575,7 +578,9 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
    only to change them.
 2. Owner opens the feed: `force_price` at `convertToAssets(1e6)` × 10 (a reporter cannot open a feed, `NoAnchor`
    4008).
-3. Owner seeds the vault with a first deposit that is never redeemed.
+3. Owner seeds the vault with a first deposit that is never redeemed: `request_deposit`, then `propose_valuation
+   --total_assets 0` (valuation manager), `settle --total_assets 0 --mode '"Deposit"' --redeem_picks '[]'` (settler), then
+   `deposit` to claim. With no share out, 0 is the only valuation the vault accepts.
 4. Create the agUSD/USDC pool for the new agUSD if one is used.
 5. Wind down the old system: stop allocating, bring every unit home (step 2 above), process the queue, let
    holders redeem and redeposit (there is no on-chain share migration).
@@ -584,33 +589,54 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
    old vault only once holders are out.
 7. Point the keeper (`--deployment`) and the front end to the new file; keep the old addresses under `retired`.
 
+**Closing** (wind-down on the same contracts, final): owner `initiate_closing`; no request nor allocation from then on.
+Bring every unit home (step 2 above) until `view $VAULT liquid_assets` covers `live_valuation`. The valuation manager
+proposes, the settler calls `close --total_assets <proposed>` (`InsufficientLiquidity` 3002 while anything is missing).
+Every waiting request is settled by that call. Holders then `redeem` without a request. USDC that arrives later is shared
+by the holders still there.
+
 ## Error codes
 
 ### Vault (`contracts/vault`, 3xxx)
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| 3000 | InvalidAmount | `release` with a non-positive amount; `request_redeem` with shares ≤ 0 |
+| 3000 | InvalidAmount | an amount ≤ 0 in `release` or a request; a valuation that is negative or absurd |
 | 3001 | EngineNotSet | `release` before `set_engine` |
-| 3002 | InsufficientLiquidity | `release` above free liquidity, queue empty |
-| 3003 | RedemptionsPending | `release` above free liquidity while requests are queued |
-| 3004 | RequestNotFound | `cancel_redeem` of an unknown or processed id |
-| 3005 | NothingToClaim | `claim` with `claimable` = 0 |
-| 3006 | NoAssets | `deposit` / `mint` while impaired (share price < 1% of par) |
+| 3002 | InsufficientLiquidity | not enough liquid USDC: `settle` of redemptions, `sync_redeem`, `close`, `release` |
+| 3003 | RedemptionsPending | `release` of USDC the redemption requests need |
+| 3004 | RequestNotFound | cancelling without a request |
+| 3006 | NoAssets | `sync_deposit` while the share price is below 1% of par |
 | 3007 | RenounceDisabled | `renounce_ownership` |
-| 3008 | RequestTooSmall | queued request worth < 1 USDC (`MIN_REQUEST_ASSETS`) |
 | 3009 | VaultNotPaused | `set_engine` replacing a wired engine while unpaused |
-| 3010 | RequestLocked | `cancel_redeem` before the request's `unlock_ledger` (the cancel delay when it was made, default 720) |
-| 3011 | InvalidCancelDelay | `set_cancel_delay` above 17,280 ledgers |
-| 3012 | DepositsClosed | `deposit` / `mint` while the owner has closed deposits |
 | 3013 | NotGuardian | `guardian_pause` from an address that is not the guardian |
-| 3014 | InvalidLimits | `set_limits` outside its bounds (ages 0 or above 15 days) |
-| 3015 | QueueOnly | `withdraw` / `redeem`: exits go through `request_redeem` |
-| 3016 | InvalidOpenAfter | `set_open_after` outside 1 hour..15 days |
+| 3020 | OnlyOneRequest | the controller's request is frozen, or of the other kind (cherry-pick on or off) |
+| 3021 | RequestNotCancelable | the request is claimable, or frozen under a pending proposal |
+| 3022 | ExceedsClaimable | claiming more than `max_*` |
+| 3023 | NotOperator | claiming to another receiver, or adding to a request, without being the controller or its operator |
+| 3024 | MaxCapReached | settled assets + waiting deposits above `max_cap` (0: deposits closed) |
+| 3025 | BelowMinDeposit | the whole request, or the synchronous deposit, is under `min_deposit` |
+| 3026 | ValuationFresh | proposing before `total_assets_expiration`: `expire_total_assets --caller <settler or owner>` first |
+| 3027 | NoProposal | `settle` or `close` with nothing proposed |
+| 3028 | WrongValuation | `settle` or `close` with another number than the proposed one |
+| 3029 | NavGapExceeded | the valuation is more than `max_nav_gap_bps` from `live_valuation`, or is not 0 with no share out |
+| 3030 | GuardrailsViolated | the share price would move too fast; `owner_propose_valuation` for a real move |
+| 3031 | PicksNotSorted | picks not in strictly ascending address order |
+| 3032 | InvalidPick | a pick of 0, above the frozen request, of a request not in the pool, or without a redeem side |
+| 3033 | SyncNotAllowed | the sync mode does not allow this side |
+| 3034 | ValuationExpired | synchronous operation past `total_assets_expiration` |
+| 3035 | ProposalPending | synchronous operation while a proposal is pending |
+| 3036 | BelowMinAssets | `sync_redeem` would pay less than `min_assets` |
+| 3037 | AsyncOnly | sync mode or lifespan after `set_async_only` |
+| 3038 | InvalidSetting | a setting outside its bounds |
+| 3039 | ExitRateIncrease | `set_fee_rates` with a higher exit rate |
+| 3040 | VaultNotOpen | requests, `settle`, `sync_*`, `release` once the vault is closing or closed |
+| 3041 | VaultNotClosing | `close` without `initiate_closing` |
+| 3042 | VaultClosed | proposing on a closed vault |
+| 3043 | NotSettler | `expire_total_assets` by neither the settler nor the owner |
+| 3044 | PreviewDisabled | `preview_deposit`, `preview_mint`, `preview_redeem`, `preview_withdraw` |
 
-A `deposit`, `redeem` or `withdraw` that reverts with the adapter's `StalePrice` (6004, 7xxx for Etherfuse) while
-`total_assets` still reads is the vault's freshness gate (docs/NAV_PROTECTION.md): the last confirmed price is older
-than `trade_max_age` (6 h). Check that the keeper pushes and that the watchdog confirms rises (`pending_price`).
+Codes 3005, 3008, 3010 to 3012 and 3014 to 3016 belonged to the redeem queue and are only raised by older vaults.
 
 ### Oracle (`contracts/oracle`, 4xxx)
 

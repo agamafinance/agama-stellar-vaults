@@ -1,5 +1,8 @@
 # Scout triage
 
+This run predates the asynchronous vault (2026-12-22): its vault rows describe the former redeem queue. Scout has to be
+run again on the new vault.
+
 `cargo scout-audit` (CoinFabrik Scout 0.3.17, 39 detectors, all loaded) on the whole workspace. Raw report:
 [`scout-report.md`](scout-report.md).
 

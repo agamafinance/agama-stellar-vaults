@@ -2,49 +2,65 @@
 
 ## One token: agUSD
 
-agUSD is the share of a SEP-56 vault whose asset is USDC. Depositing USDC mints agUSD at the current share
-price; the share price is `total_assets / total_supply` (with OpenZeppelin's virtual offset). Yield and losses
-from the credit book move `total_assets`, so they move the price of every share at once.
+agUSD is the share of a SEP-56 vault whose asset is USDC. The share price is `total_assets / total_supply` (with
+OpenZeppelin's virtual offset). Yield and losses from the credit book reach `total_assets` when a valuation is settled,
+and then move the price of every share at once.
 
 ```
-total_assets  = liquid_assets + engine.total_value()
-liquid_assets = USDC on the vault - reserved_assets
+total_assets   = the last settled valuation, plus or minus what entered or left at that price since
+liquid_assets  = USDC on the vault - pending deposits - USDC reserved for settled redemptions
+live_valuation = liquid_assets + engine.total_value()        (on-chain now; bounds the proposals)
 ```
 
-The SEP-56 entry points (`deposit`, `mint`, `withdraw`, `redeem`, `max_*`, `preview_*`, `convert_*`) are the
-OpenZeppelin `FungibleVault` trait. Agama plugs its accounting into the library's `VaultOverrides` hook
-(`contracts/vault/src/accounting.rs`). The conversion formula is OpenZeppelin's, restated against Agama's
-`total_assets` because the library version reads the vault's own USDC balance.
+The SEP-56 entry points are the OpenZeppelin `FungibleVault` trait, through the library's `VaultOverrides` hook
+(`contracts/vault/src/lib.rs`): `deposit`, `mint`, `redeem` and `withdraw` claim settled requests, `max_*` return what can
+be claimed, `preview_*` refuse because the price is not known at request time, `convert_*` use the settled price.
 
 The token surface is the full SEP-41 interface: `balance`, `transfer` (to a muxed address), `transfer_from`, `approve`,
 `allowance`, `burn`, `burn_from`, `name`, `symbol` and `decimals`. OpenZeppelin's `FungibleBurnable` needs a contract
 type that implements its `BurnableOverrides`, and 0.8.0 keeps that trait private. The vault therefore exposes
 `burn`/`burn_from` itself, through `TotalSupply::burn`/`burn_from`: the same authorization, allowance, supply update
 and `burn` event as the library extension. A burn is a gift to the remaining holders, like USDC sent to the vault.
-The queue's escrow, the vault's own balance, cannot be burned, since the vault never grants an allowance.
+The shares in custody, the vault's own balance, cannot be burned, since the vault never grants an allowance.
 
-## Exits
+## Requests and settlements
 
-Private credit cannot be sold back within a block, so the vault has one exit, the queue (since 2026-12-20; the
-synchronous `withdraw` / `redeem` refuse with `QueueOnly` 3015 and `max_withdraw` / `max_redeem` read 0). A
-holder who wants out at once sells agUSD on the market (the agUSD/USDC Soroswap pool), which never draws on the
-vault: a wrong price can never be cashed out on the spot at the expense of the holders who stay.
+Private credit is valued by the partner once a week and sold back on its schedule, so deposits and redemptions are
+requests (ERC-7540 style). The interface and its rules are in [ASYNC_VAULT.md](ASYNC_VAULT.md); this is the path:
 
-- **Queued** (`request_redeem` → `process_redeems` → `claim`), ERC-7540 style:
-   - `request_redeem` moves shares into the vault's custody. They stay in the supply, but stop earning: the
-     request records its value when made, and is paid the lower of that and its value when processed.
-   - `process_redeems(max)` (the settler: the keeper's caller key, or the owner when none is set) walks the
-     queue in order, at most `max` entries per call. `process_overdue(max)` is open to anyone but pays only
-     requests at least `open_after` old (default 3 days), so exits never depend on the keeper alone
-     (cancelled ones count), and returns how many it consumed. A request capped at its quote is paid its quote and
-     its shares are all burned; the gap is held and released to the remaining holders over 7 days (processing
-     never steps the share price); its shares are burned and its USDC is set aside in `reserved_assets`. Processing stops at the first request
-     the liquidity cannot cover.
-   - `claim` pays the holder. It works while the vault is paused.
-   - `cancel_redeem` returns the shares of an unprocessed request.
+1. **Request.** `request_deposit` moves USDC to the vault, counted apart: it is not the holders' and cannot be invested.
+   `request_redeem` moves shares into the vault's custody, where they still share gains and losses. A controller has
+   one open request per side.
+2. **Propose.** The valuation manager calls `propose_valuation(total_assets)`. The vault checks it against its live
+   valuation (`max_nav_gap_bps`) and the guardrails (change of the share price over time), and freezes the requests made
+   so far. Later ones join the next epoch.
+3. **Settle.** The settler, another key on another machine, calls `settle` with the same number. It becomes
+   `total_assets` and fees are taken. Then the deposit side mints its shares at that price, and the redeem side burns its
+   shares and reserves their USDC. Deposits go first, so their USDC pays redemptions.
+4. **Claim.** `deposit` / `mint` give the shares, `redeem` / `withdraw` the USDC, at the price of the settlement. Anyone
+   may claim for a controller, to the controller only: the keeper delivers.
 
-`release` to the engine is bounded by the same free liquidity. The engine passes its own `total_value` into
-`release`, since the vault cannot call back into the engine that is calling it.
+Redemptions wait in a standby pool and are paid by picks: `settle` names controllers and shares, whole or in part, up to
+the USDC available. A large exit is paid as the USDC comes back and does not hold back the small ones. No token leaves
+the vault inside `settle`, so an account that cannot receive USDC blocks nobody.
+
+Synchronous operations (`sync_deposit`, `sync_redeem`) exist and are off at deployment. They run at the settled price,
+only while it is fresh and no proposal is pending. A holder who wants out at once sells agUSD on the market (the
+agUSD/USDC Soroswap pool), which never draws on the vault.
+
+| Module (`contracts/vault/src`) | Holds |
+| --- | --- |
+| `requests.rs` | requests, cancellations, claims |
+| `settlement.rs` | proposals, guardrails, settlements, picks, closing |
+| `sync.rs` | synchronous operations, exit from a closed vault |
+| `accounting.rs`, `fees.rs` | prices, liquidity, fees |
+| `index.rs` | the on-chain list of open requests, oldest first |
+
+`release` to the engine is bounded by the liquid USDC the redemption requests do not need. The engine passes its own
+`total_value` into `release`, since the vault cannot call back into the engine that is calling it.
+
+**Closing.** `initiate_closing` (owner) stops requests and releases. Once the capital is home, `close` (settler) settles
+every request and leaves the remaining USDC to the holders, who redeem without a request. It cannot be undone.
 
 ## Allocation Engine
 
@@ -93,8 +109,8 @@ expiry on each message (about a day of Stellar ledgers on testnet): past it, the
 **Current allocation: 100% to the partner.** The testnet app deployment runs two adapters: the partner's with a 100% cap, and
 Etherfuse's registered with a 0% cap (its price feed is relayed, it holds nothing), with a 0%
 reserve floor (`scripts/migrate-fund-only.py`). The curator allocates all the vault's cash and the adapter burns
-it to Ethereum. Exits go through the redeem queue (paid when the partner redemptions come back through CCTP, at
-the partner's weekly matching window on mainnet) or, at market price, the Soroswap pool.
+it to Ethereum. Exits are requests (paid as the partner redemptions come back through CCTP, at the partner's weekly
+matching window on mainnet) or, at market price, the Soroswap pool.
 
 ```
 idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶ units
@@ -105,12 +121,10 @@ idle USDC ──dispatch──▶ in_transit ──confirm_subscription──▶
 
 `total_value = idle + in_transit + units × unlocked_price(FSHARE)`, read from the Agama oracle (see below) and
 refused if older than `max_age` (14 days: the partner treats a NAV as stale after one missed week). The unlocked price
-releases each weekly NAV rise over the feed's `unlock_secs` (7 days on testnet) and applies falls at once, so the
-share price never jumps on a step that is public on Ethereum before it is relayed: a deposit timed just before the
-push and an exit just after earn only the part of the step released in between, like any other holder. Without
-it, the timed deposit took `s·T·D/(T+D)` of the step (`D` the deposit, `T` the vault, `s` the step), risk-free at
-a 0% reserve because the deposit itself is the liquidity it exits with
-(`tests/integration`: `unlocking_leaves_a_timed_deposit_only_what_it_held_through`).
+releases each weekly NAV rise over the feed's `unlock_secs` (7 days on testnet) and applies falls at once, so a wrong or
+forged rise enters the live valuation slowly. This value only bounds the proposals. What is settled is the partner's
+published NAV: a deposit settled at the smoothed price would buy the part still locked from the holders
+(`tests/integration`: `a_deposit_timed_around_the_nav_step_gains_nothing`).
 
 Every fill the operator reports is checked against the **raw** oracle price (`lastprice`, the one real trades
 happen at) within `max_slippage_bps` (100 deployed). On top of the band, what fills lose against that price is
@@ -123,7 +137,7 @@ twice the budget can be lost within 7 days. Without the budget, ten redeem/subsc
 band cut a 1M vault by 18%. `RedemptionReceived` carries the SHA-256 of the CCTP message, so each booking can be
 matched to its burn on Ethereum.
 
-Fills during an unlock move the share price by the part of the step still locked on the units they move: a
+Fills during an unlock move the live valuation by the part of the step still locked on the units they move: a
 redemption at the raw price books USDC above the units' unlocked value (a small rise), a subscription books
 units below the USDC paid (a small dip). Both are bounded by `s × fill × locked fraction`, about 0.1% of the fill
 at most.
@@ -134,7 +148,7 @@ SEP-40 read interface (`lastprice`, `price`, `prices`, `decimals`, `resolution`,
 adapters can read this contract or Reflector through the same client. Reporters push prices; the feed's
 `max_deviation_bps` bounds the move against the anchors of the current and the previous `resolution` window
 (not the previous push), so chained small pushes cannot walk the price. A push past the bound halts the feed:
-every read returns `None`, the vault freezes (claims still pay), and only the owner's `force_price` resumes it
+every read returns `None`, no valuation can be proposed or settled (claims still pay), and only the owner's `force_price` resumes it
 and resets the anchors. Timestamps strictly increase and cannot be in
 the future. Freshness is checked by each consumer.
 
@@ -166,7 +180,9 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 | Curator | engine | allocate / deallocate |
 | Operator | private credit adapter | dispatch, confirm subscriptions, receive / settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |
-| Anyone | vault | process the redemption queue |
+| Valuation manager (keeper) | vault | propose a valuation, within the cross-check and the guardrails |
+| Settler (watchdog) | vault | settle the proposed valuation, choose the redemptions paid, expire a fresh valuation |
+| Anyone | vault | request, and claim for a controller to that controller |
 
 ## Keeper
 

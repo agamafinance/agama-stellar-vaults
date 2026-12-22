@@ -15,12 +15,13 @@ digraph G {
     owner [label="Owner\n(multisig in prod)"];
     curator [label="Curator"];
     operator [label="Operator\n(Stellar + Ethereum legs)"];
-    keeper [label="Keeper (scripts/keeper.py)\nreporter key + agv-keeper\nfee payer (no role)"];
+    keeper [label="Keeper (scripts/keeper.py)\nreporter key + agv-keeper\n(valuation manager)"];
+    watchdog [label="Watchdog (another machine)\nguardian + agv-settler\n(settler), own RPCs"];
     webhook [label="Alert webhook"];
   }
 
   subgraph cluster_stellar { label="Stellar / Soroban (in audit scope)"; style=rounded; color="#4a72b8";
-    vault [label="Vault agUSD\nSEP-56 + FIFO queue\nSnapshot, impaired guard,\ndeposits closable" fillcolor="#dde6f4"];
+    vault [label="Vault agUSD\nSEP-56, async requests\nstored valuation, cross-check,\nguardrails, picks" fillcolor="#dde6f4"];
     engine [label="Allocation engine\ncaps + reserve floor" fillcolor="#dde6f4"];
     oracle [label="Oracle SEP-40\nFSHARE feed, 50 bps/day bound,\nhalt on breach, 7-day unlock" fillcolor="#dde6f4"];
     partner [label="Private-credit adapter\n(fund share)\nidle / in_transit / units / unbooked\nloss budget" fillcolor="#dde6f4"];
@@ -44,7 +45,7 @@ digraph G {
   }
 
   // users
-  user -> vault [label="deposit / mint / withdraw / redeem\nrequest_redeem / cancel / claim"];
+  user -> vault [label="request_deposit / request_redeem / cancel\ndeposit / mint / redeem / withdraw (claims)"];
   vault -> user [label="agUSD / USDC"];
   user -> amm [label="swap agUSD"];
   user -> app [label="burn on EVM"];
@@ -52,7 +53,7 @@ digraph G {
   fwd -> user [constraint=false style=dotted label="USDC"];
 
   // capital inside Soroban
-  vault -> engine [label="total_value()\n(once per call)"];
+  vault -> engine [label="total_value()\n(propose, settle)"];
   engine -> vault [label="release(amount, deployed)\n<= free liquidity"];
   curator -> engine [label="allocate / deallocate"];
   engine -> partner [label="USDC + deposit()"];
@@ -78,12 +79,14 @@ digraph G {
   // prices and upkeep
   keeper -> rpc [dir=back label="fund share price\n(quorum, two-round confirm)"];
   keeper -> oracle [label="set_price"];
-  keeper -> vault [label="process_redeems (<=28 paid)"];
+  keeper -> vault [label="propose_valuation\nclaims for controllers"];
+  watchdog -> rpc [dir=back label="partner NAV\n(own providers)"];
+  watchdog -> vault [taillabel="settle, guardian_pause   " labeldistance=9 labelangle=-12];
   keeper -> engine [style=dotted label="extend TTL\n(instances + Wasm, daily)"];
   keeper -> webhook [label="ALERT / WARN"];
 
   // owner
-  owner -> vault [style=dashed label="set_engine (paused), pause,\nset_deposits_closed, set_cancel_delay"];
+  owner -> vault [style=dashed label="set_engine (paused), pause,\nroles, bounds, modes, fees,\nowner_propose_valuation, initiate_closing"];
   owner -> engine [style=dashed label="adapters, caps, floor, curator"];
   owner -> partner [style=dashed label="set_bridge, set_transmitter, operator,\nlimits, loss budget; vault paused:\nwrite_off_transit, hold_received,\nrelease_unbooked"];
   owner -> oracle [style=dashed label="feeds, unlock_secs, reporters,\nforce_price (unlock rules)"];
