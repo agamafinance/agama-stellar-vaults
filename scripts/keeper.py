@@ -262,6 +262,7 @@ class Keeper(epochs.Epochs):
                   "last_pushed": None, "transit": None, "last_ttl": 0, "recon": 0}
         if self.state_file and os.path.exists(self.state_file):
             self.s.update(json.load(open(self.state_file)))
+        self.rebind(d["contracts"]["privateCreditAdapter"])
         if not a.watch and d.get("reporter") and d["reporter"] != self.reporter:
             self.log("WARN", f"--reporter {a.reporter} is not the deployment's reporter")
         try:
@@ -444,6 +445,15 @@ class Keeper(epochs.Epochs):
             self.alert("rpc.down", msg)
         else:
             self.log("WARN", msg)
+
+    def rebind(self, adapter):
+        """After a redeploy the state still lists the asks and receipts of the old adapter. Kept, a sale never
+        received by the new one counts as in flight for ever and hides a shortfall of its size."""
+        if self.s.get("adapter") == adapter:
+            return
+        for k in ("asks", "receipts", "receipt_cursor", "transit"):
+            self.s.pop(k, None)
+        self.s.update(adapter=adapter, transit=None)
 
     def startup_checks(self):
         """M3: Master Vault and asset decimals, read with the RPC quorum."""
