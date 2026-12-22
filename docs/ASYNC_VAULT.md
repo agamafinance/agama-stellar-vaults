@@ -142,6 +142,29 @@ settlements are close: a weekly NAV step of +0.19% (10%/yr) settled one day afte
 5. The keeper claims settled requests on behalf of their controllers, then allocates the newly liquid USDC. An amount
    under the sweep minimum still leaves after a maximum wait (24 h by default), so a small deposit never stays idle.
 
+Readings the scripts rely on (`scripts/epochs.py`), where the interface above leaves a choice:
+
+- **Finding the controllers.** No view lists them, so the scripts read the vault's request events. A request event has
+  `request` and `deposit` or `redeem` in its name (`deposit_requested`, `redeem_requested`; a cancellation has
+  `cancel`), names the controller in a topic or field, and carries the epoch in `request_id`, `epoch` or `id` and the
+  amount in `assets` or `shares`. Amounts always come from the four `*_request(controller)` views.
+- **Frozen or not.** `epoch_ids()` returns the epochs now open, so a request is frozen when its epoch is lower. The
+  `pending_*` views count frozen and later requests of the controller together.
+- **Age.** The newest requests explain what is still pending, so the part left by a partial payment keeps its place and
+  a new request, or an addition to an old one, starts at its own time.
+- **`redeem_picks`** is a `Vec<(Address, i128)>` (controller, shares). Ascending means the host's address order: accounts
+  before contracts, then raw key bytes, not the text of the address. At most 30 picks per settlement; the others wait
+  for the next one.
+- **Mode.** `Both` when a redemption is paid (with or without frozen deposits), else `Deposit` when deposits are frozen,
+  else `None`.
+- **When a valuation is due:** the partner's NAV timestamp is later than that of the last settled valuation, or a
+  request has waited `PROPOSE_EVERY` (24 h) since it was made and since the last settlement. Redemptions alone, with no
+  USDC to pay any, do not make one due.
+- **Who expires a fresh valuation.** Only the settler or the owner can, so the watchdog does it when it finds, from its
+  own reads, that a valuation is due. The keeper then proposes at its next round.
+- **Claims:** `operator` is the keeper's own address, `receiver` the controller.
+- **Adapters other than the partner's** count at their on-chain `total_value()`.
+
 ## App
 
 - Deposit: "Request deposit" (pending, cancellable before freeze), then "Claim agUSD" (the keeper usually claims for

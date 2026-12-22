@@ -162,6 +162,14 @@ paid `min(quote at request, value at processing)`.**
   minimum; no cash reserve, `reserve_floor_bps` 0). The same on testnet and mainnet (`deploy/fly/fly.toml`, `fly.mainnet.toml`).
   Paying exits hourly would only delay holders: processing costs a Stellar fee, and the NAV is checked each round.
 
+### 7. Valuations are checked by a second machine (2026-12-22)
+
+With the asynchronous vault ([ASYNC_VAULT.md](ASYNC_VAULT.md)) the queue of measure 6 is gone: deposits and redemptions
+are served at a settled valuation. The keeper proposes free USDC + units × the partner's published NAV, only in a round
+whose own reconciliation and NAV read passed (`Keeper.settle_hold`, the same conditions as measure 6). The watchdog
+recomputes it with its own RPCs and settles within 10 bps, or refuses. A stolen keeper key alone settles nothing, and a
+stolen settler key can settle only what the keeper proposed, inside the vault's bounds.
+
 ## Contract surface
 
 | Contract | Added |

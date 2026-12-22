@@ -170,12 +170,18 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 
 ## Keeper
 
-`scripts/keeper.py` runs the off-chain duties, each round (default every 5 minutes):
+`scripts/keeper.py` runs the off-chain duties, each round (every 15 minutes):
 
 - relays the fund share price (`MasterVault.convertToAssets(1e6)` on Ethereum) to the `FSHARE` feed;
-- processes the redemption queue when liquidity allows (simulated first, sent only if a request clears);
+- brings USDC back for the pending redemptions, claims settled requests for their controllers, and proposes a valuation
+  at the partner's published NAV when one is due (`scripts/epochs.py`, [ASYNC_VAULT.md](ASYNC_VAULT.md));
+- invests the vault's free USDC that no redemption needs;
 - checks that the vault values (no stale price) and alerts otherwise;
 - once a day, extends the TTL of every contract instance.
+
+The watchdog (`keeper.py --watch`, another machine, region, key set and list of Ethereum RPCs) reconciles the Safe,
+checks the price against the NAV, and is the vault's settler: it recomputes each proposed valuation itself and settles
+only what matches. It reads nothing from the keeper but the chain.
 
 A price move beyond a feed's deviation bound is never pushed by the keeper: it alerts, and the owner decides
 (`force_price`).

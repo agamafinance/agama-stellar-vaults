@@ -38,7 +38,8 @@ Circle's own contracts also use 4-digit codes (e.g. `#6906` `InvalidDestinationC
 
 The keeper (`scripts/keeper.py`) logs `ALERT` lines; every alert it can raise is listed in the scenario it
 belongs to. Before mainnet its `PARTNER_MASTER_VAULT`, `PARTNER_ORACLE` and `SEPOLIA_RPC` constants must point to
-Ethereum mainnet, and it runs with the unprivileged `agv-keeper` fee payer by default (`--caller`), never the curator key.
+Ethereum mainnet, and it runs with `agv-keeper` by default (`--caller`): the vault's valuation manager, which can propose a valuation and
+never settle one.
 
 ## Daily checks
 
@@ -52,9 +53,9 @@ Ethereum mainnet, and it runs with the unprivileged `agv-keeper` fee payer by de
 | Vault values | `view $VAULT total_assets` | returns a number (a failure is a halt or a stale price) |
 | Share price, impairment | `total_assets` / `total_supply` | ≥ 0.01; near the expected NAV |
 | Paused flags | `view $VAULT paused`, `view $ENGINE paused` | `false`, `false` |
-| Queue | `view $VAULT pending_shares`, `view $VAULT queue_bounds` | `pending_shares` 0, or head moving |
-| Queue shortfall | `view $VAULT queue_shortfall_given --deployed $(view $ENGINE total_value)` | 0, or a return leg under way |
-| Claims reserved | `view $VAULT reserved_assets` | = sum of unclaimed `claimable` |
+| Requests | keeper `epochs: pending ...` line | nothing to redeem from the fund, or a return leg under way |
+| Valuation | `view $VAULT proposed_valuation`; keeper `valuation:` and watchdog `settle:` lines | `null`, or proposed less than an hour ago |
+| Mode | keeper `mode:` line (synchronous paths open, expiry of the settled valuation) | as the multisig set it |
 | Adapter buckets | `view $PARTNER units`, `in_transit`, `unbooked`, `available` | match Ethereum (below) |
 | Loss budget | `view $PARTNER loss_window` vs `loss_budget_bps` × `total_value` / 10000 | used well under budget |
 | Bridge | `view $PARTNER bridge`, `view $PARTNER transmitter` | as in the deployment file, `max_fee_bps` 0 |
@@ -321,16 +322,18 @@ shrinks the base. The fixed window allows up to twice the budget across a bounda
 
 ### Sweep: deposits to the partner
 
-Once an hour (`--sweep-every`, 3600 s) the keeper decides: the vault's USDC
-above the reserve (`reserve_floor_bps` of total assets, 0 today) is allocated to the
-partner adapter (curator) if it is at least `--sweep-min` (1,000 USDC), and
-otherwise waits for the next hour; the adapter's idle USDC is dispatched
-through CCTP (operator). Nothing is swept while the queue waits.
-Each leg is simulated first: a reserve floor, a cap or a waiting queue makes
+Once an hour (`--sweep-every`, 3600 s) the keeper decides: the vault's free USDC above the reserve
+(`reserve_floor_bps` of total assets, 0 today) and above what the pending redemptions need beyond the pending deposits
+is allocated to the partner adapter (curator), then the adapter's idle USDC is dispatched through CCTP (operator).
+Each leg needs `--sweep-min` (1,000 USDC, `SWEEP_MIN`), or `--sweep-floor` (10 USDC, `SWEEP_FLOOR`) once something has
+waited `--sweep-max-wait` (24 h, `SWEEP_MAX_WAIT`): a small deposit is invested a day later at most, and dust never
+costs an Ethereum transaction. The start of the wait is `sweep_since` in the keeper's state. Nothing is swept while a
+valuation is proposed and not settled.
+Each leg is simulated first: a reserve floor or a cap makes
 it skip, not fail. Costs: Stellar fees are a fraction of a cent per call; CCTP
 standard transfers charge no fee (`max_fee_bps` 0); each dispatch needs one
 mint transaction on Ethereum, so on mainnet `--sweep-min` is at least 1,000
-USDC and the curator and operator keys are not CI secrets. Testnet runs on
+USDC (only the maximum wait lets less through) and the curator and operator keys are not CI secrets. Testnet runs on
 GitHub Actions with `AGV_CURATOR_TOML` and `AGV_OPERATOR_TOML`; delete them to
 stop the sweep.
 
@@ -361,14 +364,13 @@ not even 100 fits, nothing is sent and 🟠 `partner.depth` says so until the po
   AUSD, funded BID at NAV, fresh NAV if the oracle week has none, `matchOrders(bid,
   none)`, back to PRE_WINDOW, `confirm_subscription` with the shares from
   `OrderFilled`.
-- **Redemption** (the vault queue is short of more than the adapter's withdrawable
-  USDC): sells the units covering the shortfall plus 30 bps, funded ASK at NAV,
+- **Redemption** (the keeper's exit plan misses USDC, "Epochs" below): sells the units covering what is
+  missing plus 30 bps, funded ASK at NAV,
   `matchOrders(none, ask)`, swap AUSD to USDC, `depositForBurn` to domain 27 with the
   adapter as `mintRecipient` and `destinationCaller` (fast finality, ~1 bp fee,
   attested in about a minute), `receive_redemption`. The keeper's `unwind` step then
-  deallocates the adapter's withdrawable USDC up to the shortfall and `queue` pays
-  the requests; the workflow runs that keeper pass right after a redemption comes
-  back.
+  deallocates the adapter's withdrawable USDC, up to what the redemptions need, for the next settlement; `run.sh` runs
+  that keeper pass right after a redemption comes back.
 
 Each leg is a state machine in `cycle-state.json`: a run that stops half way
 resumes at the step it reached (posted order, swap done, burn sent) and never pays
@@ -386,9 +388,33 @@ matching and the NAV belong to the partner. Costs: about 1 bp per swap and 1 bp 
 CCTP fast fee on exits, shared by all holders and bounded by the loss budget; NAV
 gains are released over the feed's `unlock_secs` (7 days), so a round trip can
 leave the share price a little under 1 for about a day on testnet, where the fund
-earns nothing unless a NAV is published. The reserve floor is 0 (2026-12-20): everything is invested, the queue
-pays exits from USDC waiting in the vault (deposits not yet swept), and larger exits wait for a redemption from the
+earns nothing unless a NAV is published. The reserve floor is 0 (2026-12-20): everything is invested, exits
+are paid from the deposits settled with them and the USDC in the vault, and larger exits wait for a redemption from the
 fund (or leave through the Soroswap pool).
+
+### Epochs: valuation, settlement, claims
+
+Specified in [ASYNC_VAULT.md](ASYNC_VAULT.md); the code is `scripts/epochs.py`. Two machines, two keys:
+
+| | Keeper (`agv-keeper`, valuation manager), every 15 min | Watchdog (`agv-settler`, secret `SETTLER_KEY`), every 5 min |
+| --- | --- | --- |
+| 1 | Reads the pending requests; writes the exit plan (`exit_plan` in `keeper-state.json`): USDC the redemptions need, less the pending deposits, the vault's free USDC and the adapter's | |
+| 2 | Brings the adapter's withdrawable USDC back to the vault | |
+| 3 | Claims every settled request for its controller | |
+| 4 | Proposes free USDC + adapter positions at the partner's published NAV, when that NAV is newer than the last settlement or a request has waited `PROPOSE_EVERY` (24 h) | Recomputes the same number from its own Ethereum RPCs and the chain |
+| 5 | | Within `TOLERANCE_BPS` (10): `settle`, frozen deposits and the oldest redemptions up to the USDC available. Else, or with too few agreeing RPCs, an unreconciled Safe or a stale NAV: alerts and leaves it |
+
+- **Not selling twice for the same exit.** The partner cycle uses each exit plan once, and only one computed after the
+  last redemption ended (`unwound.at` in `cycle-state.json`), so the USDC already brought back is counted in it.
+  `unwound.requests` holds the shares already covered per request; within an hour only new ones are sold for.
+- **After a restart.** The proposal is saved in the state before it is sent, then looked for on the chain: pending,
+  settled or never landed (sent again after 10 min). Claims and settlements are read from the chain each time. None of
+  these transactions is retried on a network error within a round.
+- **Losing a state file** costs nothing but this: controllers are found again in the vault's events, which the Soroban
+  RPC keeps about 7 days. A request older than that whose state is lost is no longer seen; its holder can still claim
+  or cancel, and a new event of the same controller brings it back.
+- **Fresh valuation.** With a lifespan above 0, the vault refuses a proposal until the settled valuation expires. The
+  watchdog calls `expire_total_assets` when a new valuation is due; without `SETTLER_KEY`, `valuation.held` says so.
 
 ### Ethereum side: the partner orders
 
@@ -406,45 +432,44 @@ fund (or leave through the Soroswap pool).
   with nothing filled drops out by itself. `watch.blind`: the watchdog has had no verdict for 30 min; its WARN lines
   say why (RPCs out of `WATCH_RPCS`, `partner.matchingEngine` missing, start-up without cached decimals).
 
-## 7. Queue stalled (not enough liquidity)
+## 7. Redemptions waiting, or a valuation not settled
 
-**Detection.** `pending_shares` > 0 and `queue_bounds` head not moving; keeper `INFO queue: N shares pending in
-M requests, waiting for liquidity`. Size the need:
+**Redemptions waiting (`redeem.waiting`).** The oldest has waited more than `REDEEM_WAIT_DAYS` and the free USDC does
+not cover them. The keeper's `epochs:` line gives the USDC needed, free, on the adapter and still to redeem.
 
-```sh
-DEPLOYED=$(view $ENGINE total_value)
-view $VAULT queue_shortfall_given --deployed $DEPLOYED     # USDC the queue needs beyond liquid assets
-view $PARTNER available                                       # idle USDC the engine can take (less a deferred gain)
-view $PARTNER deferred                                        # fill differences still being released
-```
-
-`dispatch` already keeps that shortfall idle on the adapter (`QueueWaiting` 6010).
-
-**Order of calls.**
-
-1. **Operator** brings USDC back to the adapter: redeem fund share at the partner, burn to the adapter, `receive_redemption`
-   (section 5); without a bridge, `settle_redemption --units <U> --usdc <USDC>` (the operator pays in); USDC still
-   with the operator and never subscribed (no-bridge path): `cancel_transit --amount <USDC>`.
-2. **Curator** moves it to the vault (`InsufficientIdle` 6001 above `available`; works with the engine paused):
+1. The partner cycle's log: an order waiting for the partner's window, the daily limit (`partner.allowance`), the pool
+   (`partner.depth`), or a failed step (`partner.redeem`).
+2. By hand, the **operator** brings USDC back to the adapter: redeem fund shares at the partner, burn to the adapter,
+   `receive_redemption` (section 5); USDC never subscribed (no-bridge path): `cancel_transit --amount <USDC>`.
+3. The **curator** moves it to the vault (`InsufficientIdle` 6001 above `available`; works with the engine paused):
    ```sh
    stellar contract invoke --network $NET --source $CURATOR --id $ENGINE -- deallocate --adapter $PARTNER --amount <USDC_7DP>
    ```
-3. **The settler** (the keeper's caller key `agv-keeper`, every round, `--max 20`; the owner when no settler is
-   set) processes the queue; each call pays at most 40, loop until it returns 0 or head = tail:
-   ```sh
-   stellar contract invoke --network $NET --source $SETTLER --id $VAULT -- process_redeems --max 40
-   ```
-   If the keeper is down, **anyone** pays the requests at least `open_after` old (default 3 days) with
-   `process_overdue --max 40`; younger ones wait for the settler. To pay at once without the keeper, the owner sets
-   another settler (`set_settler --settler '"G…"'`).
-4. **Holders** `claim --owner <G>` (works while paused).
+4. The next settlement pays the oldest requests first, the last one in part. Holders are paid by the keeper's claims.
 
-Do not `allocate` while the queue waits: `release` refuses capital owed to the queue (`RedemptionsPending` 3003).
-If the vault is impaired, step 3 does nothing (scenario 3). Longer term the owner can keep a buffer with
-`set_reserve_floor --bps <BPS>` on the engine.
+An order that expired and was cleared by hand from `cycle-state.json` (`redeem`): remove `unwound` too, or the cycle
+waits up to an hour before selling again for the same requests.
 
-**Users see.** `RedeemRequested` then nothing until `RedeemProcessed{assets}` and `claimable` > 0. The Soroswap pool
-remains for an exit at market price.
+**A valuation not settled (`valuation.pending`, `valuation.mismatch`, `settle.failed`).** While it is pending nothing is
+invested and its requests cannot be cancelled. The keeper never replaces its own proposal.
+
+1. Read the watchdog's reason. RPCs that disagree, a Safe gap or a missing key: fix that, it settles at its next round.
+2. `valuation.mismatch`: recompute free USDC + adapter idle + in transit + units × the partner's NAV
+   (`convertToAssets(1e6)` on Ethereum). A NAV published between the proposal and the check is enough to exceed 10 bps:
+   the proposal is honest but out of date.
+3. The proposal is wrong: change the keeper's key (section 8) before anything else.
+4. To unblock: if the proposal is right, the owner multisig takes the settler's role (`set_settler`) for one `settle`,
+   then gives it back. If it is wrong or out of date, `owner_propose_valuation --total_assets <USDC_7DP>` with the right
+   number, which the watchdog then settles; try it on testnet first, the spec does not say whether it replaces a pending
+   proposal.
+
+**A proposal refused by the vault.** `valuation.gap`: more than `max_nav_gap_bps` from its live valuation, which uses the
+oracle price and releases rises over 7 days. Check the NAV; the gap closes by itself, or the owner raises the bound
+(`set_max_nav_gap_bps`). `valuation.refused`: usually the guardrails; for a real loss the owner uses
+`owner_propose_valuation`.
+
+**Claims failing (`claim.failed`).** The money stays reserved for the holder. An account without a USDC trustline is the
+usual cause: once it has one, the next round pays it.
 
 ## 8. Key compromise
 
@@ -453,6 +478,8 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 | Key | Worst case | Rotate (owner multisig unless stated) |
 | --- | --- | --- |
 | Reporter | Push the FSHARE price up to 30 bps from both window anchors (two-day windows: ~0.6% a week at most) (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
+| Keeper (valuation manager) | Propose a wrong valuation: bounded by `max_nav_gap_bps` and the guardrails, and never settled, since the watchdog recomputes it (`valuation.mismatch`). Block settlements meanwhile. Claims only pay the controllers. | `set_valuation_manager` to the new address on `$VAULT`. A wrong proposal left pending: section 7. |
+| Settler (watchdog) | Settle a proposal it should refuse, but only one the keeper made, inside the bounds above; choose which redemptions are paid, or settle none; expire a fresh valuation. | `set_settler` to the new address on `$VAULT`, then the `SETTLER_KEY` secret of the watchdog app. |
 | Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
 | Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0 today): no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
 | Ethereum operator (Safe signer or keeper EOA) | Post the partner orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask the partner not to match them meanwhile. |
@@ -568,7 +595,7 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 1. Deploy and wire vault, engine, oracle and adapter as `scripts/deploy-testnet.sh` does (with the production
    network, multisig owner and dedicated role accounts): `set_reporter`, `add_feed` (30 bps, 604800 s; oracle `resolution` 172800),
    adapter config (`max_age` 1209600, `max_slippage_bps` 100), `set_bridge`, `set_transmitter`, `set_engine`,
-   `set_cancel_delay`, `set_settler` on the vault (the keeper's caller key: without it only the owner pays the queue),
+   `set_valuation_manager` (the keeper's caller key `agv-keeper`) and `set_settler` (the watchdog's `agv-settler`) on the vault,
    `register_adapter`, `set_reserve_floor`, `set_guardian` on vault, engine and oracle, and
    the oracle's `set_confirmer` (the guardian watchdog's address: without a confirmer no rise ever applies). The
    oracle guard and the vault limits start at their defaults (docs/NAV_PROTECTION.md); `set_guard` / `set_limits`

@@ -47,13 +47,13 @@ The code paths for mainnet:
 ## Needed from the team
 
 1. Three hardware wallets for the Stellar owner multisig (2 of 3) and three for the Safe (2 of 3), held by
-   different people; the bot, guardian, reporter, keeper, curator and operator keys are new hot keys, never testnet
+   different people; the bot, guardian, settler, reporter, keeper, curator and operator keys are new hot keys, never testnet
    ones.
 2. Paid Ethereum RPC accounts: at least three providers for the keeper (`PARTNER_RPCS`, `minRpcs` 3) and two or
    three *other* companies for the watchdog (`WATCH_RPCS`), so one provider cannot feed both a wrong NAV.
 3. A Stellar RPC for mainnet in stellar-cli (`stellar network add mainnet --rpc-url …`; the public ones answer:
    mainnet.sorobanrpc.com, rpc.lightsail.network).
-4. XLM for the Stellar accounts (deployer, multisig, reporter, keeper, guardian, curator, operator) and ETH for the
+4. XLM for the Stellar accounts (deployer, multisig, reporter, keeper, guardian, settler, curator, operator) and ETH for the
    relayer and the bot; the seed deposit (100 USDC, never redeemed).
 5. Decisions:
    - curator and operator keys on the mainnet keeper (automatic sweep and booking, bounded by the reserve floor,
@@ -81,7 +81,7 @@ The code paths for mainnet:
    $MAINNET_RPC` writes `evm/safe-tx/set-burn-target.json`; two owners sign it in the Safe interface.
 7. **Machines.** `fly apps create agama-keeper-mainnet` and `agama-guardian-mainnet`, volumes
    `keeper_state_mainnet` (keeper, fra) and `guardian_state_mainnet` (watchdog, lhr: its freeze counter must survive a
-   restart), secrets (`AGV_*_TOML`, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
+   restart), secrets (`AGV_*_TOML`, `SETTLER_KEY` on the watchdog only, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
    `ALERT_TELEGRAM_*`, `HEALTHCHECK_URL`), deploy both, watch the first rounds: reconcile ok, NAV check ok, price
    pushed, watchdog alive.
 8. **First money.** A small deposit by the team, swept (curator `allocate`, operator `dispatch`: 1,000 USDC minimum
@@ -102,11 +102,12 @@ The code paths for mainnet:
 
 - **No reserve: 0%** (`reserve_floor_bps` 0 on the engine; team decision 2026-12-20, after a day at 1%). Everything
   is invested: a cash reserve earns nothing and exits do not need one. They are paid from what sits in the vault
-  (deposits waiting for the hourly sweep, under 1,000 USDC carried to the next hour), else by a redemption from the
+  (deposits settled with them, or waiting for the sweep), else by a redemption from the
   fund; the Soroswap pool is the fast exit at market price. The multisig can set one later
   (`set_reserve_floor --bps N`) without a redeploy.
 - **Investing once an hour**: each hour the keeper invests what waits above the reserve if it is 1,000 USDC or
-  more (`SWEEP_EVERY`, `SWEEP_MIN` on the Fly app); less waits for the next hour. Batching saves the Ethereum
+  more (`SWEEP_EVERY`, `SWEEP_MIN` on the Fly app); less, down to 10 USDC (`SWEEP_FLOOR`), leaves after 24 h at most
+  (`SWEEP_MAX_WAIT`). Batching saves the Ethereum
   transactions each investment costs (mint, approve, swap, order); the partner fills orders on its own schedule
   anyway, so investing faster earns nothing.
 - **Daily cap: 500,000 USDC in each direction** (team decision 2026-12-21; testnet the same). The Safe's Roles
