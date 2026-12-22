@@ -71,7 +71,7 @@ notify() { python3 -u scripts/alert.py tee "$1"; }
 REFRESH=${REFRESH:-7200}
 keeper() {
   python3 -u scripts/keeper.py --deployment "$DEP" --once --state "$DATA/keeper-state.json" "${STALE[@]}" \
-    "${SWEEP[@]}" --refresh "$REFRESH" --propose-every "${PROPOSE_EVERY:-86400}" \
+    "${SWEEP[@]}" --min-xlm "${MIN_XLM:-50}" --refresh "$REFRESH" --propose-every "${PROPOSE_EVERY:-86400}" \
     --repropose-every "${REPROPOSE_EVERY:-900}" --tolerance-bps "${TOLERANCE_BPS:-10}" \
     --settle-delay "${SETTLE_DELAY:-3600}" --redeem-wait-days "${REDEEM_WAIT_DAYS:-3}" \
     --cycle-state "$DATA/cycle-state.json" --status "$DATA/status.json"

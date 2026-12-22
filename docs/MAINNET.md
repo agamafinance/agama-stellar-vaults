@@ -125,3 +125,26 @@ The code paths for mainnet:
 - **Changing it**: `swapPerDay`, `orderPerDay`, `burnPerDay`, `approveMax` in `evm/script/MainnetAddresses.sol`, then
   `evm/script/UpdatePolicy.s.sol` (Safe Transaction Builder, owners sign). The keeper reads the same values from
   `deployments/mainnet.json` (`treasury.policy`) and orders at most 99% of what is left over a rolling 24 h.
+
+## Rent
+
+Nearly all of what a transaction costs is rent on the storage it creates or extends. The rate follows the size of the
+network's whole Soroban state against a target voted by the validators: 1,000 stroops per KB (the floor) up to two
+thirds of the target, 10,000 at the target, then 5,000 times steeper.
+
+Measured on 2026-12-22:
+
+| | State / target | Rate (stroops per KB) |
+|---|---|---|
+| Mainnet | 1.65 / 3.0 GB, 55% | 1,000 |
+| Testnet | 7.15 / 7.0 GB, 102% | about 2,950,000 |
+
+So on testnet that day a price push cost 51 to 78 XLM and a settlement up to 283 XLM, for amounts that would be about
+0.02 to 0.1 XLM at the mainnet rate. Testnet costs say nothing about mainnet costs.
+
+Past its target, mainnet would do the same to every protocol, depositors included. The keeper reads the rate every
+round:
+
+- `network.rent` alerts from 90% of the target (off testnet);
+- `xlm.low` covers every signing account, not only the reporter;
+- the daily lifetime extensions are put off while the rate is above 20 times the floor, down to 30 days left.
