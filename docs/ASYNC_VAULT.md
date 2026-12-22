@@ -23,11 +23,13 @@ final; change them here first.
 | `syncDeposit` / `syncRedeem` at the stored valuation, only while `block.timestamp < totalAssetsExpiration` and the `SyncMode` allows | same |
 | `SyncMode { Both, SyncDeposit, SyncRedeem, None }`, `totalAssetsLifespan`, irreversible `setAsyncOnly` | same |
 | Guardrails: price-per-share change between settlements bounded by an upper and a lower annualised rate, owner-set, can be deactivated | same |
-| Management, performance (high-water mark), entry and exit fees, haircut on sync redeem; fees minted as shares to the fee receiver at settlement | same, every rate 0 at deployment, each capped (management 5%/yr, performance 30%, entry 2%, exit 2%, haircut 2%) |
+| Management, performance (high-water mark), entry and exit fees, haircut on sync redeem; fees minted as shares to the fee receiver at settlement; the exit rate can only decrease; caps: management 10%/yr, performance 50%, entry 2%, exit 2%, haircut 20% | same mechanism and same exit rule, every rate 0 at deployment, lower caps (management 5%/yr, performance 30%, entry 2%, exit 2%, haircut 2%) |
 | `maxCap`, `minDeposit` | same |
 | `setOperator` (ERC-7540 operators) | same |
 | `initiateClosing` / `close`: final settlement, then holders redeem pro rata from the remaining assets | same (migration and wind-down path) |
-| Cherry-pick / standby requests, valuations proposed with a reference, sub-accounts, super operator, whitelist, native ETH, Lagoon protocol fee | not kept |
+| Redeem cherry-pick: redemptions wait in a standby pool; `settle` takes picks (controller, shares) that may be partial, paid at the settlement price, the rest keeps waiting | kept, on at launch (see "Partial redemptions") |
+| Security council: may propose a valuation outside the guardrails | the owner multisig, `owner_propose_valuation` |
+| Deposit cherry-pick, valuations proposed with a reference, sub-accounts, super operator, whitelist, native ETH, liquidity buffer, Lagoon protocol fee | not kept |
 
 ## Agama additions
 
@@ -40,6 +42,40 @@ final; change them here first.
 3. **Roles on separate infrastructure.** Valuation manager = the keeper's key (Fly `fra`); settler = a new key run by
    the watchdog (Fly `lhr`, its own RPC quorum), which re-computes the valuation from the partner's on-chain NAV before
    settling. Lagoon's curator Safe signs settlements by hand; the owner multisig can take either role at any time.
+
+## Rules from the review against the reference (2026-12-22)
+
+These bind over anything looser elsewhere in this document.
+
+1. **No proposal while the valuation is fresh.** `propose_valuation` and `owner_propose_valuation` revert while
+   `is_total_assets_valid()`. Otherwise a sync deposit or redeem between the proposal and `settle` would be erased from
+   `total_assets` when the proposed number is written. `expire_total_assets()` (settler or owner) ends the window
+   early. Sync operations also revert while a proposal is pending.
+2. **Guardrails are checked at the proposal**, on the price per share, over the time since the last settlement (no
+   elapsed time: no change allowed). The owner's `owner_propose_valuation` skips them, never the cross-check: a real
+   credit loss beyond the lower rate must stay settleable.
+3. **The partner's published NAV is settled, not the smoothed oracle price.** The keeper proposes, and the watchdog
+   re-computes, free USDC + units x the partner's current on-chain NAV. The contract's live valuation (oracle, rises
+   released over 7 days) only bounds the proposal, through `max_nav_gap_bps`. Settling the smoothed price would sell
+   shares below their value after each NAV rise.
+4. **Partial redemptions.** Redemptions wait in the standby pool. A proposal freezes the pool as it stands; later
+   requests cannot be picked until the next one. `settle(total_assets, mode, redeem_picks)` takes picks in strictly
+   ascending controller order, each at most the controller's frozen standby shares. A full pick becomes claimable; a
+   partial pick reserves its assets as claimable for the controller and leaves the remainder waiting (no transfer
+   inside `settle`: one account without a USDC trustline must not block the batch). The settler picks oldest first,
+   up to the free USDC. Without this a single large exit would hold back every smaller one, since the partner gives
+   no exit delay. `set_redeem_cherry_pick(enabled)` is the owner's.
+5. **Deposits fund redemptions.** With `Both`, the deposit side settles first, so its USDC counts for the redeem side.
+6. **Cancelling.** A deposit can be cancelled unless it is claimable, or frozen under a proposal that is still
+   pending: once a proposal is settled without the deposit side, its depositors can leave. A standby redemption can be
+   cancelled until a proposal freezes it, and again once that proposal is settled without picking it.
+7. **Previews.** `preview_deposit`, `preview_mint`, `preview_redeem`, `preview_withdraw` revert: the price is not
+   known at request time. `max_deposit`, `max_mint`, `max_redeem`, `max_withdraw` return the claimable amounts, 0 when
+   paused.
+8. **Closing.** `initiate_closing` re-freezes under the pending proposal and refuses new redemption requests. `close`
+   settles both sides and the whole standby pool in bulk (no picks), and reverts unless the free USDC covers all of
+   `total_assets`. Then `redeem` pays any holder at the final price without a request.
+9. **Pause** stops requests, cancellations, claims, proposals, settlements and sync operations.
 
 ## Contract interface (vault)
 
@@ -59,8 +95,10 @@ Requests and claims:
 
 Valuation and settlement:
 - `propose_valuation(total_assets)`: valuation manager; freezes the pending requests; checks the cross-check
-- `settle(total_assets, mode)`: settler; `mode` in `Deposit | Redeem | Both | None` (None: valuation only); must equal
-  the proposal; applies guardrails; takes management and performance fees; settles the chosen sides; sets
+- `owner_propose_valuation(total_assets)`: owner; same without the guardrails
+- `expire_total_assets()`: settler or owner
+- `settle(total_assets, mode, redeem_picks)`: settler; `mode` in `Deposit | Redeem | Both | None` (None: valuation only); must equal
+  the proposal; takes management and performance fees; settles the chosen sides; sets
   `total_assets_expiration = now + lifespan` unless async-only
 - views: `total_assets()` (settled), `live_valuation()`, `proposed_valuation() -> Option<i128>`,
   `epoch_ids() -> (deposit_epoch, redeem_epoch)`, `settle_data(settle_id)`, `is_total_assets_valid()`,
@@ -83,21 +121,26 @@ Removed with the queue: `process_redeems`, `process_overdue`, `open_after`, `can
 `redeem_request`, `claim`, `claimable`, `held_surplus`, `Limits` (`trade_max_age`, `queue_max_age`; replaced by the
 lifespan for sync operations and the oracle's own `max_age` for the live valuation).
 
-Launch settings: `SyncMode::None` (async only, reversible), lifespan 24 h, guardrails active (+30%/yr, −10%/yr: a
-weekly private-credit NAV stays far inside), every fee 0, `max_nav_gap_bps` 50.
+Launch settings: `SyncMode::None` (async only, reversible), lifespan 0 while the mode is `None` (a fresh valuation would
+only block the next proposal), redeem cherry-pick on, guardrails active (+100%/yr, −50%/yr), every fee 0,
+`max_nav_gap_bps` 50. The guardrails are annualised over the time since the last settlement, so they tighten when
+settlements are close: a weekly NAV step of +0.19% (10%/yr) settled one day after the previous settlement reads as
++70%/yr, and 10 bps of swap cost over one day as −37%/yr. +30%/−10% would have blocked normal operation.
 
 ## Keeper and watchdog cycle
 
 1. Requests accumulate during the epoch.
-2. **Redemptions first need liquidity**: the keeper estimates `pending_redeem_shares × price per share`, unwinds that
-   much from the adapters (partner ASK, swap, CCTP back, `receive_redemption`, engine `release`) and waits for the
-   USDC before proposing a redeem settlement.
+2. **Redemptions need liquidity**: the keeper estimates `pending_redeem_shares × price per share`, less the pending
+   deposits and the free USDC, and unwinds the rest from the adapters (partner ASK, swap, CCTP back,
+   `receive_redemption`, engine deallocation). It does not hold back proposals meanwhile: deposits settle, and
+   redemptions are paid in part as the USDC comes back.
 3. After the partner publishes its NAV (or when the deposit side alone is due), the keeper computes the live valuation
    and calls `propose_valuation`.
 4. The watchdog re-computes the valuation with its own RPCs from the partner's on-chain NAV; within tolerance it calls
-   `settle(total_assets, mode)` (`Both` when the USDC for redemptions is there, else `Deposit`); otherwise it alerts
-   and does not settle.
-5. The keeper claims settled requests on behalf of their controllers, then allocates the newly liquid USDC.
+   `settle(total_assets, mode, redeem_picks)`, picking the oldest redemptions up to the USDC available (free + the
+   settling deposits); otherwise it alerts and does not settle.
+5. The keeper claims settled requests on behalf of their controllers, then allocates the newly liquid USDC. An amount
+   under the sweep minimum still leaves after a maximum wait (24 h by default), so a small deposit never stays idle.
 
 ## App
 
