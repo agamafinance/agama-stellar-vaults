@@ -44,6 +44,20 @@ The code paths for mainnet:
 
 ## Closed launch, before the partner is in production
 
+**Deployed on 2026-12-23** (`deployments/mainnet.json`; every transaction in `deployments/mainnet-launch.log`). Deposits are closed.
+
+| What | Address |
+| --- | --- |
+| Vault (agUSD) | [`CD2AZ7QNAV77GANJMOO2PGNZORFOZZ7BUKBAXOXDGBO6TJTOI2K5ZLE4`](https://stellar.expert/explorer/public/contract/CD2AZ7QNAV77GANJMOO2PGNZORFOZZ7BUKBAXOXDGBO6TJTOI2K5ZLE4) |
+| Allocation engine | [`CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG`](https://stellar.expert/explorer/public/contract/CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG) |
+| Oracle | [`CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7`](https://stellar.expert/explorer/public/contract/CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7) |
+| Private credit adapter | [`CAJDX4B5NR33A73RR5EJCWUX2CFLREJ7ECFZ7RQLOYSHGQK6UFBUYUI3`](https://stellar.expert/explorer/public/contract/CAJDX4B5NR33A73RR5EJCWUX2CFLREJ7ECFZ7RQLOYSHGQK6UFBUYUI3) |
+| Etherfuse adapter (0% cap) | [`CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN`](https://stellar.expert/explorer/public/contract/CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN) |
+| Soroswap pool | [`CDHHJIN2QU6IH2HJ5UFJ7L2663DXNUZ63Z3EQZIE3ULTIS6PGEVIJRKA`](https://stellar.expert/explorer/public/contract/CDHHJIN2QU6IH2HJ5UFJ7L2663DXNUZ63Z3EQZIE3ULTIS6PGEVIJRKA) |
+| Owner, 2 of 3 | [`GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC`](https://stellar.expert/explorer/public/account/GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC) |
+| Settler, 2 of 3 | [`GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE`](https://stellar.expert/explorer/public/account/GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE) |
+| Treasury Safe, Ethereum, 2 of 3 | [`0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D`](https://etherscan.io/address/0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D) |
+
 The system is deployed and used on mainnet with the team's own money, closed to everyone else, while the partner's
 production contracts and the audit are awaited. Contracts are not upgradeable: audit fixes mean a redeployment.
 

@@ -26,7 +26,7 @@ ONE = 10_000_000
 EXAMPLE = json.load(open("deployments/mainnet.example.json"))
 SOROSWAP = "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH"  # soroswap/core public/mainnet.contracts.json
 XLM = {"owner": 6, "settler": 10, "keeper": 10, "reporter": 3, "guardian": 3, "curator": 3, "operator": 3}
-os.environ.setdefault("STELLAR_INCLUSION_FEE", "100000")  # a maximum, 0.01 XLM
+os.environ.setdefault("STELLAR_INCLUSION_FEE", "1000000")  # a maximum, 0.1 XLM
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--network", choices=["testnet", "mainnet"], required=True)
@@ -67,6 +67,12 @@ def log(what, tx=""):
         f.write(line + "\n")
 
 
+def land():
+    """Public RPCs sit behind a load balancer: right after a transaction one of them can still answer from the ledger
+    before it, and the next step would act on that."""
+    time.sleep(12 if MAIN else 1)
+
+
 def view(cid, fn, *args):
     out, _ = sh(["stellar", "contract", "invoke", "--quiet", "--network", NET, "--source", key("deployer"), "--send", "no",
                  "--id", cid, "--", fn, *args])
@@ -79,10 +85,12 @@ def invoke(who, cid, fn, *args):
                  "--id", cid, "--", fn, *args])
     tx = re.findall(r"\b[0-9a-f]{64}\b", err)
     log(f"{fn} ({who})", tx[-1] if tx else "")
+    land()
 
 
 def by_multisig(who, cid, *call):
     log(f"{call[0]} ({who}, 2 of 3)", stellar_ms.invoke(key(who), [key("ms1"), key("ms2")], cid, list(call), NET))
+    land()
 
 
 def exists(role):
@@ -161,6 +169,7 @@ def settle(mode, picks=()):
     if res.get("status") != "SUCCESS":
         raise SystemExit(f"settlement: {res}")
     log(f"settle {total / ONE:,.2f} USDC, {mode} (settler, 2 of 3)", t["hash"])
+    land()
 
 
 def mine(fn):
