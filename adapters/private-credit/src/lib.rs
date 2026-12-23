@@ -118,7 +118,7 @@ pub struct Config {
     pub oracle: Address,
     /// SEP-40 feed of one unit's price, e.g. `Other("TKUSD")`.
     pub feed: Asset,
-    /// Decimals of the units (tkUSD: 6).
+    /// Decimals of the units (fund share: 6).
     pub unit_decimals: u32,
     /// Oldest acceptable price, in seconds. The partner publishes weekly and
     /// treats a NAV as stale after one missed week, so 14 days.
