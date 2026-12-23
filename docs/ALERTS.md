@@ -244,6 +244,11 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `settle.dont_sign` | URGENT | NE PAS SIGNER le règlement en attente | Ne rien signer ni envoyer. Lire la raison dans le détail, puis attendre un nouveau fichier. |
 | `redeem.waiting` | À surveiller | Des rachats attendent des USDC depuis plusieurs jours | Vérifier que le rachat chez le partenaire est parti (cycle partenaire, plafond du jour, fenêtre du partenaire). |
 | `claim.failed` | À surveiller | Des versements aux déposants échouent | Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même plus tard. |
+| `closed.changed` | URGENT | Un réglage du système mainnet a changé | Si personne de l'équipe ne l'a fait, une clé est compromise : pause par le multisig, puis changer les clés. |
+| `closed.open` | URGENT | Les dépôts sont ouverts alors que le vault doit être fermé | Le multisig remet set_max_cap à 0. |
+| `closed.short` | URGENT | Le vault détient moins d'USDC que sa valeur | Le multisig met en pause, puis chercher la transaction qui a sorti les USDC. |
+| `closed.paused` | À surveiller | Un contrat mainnet est en pause | Vérifier que c'est voulu ; sinon le multisig relance avec unpause. |
+| `closed.request` | À surveiller | Un retrait attend sur mainnet | Proposer la valeur, faire signer le règlement à deux signataires, puis remettre les USDC (docs/MAINNET.md, « Closed launch »). |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |
 | `partner.allowance` | À surveiller | Plafond journalier du Safe atteint | Rien, sauf si des rachats attendent. |
 | `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |

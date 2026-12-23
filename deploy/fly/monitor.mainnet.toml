@@ -1,0 +1,25 @@
+# Agama MAINNET monitoring while the vault is closed and the partner not in production: reads only, no signing key.
+#   fly deploy . --config deploy/fly/monitor.mainnet.toml --dockerfile deploy/fly/Dockerfile --ha=false
+app = "agama-monitor-mainnet"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[experimental]
+  cmd = ["/app/monitor.sh"]
+
+[env]
+  DATA = "/data"
+  DEP = "deployments/mainnet.json"
+  INTERVAL = "900"
+
+[mounts]
+  source = "monitor_state_mainnet"
+  destination = "/data"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

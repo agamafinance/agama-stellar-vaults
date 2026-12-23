@@ -254,6 +254,23 @@ CATALOG = {
                      "réservé pour lui dans le vault ; les autres versements continuent.",
                      "Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même "
                      "plus tard.", True),
+    # --- the closed mainnet launch (scripts/monitor.py)
+    "closed.changed": (URGENT, "Un réglage du système mainnet a changé",
+                       "Un propriétaire, un rôle, un signataire ou le code d'un contrat n'est plus celui du déploiement.",
+                       "Si personne de l'équipe ne l'a fait, une clé est compromise : pause par le multisig, puis changer "
+                       "les clés.", True),
+    "closed.open": (URGENT, "Les dépôts sont ouverts alors que le vault doit être fermé",
+                    "Le plafond du vault n'est plus à zéro : n'importe qui peut déposer.",
+                    "Le multisig remet set_max_cap à 0.", True),
+    "closed.short": (URGENT, "Le vault détient moins d'USDC que sa valeur",
+                     "Rien n'est investi : le vault doit détenir toute sa valeur en USDC.",
+                     "Le multisig met en pause, puis chercher la transaction qui a sorti les USDC.", True),
+    "closed.paused": (WATCH, "Un contrat mainnet est en pause", "Le multisig ou le guardian l'a arrêté.",
+                      "Vérifier que c'est voulu ; sinon le multisig relance avec unpause.", True),
+    "closed.request": (WATCH, "Un retrait attend sur mainnet",
+                       "Un détenteur d'agUSD (acheté dans la pool Soroswap) demande ses USDC.",
+                       "Proposer la valeur, faire signer le règlement à deux signataires, puis remettre les USDC "
+                       "(docs/MAINNET.md, « Closed launch »).", True),
     "health.error": (WATCH, "Un contrôle de santé a échoué",
                      "Le keeper n'a pas pu lire un indicateur.", "Lire le détail ; souvent un RPC.", False),
     # --- the partner cycle
