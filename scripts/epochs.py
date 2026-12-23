@@ -164,10 +164,15 @@ class Epochs:
         held = int(self.view(self.d["usdc"], "balance", "--id", a))  # all the adapter's USDC, unbooked included
         total = (liquid + held - int(self.view(a, "unbooked")) + int(self.view(a, "in_transit"))
                  + int(self.view(a, "units")) * price // 10 ** self.share_dec)
-        for other in self.view(self.c["allocationEngine"], "adapters"):
-            if other != a:
-                total += int(self.view(other, "total_value"))
-        return {"total": total, "liquid": liquid, "held": held}
+        spare = 0  # what the other adapters can send back at once
+        for other in self.other_adapters():
+            total += int(self.view(other, "total_value"))
+            spare += int(self.view(other, "available"))
+        return {"total": total, "liquid": liquid, "held": held, "spare": spare}
+
+    def other_adapters(self):
+        """Every adapter registered in the engine but the partner's."""
+        return [x for x in self.view(self.c["allocationEngine"], "adapters") if x != self.c["privateCreditAdapter"]]
 
     def supply(self):
         return int(self.view(self.c["vault"], "total_supply"))
@@ -256,13 +261,13 @@ class Epochs:
             return
         need = cost(shares, v["total"], self.supply()) if shares else 0
         self.owed = max(0, need - deposits)  # the settling deposits pay redemptions first
-        missing = max(0, self.owed - v["liquid"] - v["held"])
+        missing = max(0, self.owed - v["liquid"] - v["held"] - v["spare"])
         self.s["exit_plan"] = {
             "time": now, "need": need, "missing": missing,
             "requests": {who: x["n"] for who, x in req["pending"]["redeem"].items()}}
         self.log("INFO", f"epochs: pending {deposits / ONE:,.2f} USDC of deposits, {shares / ONE:,.2f} agUSD of redemptions "
                          f"needing {need / ONE:,.2f} USDC ({v['liquid'] / ONE:,.2f} free in the vault, "
-                         f"{v['held'] / ONE:,.2f} on the adapter, {missing / ONE:,.2f} to redeem from the fund)")
+                         f"{(v['held'] + v['spare']) / ONE:,.2f} on the adapters, {missing / ONE:,.2f} to redeem from the fund)")
         if self.owed > v["liquid"]:
             waited = now - (self.oldest(req, "redeem") or now)
             if waited > self.redeem_wait_days * 86_400:
@@ -271,22 +276,28 @@ class Epochs:
                                              f"{v['liquid'] / ONE:,.2f} free, {deposits / ONE:,.2f} in deposits)")
 
     def unwind(self):
-        """Brings the adapter's withdrawable USDC back to the vault, up to what the redemptions still need."""
+        """Brings the adapters' withdrawable USDC back to the vault, up to what the redemptions still need: the
+        partner's first, then the others'."""
         if not self.curator or not self.owed:
             return
-        a = self.c["privateCreditAdapter"]
         short = self.owed - int(self.view(self.c["vault"], "liquid_assets"))
         if short <= 0:
             return
-        amount = min(short, int(self.view(a, "available")))
-        if amount <= 0:
-            self.log("INFO", f"unwind: redemptions short of {short / ONE:,.2f} USDC, nothing withdrawable on the adapter")
-            return
-        if self.dry:
-            self.log("INFO", f"unwind: DRY-RUN would deallocate {amount / ONE:,.2f} USDC")
-            return
-        self.call(self.curator, self.c["allocationEngine"], "deallocate", "--adapter", a, "--amount", amount, once=True)
-        self.log("INFO", f"unwind: deallocated {amount / ONE:,.2f} USDC for the redemptions")
+        for a in [self.c["privateCreditAdapter"], *self.other_adapters()]:
+            amount = min(short, int(self.view(a, "available")))
+            if amount <= 0:
+                continue
+            if self.dry:
+                self.log("INFO", f"unwind: DRY-RUN would deallocate {amount / ONE:,.2f} USDC from {self.adapter_name(a)}")
+            else:
+                self.call(self.curator, self.c["allocationEngine"], "deallocate", "--adapter", a, "--amount", amount,
+                          once=True)
+                self.log("INFO", f"unwind: deallocated {amount / ONE:,.2f} USDC from {self.adapter_name(a)} for the "
+                                 "redemptions")
+            short -= amount
+            if short <= 0:
+                return
+        self.log("INFO", f"unwind: redemptions short of {short / ONE:,.2f} USDC, nothing more withdrawable on the adapters")
 
     def claims(self):
         """Delivers every settled request to its controller. What is claimable is read again each round, so a claim

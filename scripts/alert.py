@@ -174,6 +174,13 @@ CATALOG = {
                 "Sans XLM, ce compte ne pourra plus payer ses transactions : prix, valorisations, règlements ou "
                 "placements s'arrêtent.",
                 "Envoyer des XLM au compte nommé dans le détail.", True),
+    "adapter.unknown": (URGENT, "Un placement inconnu est branché sur le vault",
+                        "Un adaptateur est enregistré on-chain mais absent du fichier de déploiement.",
+                        "Si l'ajout est voulu, compléter deployments/*.json et redéployer les machines. Sinon, mettre en "
+                        "pause et le retirer avec le multisig.", True),
+    "adapter.cap": (WATCH, "La répartition visée dépasse un plafond",
+                    "La part visée pour un placement est au-dessus de son plafond on-chain : le surplus reste en caisse.",
+                    "Baisser la part dans deployments/*.json, ou relever le plafond avec le multisig.", True),
     "network.rent": (WATCH, "Le stockage devient cher sur Stellar",
                      "L'état du réseau approche de sa taille cible. Au-delà, le loyer payé à chaque écriture est "
                      "multiplié par des centaines, pour nous comme pour les déposants.",
