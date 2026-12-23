@@ -226,6 +226,8 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `config.secret` | URGENT | Un secret manque : la machine ne tourne pas | fly secrets set sur l'application concernée, puis redémarrer. |
 | `config.deployment` | URGENT | Fichier de déploiement incomplet | Corriger deployments/*.json et redéployer la machine. |
 | `xlm.low` | À surveiller | Un compte de service manque de XLM | Envoyer des XLM au compte nommé dans le détail. |
+| `adapter.unknown` | URGENT | Un placement inconnu est branché sur le vault | Si l'ajout est voulu, compléter deployments/*.json et redéployer les machines. Sinon, mettre en pause et le retirer avec le multisig. |
+| `adapter.cap` | À surveiller | La répartition visée dépasse un plafond | Baisser la part dans deployments/*.json, ou relever le plafond avec le multisig. |
 | `network.rent` | À surveiller | Le stockage devient cher sur Stellar | Recharger les comptes de service en XLM et suivre le vote des validateurs sur la cible. |
 | `ttl.failed` | À surveiller | La prolongation d'un contrat a échoué | Réessaie demain ; si ça se répète, prolonger à la main (stellar contract extend). |
 | `loss.budget` | À surveiller | Le budget de pertes est presque épuisé | Vérifier les derniers achats et ventes (prix, slippage). |

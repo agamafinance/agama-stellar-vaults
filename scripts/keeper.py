@@ -250,6 +250,7 @@ class Keeper(epochs.Epochs):
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
         self.min_xlm = a.min_xlm
         self.accounts = {r: d.get(r) for r in XLM_ROLES}
+        self.targets = allocation_targets(d)
         self._rent = None
         self.state_file = a.state
         self.curator = a.curator
@@ -699,7 +700,9 @@ class Keeper(epochs.Epochs):
             self.log("INFO", "sweep: redemptions or NAV unknown this round, USDC stays")
             return
         a = self.c["privateCreditAdapter"]
-        amount, reserve = self.allocatable()
+        free, reserve = self.allocatable()
+        plan = self.split(free)
+        amount = sum(x for _, x in plan)
         # One decision per --sweep-every (1 h). Batching saves the Ethereum transactions each investment costs; the
         # partner fills on its own schedule anyway (docs/MAINNET.md, "Investing cadence").
         now = time.time()
@@ -715,9 +718,10 @@ class Keeper(epochs.Epochs):
                 if amount < self.sweep_min:  # its wait is over for the CCTP leg too; saved before anything is sent
                     waits["dispatch"] = min(waits["allocate"], waits.get("dispatch", now))
                     self.save()
-                if self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
-                                     "--adapter", a, "--amount", amount, amount=amount):
-                    waits.pop("allocate", None)
+                for to, part in plan:
+                    if self.send_or_skip("allocate", self.curator, self.c["allocationEngine"], "allocate",
+                                         "--adapter", to, "--amount", part, amount=part, to=self.adapter_name(to)):
+                        waits.pop("allocate", None)
             else:
                 self.log("INFO", f"sweep: {max(amount, 0) / ONE:,.2f} USDC above the {reserve / ONE:,.2f} USDC reserve: "
                                  + self.sweep_wait("allocate", amount, now))
@@ -759,7 +763,42 @@ class Keeper(epochs.Epochs):
         reserve = -(-floor * (liquid + deployed) // BPS)
         return liquid - self.owed - reserve, reserve
 
-    def send_or_skip(self, step, source, contract, fn, *args, amount):
+    def split(self, free):
+        """[(adapter, USDC)] for `free` USDC: the adapters furthest under their target share of the value first.
+        Nothing is ever sold to rebalance; new deposits close the gaps. A part under --sweep-floor stays."""
+        if free <= 0:
+            return []
+        value = {name: int(self.view(self.c[name], "total_value")) for name in self.targets}
+        engine = int(self.view(self.c["allocationEngine"], "total_value"))
+        total = engine + int(self.view(self.c["vault"], "liquid_assets")) - self.owed
+        gaps = sorted(((total * bps // BPS - value[name], name) for name, bps in self.targets.items()), reverse=True)
+        plan = []
+        for gap, name in gaps:
+            part = min(gap, free)
+            if part >= self.sweep_floor:
+                plan.append((self.c[name], part))
+                free -= part
+        return plan
+
+    def adapter_name(self, adapter):
+        return next((n for n, x in self.c.items() if x == adapter), adapter)
+
+    def check_adapters(self):
+        """The engine holds the adapters of the deployment file, each with a cap at or above its target."""
+        engine = self.c["allocationEngine"]
+        listed = self.view(engine, "adapters")
+        unknown = [x for x in listed if x not in self.c.values()]
+        if unknown:
+            self.alert("adapter.unknown", f"adapters registered but not in the deployment file: {', '.join(unknown)}")
+        for name, bps in self.targets.items():
+            if not bps:
+                continue
+            cap = int(self.view(engine, "adapter_info", "--adapter", self.c[name])["cap_bps"]) if self.c[name] in listed else 0
+            if cap < bps:
+                self.alert("adapter.cap", f"{name}: target {bps / 100:.0f}% of the value, cap {cap / 100:.0f}%")
+
+    def send_or_skip(self, step, source, contract, fn, *args, amount, to=None):
+        step = f"{step} to {to}" if to else step
         try:
             self.call(source, contract, fn, *args, send=False)
         except RuntimeError as e:
@@ -775,7 +814,8 @@ class Keeper(epochs.Epochs):
 
     def health(self):
         a = self.c["privateCreditAdapter"]
-        checks = [("valuation", self.check_valuation), ("mode", self.check_mode), ("feed", self.check_feed),
+        checks = [("valuation", self.check_valuation), ("mode", self.check_mode),
+                  ("adapters", self.check_adapters), ("feed", self.check_feed),
                   ("loss budget", lambda: self.check_loss_budget(a)), ("unbooked", lambda: self.check_unbooked(a)),
                   ("in transit", lambda: self.check_transit(a)), ("XLM balances", self.check_xlm), ("network rent", self.check_rent)]
         for name, fn in checks:
@@ -1358,6 +1398,20 @@ def disagreement(got):
 
 def host(url):
     return url.split("//", 1)[-1].split("/", 1)[0]
+
+
+def allocation_targets(d):
+    """{contract name: share of the value in bps} from the deployment's `allocation`; all to the partner without it.
+    What the targets leave (under 100%) stays liquid in the vault."""
+    targets = d.get("allocation") or {"privateCreditAdapter": BPS}
+    for name, bps in targets.items():
+        if name not in d["contracts"]:
+            raise SystemExit(f"allocation: {name} is not in the deployment's contracts")
+        if type(bps) is not int or bps < 0:
+            raise SystemExit(f"allocation: {name}: {bps!r} is not a share in bps")
+    if sum(targets.values()) > BPS:
+        raise SystemExit("allocation: the shares add up to more than 100%")
+    return targets
 
 
 def rent_rate(settings):

@@ -46,6 +46,7 @@ class Chain:
         self.events = []
         self.log = {"deposit": [], "redeem": []}  # the vault's request list: sequence number -> entry or None
         self.sent, self.refuse, self.after, self.before = [], {}, {}, {}
+        self.bond, self.bond_idle = 0, 0  # a second adapter: invested, and withdrawable at once
         self.oracle_gap = 0  # the vault's live valuation less the one at the NAV
 
     # what users do
@@ -56,7 +57,8 @@ class Chain:
         self.log[side].append({"controller": who, "epoch": self.epoch[side], "requested_at": self.now})
 
     def total(self):
-        return self.liquid + self.idle - self.unbooked + self.transit + self.units * self.nav // 10 ** 6
+        return self.liquid + self.idle - self.unbooked + self.transit + self.units * self.nav // 10 ** 6 \
+            + self.bond + self.bond_idle
 
     def frozen(self, side, who):
         return sum(n for e, n in self.req[side].get(who, []) if e < self.epoch[side])
@@ -76,7 +78,10 @@ class Chain:
                     return str(sum(n for _, n in self.req[side].get(arg, [])) if kind == "pending"
                                else self.claimable[side].get(arg, 0))
         if fn == "total_value":
-            return str(self.total() - self.liquid if contract == "ENGINE" else 0)
+            bond = self.bond + self.bond_idle
+            return str({"ENGINE": self.total() - self.liquid, "BOND": bond}.get(contract, self.total() - self.liquid - bond))
+        if fn == "available" and contract == "BOND":
+            return str(self.bond_idle)
         return {"liquid_assets": str(self.liquid), "balance": str(self.idle), "unbooked": str(self.unbooked),
                 "in_transit": str(self.transit), "units": str(self.units), "available": str(self.idle - self.unbooked),
                 "adapters": ["ADAPTER", "BOND"], "total_supply": str(self.supply), "epoch_ids":
@@ -168,12 +173,15 @@ class Chain:
         assert self.claimable["redeem"].pop(kw["owner"]) == kw["shares"]
 
     def do_deallocate(self, who, kw):
-        self.idle -= kw["amount"]
+        pot = "bond_idle" if kw["adapter"] == "BOND" else "idle"
+        setattr(self, pot, getattr(self, pot) - kw["amount"])
+        assert getattr(self, pot) >= 0
         self.liquid += kw["amount"]
 
     def do_allocate(self, who, kw):
         self.liquid -= kw["amount"]
-        self.idle += kw["amount"]
+        pot = "bond_idle" if kw["adapter"] == "BOND" else "idle"
+        setattr(self, pot, getattr(self, pot) + kw["amount"])
         assert self.liquid >= 0
 
     def do_dispatch(self, who, kw):
@@ -197,7 +205,9 @@ class Machine:
         k.codes, k.failed, k.price_hold, k.recon_checked = set(codes), set(), None, True
         k.watch, k.dry, k.status, k.treasury, k.allow_stale_nav = self.watch, False, {}, {"safe": "0x"}, False
         k.net, k.caller, k.curator, k.operator, k.settler = "testnet", "agv-keeper", "agv-curator", "agv-operator", None
-        k.c = {"vault": "VAULT", "allocationEngine": "ENGINE", "privateCreditAdapter": "ADAPTER", "oracle": "O"}
+        k.c = {"vault": "VAULT", "allocationEngine": "ENGINE", "privateCreditAdapter": "ADAPTER",
+               "etherfuseAdapter": "BOND", "oracle": "O"}
+        k.targets = {"privateCreditAdapter": 10_000}
         k.d, k.share_dec = {"usdc": "USDC"}, 6
         k.repropose_every, k.max_picks = 900, 30
         k.propose_every, k.settle_delay, k.redeem_wait_days, k.tolerance_bps = DAY, 3600, 3, 10
@@ -882,11 +892,100 @@ class Sweep(Base):
         a = mock.Mock(rpcs=None, dry_run=False, watch=True, state=None, curator="c", operator="o", sweep_min=500,
                       sweep_floor=10, allow_stale_nav=False)
         a.deployment = "x.json"
-        d = {"network": "mainnet", "contracts": {}, "partner": {}}
+        d = {"network": "mainnet", "contracts": {"privateCreditAdapter": "A"}, "partner": {}}
         with mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(d))), \
                 mock.patch.object(kp, "load_partner", return_value={}), mock.patch.dict(os.environ, clear=True):
             with self.assertRaisesRegex(SystemExit, "at least 1000"):
                 kp.Keeper(a)
+
+
+class SeveralAdapters(Base):
+    SHARES = {"privateCreditAdapter": 8000, "etherfuseAdapter": 2000}
+
+    def setup(self, targets=None, **kw):
+        c = super().setup(**kw)
+        self.keeper.over["targets"] = targets or self.SHARES
+        self.settled()
+        return c
+
+    def allocated(self):
+        return [(kw["adapter"], kw["amount"]) for _, fn, kw in self.chain.sent if fn == "allocate"]
+
+    def test_a_deposit_is_split_by_share(self):
+        self.setup(liquid=10_000 * ONE)
+        self.keeper.round()
+        self.assertEqual(self.allocated(), [("ADAPTER", 8000 * ONE), ("BOND", 2000 * ONE)])
+
+    def test_new_deposits_close_the_gap_nothing_is_sold(self):
+        c = self.setup(liquid=1000 * ONE, units=9000 * 10 ** 6)
+        self.keeper.round()
+        self.assertEqual(self.allocated(), [("BOND", 1000 * ONE)])
+        self.assertNotIn("deallocate", c.fns())
+
+    def test_the_rest_stays_liquid(self):
+        c = self.setup({"privateCreditAdapter": 7000}, liquid=10_000 * ONE)
+        self.keeper.round()
+        self.assertEqual(self.allocated(), [("ADAPTER", 7000 * ONE)])
+        self.chain.now += 2 * 3600
+        self.keeper.round()
+        self.assertEqual(c.liquid, 3000 * ONE)
+
+    def test_without_shares_all_to_the_partner(self):
+        self.setup({"privateCreditAdapter": 10_000}, liquid=5000 * ONE)
+        self.chain.bond = 500 * ONE
+        self.keeper.round()
+        self.assertEqual(self.allocated(), [("ADAPTER", 5000 * ONE)])
+
+    def test_redemptions_use_every_adapters_idle_usdc_before_a_sale(self):
+        c = self.setup(units=900 * 10 ** 6, idle=20 * ONE)
+        c.bond_idle = 80 * ONE
+        c.supply = c.total()
+        c.request("redeem", ALICE, 150 * ONE)
+        self.keeper.round()
+        self.assertEqual((c.idle, c.bond_idle, c.liquid), (0, 0, 100 * ONE))
+        self.assertEqual(self.keeper.disk["exit_plan"]["missing"], 50 * ONE)
+
+    def test_no_more_than_needed_is_taken_back(self):
+        c = self.setup(units=900 * 10 ** 6)
+        c.bond_idle = 100 * ONE
+        c.supply = c.total()
+        c.request("redeem", ALICE, 30 * ONE)
+        self.keeper.round()
+        self.assertEqual((c.bond_idle, c.liquid), (70 * ONE, 30 * ONE))
+        self.assertEqual(self.keeper.disk["exit_plan"]["missing"], 0)
+
+    def test_keeper_and_watchdog_value_both_adapters(self):
+        c = self.setup(units=900 * 10 ** 6)
+        c.bond, c.bond_idle, c.supply = 70 * ONE, 30 * ONE, 1000 * ONE
+        c.request("deposit", BOB, 100 * ONE)
+        c.now += 2 * DAY
+        self.keeper.round()
+        self.assertEqual(c.proposal, 1000 * ONE)
+        self.dog.round()
+        self.assertEqual(c.claimable["deposit"][BOB], 100 * ONE)
+
+    def test_bad_shares_are_refused(self):
+        d = {"contracts": {"privateCreditAdapter": "A", "etherfuseAdapter": "B"}}
+        self.assertEqual(kp.allocation_targets(d), {"privateCreditAdapter": 10_000})
+        for bad in ({"nope": 100}, {"privateCreditAdapter": 9000, "etherfuseAdapter": 2000},
+                    {"privateCreditAdapter": -1}, {"privateCreditAdapter": 0.8}):
+            with self.assertRaises(SystemExit):
+                kp.allocation_targets({**d, "allocation": bad})
+
+    def test_unknown_adapter_and_cap_alert(self):
+        k = object.__new__(kp.Keeper)
+        k.c, k.targets, k.codes, k.log = ({"allocationEngine": "E", "privateCreditAdapter": "A", "etherfuseAdapter": "B"},
+                                          self.SHARES, set(), lambda *a: None)
+        listed, caps = ["A", "B"], {"A": 10_000, "B": 2000}
+        k.view = lambda c, fn, *a: listed if fn == "adapters" else {"cap_bps": caps[a[-1]]}
+        k.check_adapters()
+        self.assertEqual(k.codes, set())
+        caps["B"] = 0
+        k.check_adapters()
+        self.assertEqual(k.codes, {"adapter.cap"})
+        listed.append("X")
+        k.check_adapters()
+        self.assertEqual(k.codes, {"adapter.cap", "adapter.unknown"})
 
 
 class WholeCycle(Base):
