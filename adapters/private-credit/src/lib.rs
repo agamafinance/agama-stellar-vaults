@@ -116,7 +116,7 @@ pub struct Config {
     pub asset: Address,
     pub operator: Address,
     pub oracle: Address,
-    /// SEP-40 feed of one unit's price, e.g. `Other("TKUSD")`.
+    /// SEP-40 feed of one unit's price, e.g. `Other("FSHARE")`.
     pub feed: Asset,
     /// Decimals of the units (fund share: 6).
     pub unit_decimals: u32,
