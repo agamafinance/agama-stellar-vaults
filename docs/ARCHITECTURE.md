@@ -80,6 +80,34 @@ Call graph, with no path back into a contract that is already executing (Soroban
 Every adapter implements `StrategyAdapter`: `asset`, `total_value`, `available`, `deposit`, `withdraw`
 (the last two for the engine only).
 
+### Adding an adapter
+
+agUSD is one vault: it grows by adapters (10 at most), not by new vaults. What stays the same: agUSD, the vault, the
+engine, the holders' balances. What a loss on one adapter does: it lowers the price for every holder, so the caps
+below are the limit of what one placement can cost.
+
+1. **Contract.** Reuse `adapters/private-credit` for a fund share with an off-chain cycle, or write one that implements
+   `StrategyAdapter`. A new contract needs its own tests and audit.
+2. **Price.** A feed on the oracle with its own guards (deviation, release of rises, maximum age).
+3. **Registration** by the owner multisig: `register_adapter(adapter, originator, jurisdiction, cap)`, then
+   `set_originator_cap` and `set_jurisdiction_cap`. Start at 0%, raise the cap once a small round trip has worked.
+4. **Its cycle.** The keeper puts the USDC on the adapter; investing it from there and selling back is specific to each
+   placement: an operator key, a script, and the watchdog's own check of the position and its price.
+5. **Share.** `allocation` in `deployments/*.json`, contract name to bps of the value:
+
+   ```json
+   "allocation": { "privateCreditAdapter": 8000, "etherfuseAdapter": 2000 }
+   ```
+
+   The shares may add up to less than 100%: the rest stays liquid. Redeploy the keeper and the watchdog.
+
+The keeper then sends new deposits to the adapters furthest under their share and never sells to rebalance.
+Redemptions take the vault's free USDC, then the idle USDC of every adapter; what is still missing is sold at the
+partner only, so another adapter's position is sold by its operator. `adapter.unknown` alerts on an adapter registered
+on chain but not in the deployment file, `adapter.cap` on a share above its cap.
+
+The valuation takes the partner's position at its published NAV, and every other adapter at its on-chain `total_value`.
+
 ### Private credit (the partner)
 
 The partner's fund share is an ERC-4626 fund share on Ethereum, subscribed and redeemed through the partner's KYC'd Matching

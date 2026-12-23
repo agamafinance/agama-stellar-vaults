@@ -332,6 +332,8 @@ Each leg needs `--sweep-min` (1,000 USDC, `SWEEP_MIN`), or `--sweep-floor` (10 U
 waited `--sweep-max-wait` (24 h, `SWEEP_MAX_WAIT`): a small deposit is invested a day later at most, and dust never
 costs an Ethereum transaction. The start of the wait is `sweep_since` in the keeper's state. Nothing is swept while a
 valuation is proposed and not settled.
+With several adapters, `allocation` in the deployment file gives each one's target share of the value; without it,
+everything goes to the partner ([ARCHITECTURE.md](ARCHITECTURE.md), "Adding an adapter").
 Each leg is simulated first: a reserve floor or a cap makes
 it skip, not fail. Costs: Stellar fees are a fraction of a cent per call; CCTP
 standard transfers charge no fee (`max_fee_bps` 0); each dispatch needs one
