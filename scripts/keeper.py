@@ -245,6 +245,12 @@ class Keeper(epochs.Epochs):
         self.propose_every, self.settle_delay = a.propose_every, a.settle_delay
         self.redeem_wait_days, self.tolerance_bps = a.redeem_wait_days, a.tolerance_bps
         self.repropose_every, self.settler, self.max_picks = a.repropose_every, a.settler, a.max_picks
+        self.exits_every = a.exits_every
+        if a.watch and d.get("settlerThreshold"):  # several people sign the settlements (settle_ms.py)
+            if a.settler:
+                sys.exit("the deployment's settler is a multisig (settlerThreshold): remove --settler (SETTLER_KEY)")
+            self.settler_account = d["settler"]
+            self.sign_dir = os.path.dirname(os.path.abspath(a.state)) if a.state else None
         self.allow_stale_nav = a.allow_stale_nav
         if a.allow_stale_nav and self.net != "testnet":
             sys.exit("--allow-stale-nav is for the testnet staging deployment only: refusing on " + self.net)
@@ -1455,6 +1461,9 @@ def main():
     ap.add_argument("--status", help="JSON file the round's key figures are written to (daily report)")
     ap.add_argument("--propose-every", type=int, default=86_400,
                     help="propose a valuation when a request has waited this many seconds since the last settlement")
+    ap.add_argument("--exits-every", type=int, default=86_400,
+                    help="with a longer --propose-every: settle redemptions whose USDC is all in the vault, at most this "
+                         "often (seconds)")
     ap.add_argument("--repropose-every", type=int, default=900,
                     help="least seconds between two proposals when a new NAV overtakes the pending one")
     ap.add_argument("--settle-delay", type=int, default=3600,

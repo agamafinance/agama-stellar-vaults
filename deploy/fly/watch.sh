@@ -35,10 +35,14 @@ fi
 printf '%s\n' "$AGV_GUARDIAN_TOML" > "$ID/agv-guardian.toml" && chmod 600 "$ID/agv-guardian.toml"
 echo "agv-guardian $(stellar keys address agv-guardian)"
 
+# A deployment with settlerThreshold has a multisig settler: this machine verifies, prepares the transaction and sends it
+# to the signers on Telegram; it has no SETTLER_KEY.
 # SETTLER_KEY: a stellar-cli identity file like the others, or the bare S... secret key. Without it the watchdog still
 # guards; a proposal then raises settle.failed.
 SETTLER=()
-if [ -n "${SETTLER_KEY:-}" ]; then
+if [ "$(python3 -c 'import json,sys; print(bool(json.load(open(sys.argv[1])).get("settlerThreshold")))' "$DEP")" = True ]; then
+  echo "settlements are signed by the settler multisig (scripts/settle_ms.py)${SETTLER_KEY:+; SETTLER_KEY is ignored: remove it}"
+elif [ -n "${SETTLER_KEY:-}" ]; then
   case "$SETTLER_KEY" in
     S*) printf 'secret_key = "%s"\n' "$SETTLER_KEY" ;;
     *) printf '%s\n' "$SETTLER_KEY" ;;

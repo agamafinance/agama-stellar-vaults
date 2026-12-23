@@ -233,6 +233,17 @@ CATALOG = {
                       "vérifié, clé du settler absente) ou la transaction a été refusée. Il réessaie au tour suivant.",
                       "Rien si c'est ponctuel ; sinon lire la raison dans le détail : RPC de WATCH_RPCS, secret "
                       "SETTLER_KEY, XLM du compte settler.", True),
+    "settle.sign": (URGENT, "Un règlement attend vos signatures",
+                    "Le watchdog a recalculé la valeur du vault et trouve la même que le keeper. La transaction de "
+                    "règlement est prête, dans le fichier joint. Tant qu'elle n'est pas signée, les demandes sont gelées "
+                    "et rien n'est investi.",
+                    "Chaque signataire, sur son ordinateur : python3 scripts/settle_ms.py sign <fichier> --deployment "
+                    "<déploiement> --ledger, puis passe le fichier signé au suivant ; le dernier ajoute --send. L'outil "
+                    f"refuse un fichier qui ferait autre chose ({RUNBOOK}, section 6).", True),
+    "settle.dont_sign": (URGENT, "NE PAS SIGNER le règlement en attente",
+                         "Depuis l'envoi du fichier, le watchdog ne confirme plus la valeur proposée.",
+                         "Ne rien signer ni envoyer. Lire la raison dans le détail, puis attendre un nouveau fichier.",
+                         True),
     "redeem.waiting": (WATCH, "Des rachats attendent des USDC depuis plusieurs jours",
                        "Les USDC disponibles ne couvrent pas les demandes de rachat, et la plus ancienne attend depuis "
                        "plus longtemps que le délai prévu (REDEEM_WAIT_DAYS).",
@@ -290,6 +301,7 @@ CATALOG = {
 
 TRANSIENT = re.compile(r"retry later|queue full|timed? ?out|rate limit|(?<![\d.,])(?:429|50[234])(?![\d.,])|"
                        r"temporarily|connection reset|block not found", re.I)
+SIGN_FILE = re.compile(r"settle-[0-9a-f]{8}\.xdr")
 PENDING_SECS = 3600  # a transient alert seen again within this window is real
 ALERT_LINE = re.compile(r"(?:^|\s)ALERT\s+(.*)")
 CODED = re.compile(r"^\[([a-z_.]+)\]\s*(.*)$", re.S)
@@ -345,6 +357,27 @@ def post(text, silent=False):
         return False
 
 
+def post_file(path, caption):
+    """The file beside a message (a transaction to sign): Telegram cuts messages at 4096 characters."""
+    token, chat = env("ALERT_TELEGRAM_TOKEN"), env("ALERT_TELEGRAM_CHAT")
+    if not token or not chat:
+        return False
+    name, line = os.path.basename(path), "agama" + os.urandom(12).hex()
+    try:
+        with open(path) as f:
+            content = f.read()
+        part = f"--{line}\r\nContent-Disposition: form-data; name="
+        body = (f'{part}"chat_id"\r\n\r\n{chat}\r\n{part}"caption"\r\n\r\n{caption}\r\n'
+                f'{part}"document"; filename="{name}"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n--{line}--\r\n')
+        urllib.request.urlopen(urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendDocument", body.encode(),
+            {"Content-Type": f"multipart/form-data; boundary={line}"}), timeout=20).read()
+        return True
+    except Exception as e:
+        print(f"WARN  telegram file failed: {type(e).__name__} {getattr(e, 'code', '')}".rstrip(), flush=True)
+        return False
+
+
 def prefix():
     return env("ALERT_PREFIX", "Agama testnet")
 
@@ -381,8 +414,18 @@ def render(code, detail, since=None, now=None):
 
 
 def key(code, detail):
-    """One key per code; `unknown` alerts are told apart by their text without the numbers."""
+    """One key per code; `unknown` alerts are told apart by their text without the numbers,
+    settlements to sign by their file: a new one must not pass for a reminder of the last."""
+    m = SIGN_FILE.match(detail) if code in ("settle.sign", "settle.dont_sign") else None
+    if m:
+        return f"{code}:{m.group(0)}"
     return code if code != "unknown" else "unknown:" + re.sub(r"\d+([.,]\d+)*", "#", detail)[:120]
+
+
+def sign_path(detail):
+    """Where the watchdog wrote the transaction named by a settle.sign alert: beside the alerts' own state."""
+    m = SIGN_FILE.match(detail)
+    return os.path.join(os.path.dirname(state_path()), m.group(0) if m else "settle-unknown.xdr")
 
 
 def alert(msg, now=None, s=None, source="-"):
@@ -403,7 +446,8 @@ def alert(msg, now=None, s=None, source="-"):
     elif level != URGENT and TRANSIENT.search(detail) and (k not in pending or now - pending[k] > PENDING_SECS):
         pending[k] = now
         result = "pending"
-    elif post(render(code, detail, since if k in act else None, now)):
+    elif (code != "settle.sign" or post_file(sign_path(detail), "À signer")) \
+            and post(render(code, detail, since if k in act else None, now)):
         pending.pop(k, None)
         sent[k] = now
         result = "sent"

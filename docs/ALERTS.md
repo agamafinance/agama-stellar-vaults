@@ -69,7 +69,7 @@ chaque tour, donc toutes les 15 min au plus) :
 ```
 💰 Demande de dépôt · Agama testnet
 50 000.00 USDC par GALI…BBBB
-Les agUSD seront remis au prochain règlement (24 h au plus en temps normal).
+Les agUSD seront remis au prochain règlement (testnet : environ 1 h ; mainnet : à la prochaine NAV du fonds, une fois par semaine).
 https://stellar.expert/explorer/testnet/tx/…
 ```
 
@@ -145,8 +145,10 @@ publiée par le partenaire, et ne règle que si les deux concordent à 10 bps pr
 | Le watchdog trouve un autre chiffre | 🔴 `valuation.mismatch` |
 | Le vault refuse la proposition : trop loin de sa propre valeur (`max_nav_gap_bps`) | 🔴 `valuation.gap` |
 | Le vault la refuse pour une autre raison (garde-fous, pause) | 🔴 `valuation.refused` |
-| Proposée depuis plus d'1 h et toujours pas réglée (`SETTLE_DELAY`) | 🔴 `valuation.pending` |
+| Proposée depuis plus d'1 h (12 h sur le mainnet) et toujours pas réglée (`SETTLE_DELAY`) | 🔴 `valuation.pending` |
 | Le watchdog n'a pas pu vérifier, ou sa transaction est refusée | 🟠 `settle.failed` |
+| Mainnet : la transaction de règlement attend les signatures du multisig (fichier joint) | 🔴 `settle.sign` |
+| La valeur ne concorde plus après l'envoi du fichier | 🔴 `settle.dont_sign` |
 | Proposition remplacée plus de 3 fois sans règlement (nouvelles NAV) | 🟠 `valuation.replaced` |
 | Une valorisation est due mais le keeper la retient depuis plus d'1 h | 🟠 `valuation.held` |
 | Un rachat attend des USDC depuis plus de 3 jours (8 sur le mainnet, `REDEEM_WAIT_DAYS`) | 🟠 `redeem.waiting` |
@@ -238,6 +240,8 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `valuation.refused` | URGENT | Valorisation refusée par le vault | Lire le code d'erreur du détail. Si la variation est réelle (perte de crédit), le multisig propose avec owner_propose_valuation. |
 | `valuation.held` | À surveiller | Une valorisation est due mais retenue | Lire la raison dans le détail (NAV en confirmation, RPC en désaccord, écart Safe/adaptateur, valorisation encore valide que le watchdog doit expirer). |
 | `settle.failed` | À surveiller | Le règlement d'une valorisation n'a pas eu lieu | Rien si c'est ponctuel ; sinon lire la raison dans le détail : RPC de WATCH_RPCS, secret SETTLER_KEY, XLM du compte settler. |
+| `settle.sign` | URGENT | Un règlement attend vos signatures | Chaque signataire, sur son ordinateur : python3 scripts/settle_ms.py sign <fichier> --deployment <déploiement> --ledger, puis passe le fichier signé au suivant ; le dernier ajoute --send. L'outil refuse un fichier qui ferait autre chose (docs/RUNBOOK.md, section 6). |
+| `settle.dont_sign` | URGENT | NE PAS SIGNER le règlement en attente | Ne rien signer ni envoyer. Lire la raison dans le détail, puis attendre un nouveau fichier. |
 | `redeem.waiting` | À surveiller | Des rachats attendent des USDC depuis plusieurs jours | Vérifier que le rachat chez le partenaire est parti (cycle partenaire, plafond du jour, fenêtre du partenaire). |
 | `claim.failed` | À surveiller | Des versements aux déposants échouent | Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même plus tard. |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |

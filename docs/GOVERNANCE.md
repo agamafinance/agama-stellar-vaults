@@ -53,6 +53,9 @@ Roles, each set by the owner with an event:
 | settler (`set_settler`) | `agv-settler`, watchdog machine | settle the proposed number, choose the redemptions paid, expire a fresh valuation, close a closing vault | propose, or settle another number |
 | fee receiver (`set_fee_receiver`) | the multisig on testnet | hold the fee shares | |
 
+On mainnet the settler is a 2-of-3 multisig of its own: the watchdog verifies and prepares each settlement, two people
+sign it (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6). On testnet the watchdog holds the key and settles alone.
+
 The two keys stay on two machines. The owner can take either role at any time by naming its own address. To settle a
 real loss beyond the guardrails the owner calls `owner_propose_valuation`; the settler still settles it. The cross-check
 applies to the owner too: `force_price` first when the oracle does not show the loss.
