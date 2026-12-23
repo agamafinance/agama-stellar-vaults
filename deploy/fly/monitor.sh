@@ -11,12 +11,15 @@ stellar network add mainnet --rpc-url "${STELLAR_MAINNET_RPC:-https://mainnet.so
 stop=0; trap 'stop=1' TERM INT
 python3 scripts/alert.py info "Surveillance démarrée (un tour toutes les $((INTERVAL / 60)) min)"
 while [ "$stop" = 0 ]; do
-  { python3 -u scripts/monitor.py --deployment "$DEP" --state "$DATA/monitor.json" --status "$DATA/status.json" \
-    || echo "ALERT [step.exit] monitor exited $?"; } 2>&1 | python3 -u scripts/alert.py tee monitor
+  python3 -u scripts/monitor.py --deployment "$DEP" --status "$DATA/status.json" > /tmp/monitor.log 2>&1
+  seen=$?   # 3: something could not be read (health.error says what)
+  { cat /tmp/monitor.log; [ "$seen" = 0 ] || [ "$seen" = 3 ] || echo "ALERT [step.exit] monitor exited $seen"; } \
+    | python3 -u scripts/alert.py tee monitor
   { python3 -u scripts/activity.py --deployment "$DEP" --state "$DATA/activity-state.json" --status "$DATA/status.json" \
     || echo "ALERT [step.exit] activity feed exited $?"; } 2>&1 | python3 -u scripts/alert.py tee activity
   python3 scripts/alert.py summary "$DATA/status.json" >/dev/null
-  [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
+  # no ping after a round that did not see everything: the outside check then says so if it lasts
+  [ "$seen" = 0 ] && [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
     "$HEALTHCHECK_URL" >/dev/null 2>&1
   [ "$stop" = 1 ] && break
   sleep "$INTERVAL" & wait $!

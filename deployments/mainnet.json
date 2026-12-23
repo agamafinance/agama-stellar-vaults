@@ -51,6 +51,24 @@
       "burnPerDay": 500000000000,
       "orderPerDay": 500000000000,
       "approveMax": 500000000000
+    },
+    "watched": {
+      "Safe owners": [
+        "0x11ce458dabf084dc8150eae18713978ee7774a55",
+        "0x4fce547b0b02cc9349caa7bd67016ae5684c41fe",
+        "0xd515d21ce98fa8fcaa5baf24ebadd52b484b88c6"
+      ],
+      "Safe threshold": 2,
+      "Safe nonce": 0,
+      "Safe modules": [
+        "0x3502446fa59af502127346635f5cd98508cb140a"
+      ],
+      "Safe guard": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "Safe singleton": "0x00000000000000000000000041675c099f32341bf84bfc5382af534df5c7461a",
+      "Roles owner": "0x576afc46a2eacfe0d58cb9c90269df5ac702564d",
+      "Roles members": [
+        "0xae42dbdfd6070028b054e671b0aa14be70482679"
+      ]
     }
   },
   "owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
@@ -104,5 +122,117 @@
     "oracle": "a1ddebba9db0845a2da50497d9cc9036a2ac3b69de889a40da27f5a044816a1a",
     "privateCreditAdapter": "95cf18a0804525826f75232549971d192f8b3c74549ddf9e6431d1c9dc2d80c3",
     "etherfuseAdapter": "640a7474554eb86bb60e8fc5daa3de31deea9e1c77d09b9c86bb3a6beb6309fc"
+  },
+  "settings": {
+    "vault settler": "GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE",
+    "vault valuation_manager": "GCHUSWR4LA7LRJ4SQU25XNQAGC2CNIN6S5MME5FRXPFGRPZPOIXMBPPH",
+    "vault engine": "CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG",
+    "vault guardian": "GB7NOMSYLVBMA2F6TC4AGWCK2KW7WTQWA7QTZZFTOTTBHCDPQDPVWQFX",
+    "vault fee_receiver": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
+    "vault fee_rates": {
+      "entry": 0,
+      "exit": 0,
+      "haircut": 0,
+      "management": 0,
+      "performance": 0
+    },
+    "vault sync_mode": "None",
+    "vault state": "Open",
+    "vault total_assets_lifespan": 0,
+    "vault guardrails": {
+      "lower_rate": -5000,
+      "upper_rate": 10000
+    },
+    "vault guardrails_active": true,
+    "vault max_nav_gap_bps": 50,
+    "vault min_deposit": "10000000",
+    "vault min_redeem": "10000000",
+    "vault redeem_cherry_pick": true,
+    "vault paused": false,
+    "vault get_owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
+    "allocationEngine curator": "GDUYYPPI2X7PYFERJQS7EBLGJPN6UJQXQ5UV5RQ4VYIOYR5VGHXX2NVW",
+    "allocationEngine guardian": "GB7NOMSYLVBMA2F6TC4AGWCK2KW7WTQWA7QTZZFTOTTBHCDPQDPVWQFX",
+    "allocationEngine adapters": [
+      "CAJDX4B5NR33A73RR5EJCWUX2CFLREJ7ECFZ7RQLOYSHGQK6UFBUYUI3",
+      "CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN"
+    ],
+    "allocationEngine reserve_floor_bps": 0,
+    "allocationEngine paused": false,
+    "allocationEngine get_owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
+    "oracle guardian": "GB7NOMSYLVBMA2F6TC4AGWCK2KW7WTQWA7QTZZFTOTTBHCDPQDPVWQFX",
+    "oracle confirmer": "GB7NOMSYLVBMA2F6TC4AGWCK2KW7WTQWA7QTZZFTOTTBHCDPQDPVWQFX",
+    "oracle get_owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
+    "privateCreditAdapter config": {
+      "asset": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+      "engine": "CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG",
+      "feed": {
+        "Other": "FSHARE"
+      },
+      "max_age": 1209600,
+      "max_slippage_bps": 100,
+      "operator": "GB5LBLAMEWZBOITOUDS43HOJ5GWZN74LBWXYZPRBWSSPVTXERLONOSKC",
+      "oracle": "CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7",
+      "unit_decimals": 6
+    },
+    "privateCreditAdapter bridge": {
+      "domain": 0,
+      "max_fee_bps": 0,
+      "min_finality": 2000,
+      "mint_recipient": "000000000000000000000000576afc46a2eacfe0d58cb9c90269df5ac702564d",
+      "token_messenger": "CAE2G5Z77UP7GYPYGFOWFGW7C7J6I4YP2AFGSADRKQY62SYUFLPNFTXL"
+    },
+    "privateCreditAdapter transmitter": "CACMENFFJPJMSDAJQLX4R7K3SFZIW2LJSE3R2UMLGSWHFHS353FVXAZV",
+    "privateCreditAdapter loss_budget_bps": 10,
+    "privateCreditAdapter units": "0",
+    "privateCreditAdapter in_transit": "0",
+    "privateCreditAdapter get_owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
+    "etherfuseAdapter config": {
+      "asset": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+      "bond": "CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV",
+      "engine": "CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG",
+      "feed": {
+        "Stellar": "CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV"
+      },
+      "max_age": 259200,
+      "max_slippage_bps": 100,
+      "operator": "GB5LBLAMEWZBOITOUDS43HOJ5GWZN74LBWXYZPRBWSSPVTXERLONOSKC",
+      "oracle": "CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7"
+    },
+    "etherfuseAdapter max_transit": "0",
+    "etherfuseAdapter loss_budget_bps": 10,
+    "etherfuseAdapter get_owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
+    "privateCreditAdapter cap": {
+      "cap_bps": 10000,
+      "jurisdiction": "LU",
+      "originator": "PARTNER"
+    },
+    "etherfuseAdapter cap": {
+      "cap_bps": 0,
+      "jurisdiction": "MX",
+      "originator": "EFUSE"
+    },
+    "oracle reporter": true,
+    "oracle fund share feed": {
+      "max_deviation_bps": 30,
+      "unlock_secs": 604800
+    },
+    "oracle fund share guard": {
+      "confirm": true,
+      "floor_secs": 604800,
+      "max_source_age": 3600,
+      "min_interval": 300
+    },
+    "oracle fund share price": null,
+    "oracle bond feed": {
+      "max_deviation_bps": 300,
+      "unlock_secs": 0
+    },
+    "oracle bond guard": {
+      "confirm": false,
+      "floor_secs": 604800,
+      "max_source_age": 3600,
+      "min_interval": 300
+    },
+    "oracle bond price": null
   }
 }

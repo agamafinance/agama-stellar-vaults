@@ -5,3 +5,6 @@ target/
 .DS_Store
 .certora_internal/
 .claude/
+__pycache__/
+evm/safe-tx/*.json
+evm/foundry.lock

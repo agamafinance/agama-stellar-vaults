@@ -436,6 +436,8 @@ def key(code, detail):
     m = SIGN_FILE.match(detail) if code in ("settle.sign", "settle.dont_sign") else None
     if m:
         return f"{code}:{m.group(0)}"
+    if code == "closed.changed":  # one per thing changed: a second change must not pass for a reminder of the first
+        return f"{code}:{detail.split(': ')[0]}"
     return code if code != "unknown" else "unknown:" + re.sub(r"\d+([.,]\d+)*", "#", detail)[:120]
 
 
@@ -507,7 +509,7 @@ def resolve(source, seen, now=None, s=None):
 def tee(source):
     """Never raises while reading: the step piping into it must not get a broken pipe."""
     s = load()
-    seen, sent_any, held, crashed = set(), False, False, False
+    seen, sent_any, held, crashed, unverified = set(), False, False, False, False
     tail = []
     for line in sys.stdin:
         line = redact(line)
@@ -519,8 +521,10 @@ def tee(source):
                 tail = (tail + [line.strip()[-200:]])[-5:]
             continue
         code, detail = parse(m.group(1))
-        if code in ("step.exit", "step.error"):
+        if code in ("step.exit", "step.error", "health.error"):
             crashed = True
+        if code == "settle.failed":  # nothing was verified: that does not close a request for signatures
+            unverified = True
         msg = m.group(1)
         if code == "step.exit":
             if held or sent_any:
@@ -537,6 +541,8 @@ def tee(source):
         except Exception as e:
             print(f"WARN  alert not processed: {type(e).__name__}", flush=True)
     if not crashed:  # a run cut short says nothing about the conditions it did not reach
+        if unverified:
+            seen |= {k for k in s.get("active", {}).get(source, {}) if k.startswith("settle.")}
         try:
             resolve(source, seen, s=s)
         except Exception as e:
