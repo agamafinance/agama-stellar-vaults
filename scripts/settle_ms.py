@@ -168,8 +168,8 @@ def main():
     how = [["--sign-with-ledger"]] * a.ledger + [["--sign-with-lab"]] * a.lab + [["--sign-with-key", a.key]] * bool(a.key)
     if len(how) != 1:
         raise SystemExit("sign needs exactly one of --ledger, --lab, --key")
-    if a.key and d["network"] != "testnet":
-        raise SystemExit("--key is for testnet: mainnet signers are hardware wallets")
+    if a.key and d["network"] != "testnet" and not d.get("softwareSigners"):
+        raise SystemExit("--key is for testnet, or a closed vault (softwareSigners): the signers are hardware wallets")
     xdr = sh(["stellar", "tx", "sign", "--network", d["network"], *how[0]], stdin=xdr)
     out = signed_name(a.file)
     with open(out + ".tmp", "w") as f:

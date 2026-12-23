@@ -103,7 +103,9 @@ PARTNER_JSON=${PARTNER_JSON:-'{
     "minRpcs": 3, "confirmations": 3,
     "masterVault": "0x1EF979B3b1fFA92b86Ea10125a70462C4380eDab",
     "oracle": "0xba503703F84d9f55402e3F83Cd814288032d17B0"}'}
-echo "$PARTNER_JSON" | jq -e '.evmChainId and .rpcs and .masterVault and .oracle' >/dev/null \
+# "pending": the partner is not in production. Everything is deployed, the fund share feed stays closed (no price, so
+# nothing can be invested) until the owner opens it.
+echo "$PARTNER_JSON" | jq -e '.status == "pending" or (.evmChainId and .rpcs and .masterVault and .oracle)' >/dev/null \
   || { echo "PARTNER_JSON must have evmChainId, rpcs, masterVault and oracle" >&2; exit 1; }
 
 BRIDGE=null
