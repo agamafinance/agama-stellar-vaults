@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The keeper loop on Fly.io (testnet, or mainnet with DEP=deployments/mainnet.json: docs/MAINNET.md). Each round, in order, as in the GitHub workflow:
 #   1. keeper round: reconcile Safe/adapter (alerts; the separate guardian watchdog freezes), price relay
-#      (re-pushed at least hourly: the watchdog reads that as the keeper being alive), epochs (docs/ASYNC_VAULT.md: unwind for the
+#      (pushed again at least every 2 h: the watchdog reads that as the keeper being alive), epochs (docs/ASYNC_VAULT.md: unwind for the
 #      redemptions, claims, valuation proposal; the watchdog settles it), sweep, health, TTL
 #   2. CCTP relay: completes the adapter's burns on Ethereum (to the treasury Safe)
 #   3. partner cycle (testnet dedicated set): subscriptions and redemptions through the Safe's Roles
@@ -15,6 +15,9 @@ DATA=${DATA:-/data}
 DEP=${DEP:-deployments/testnet-app.json}
 NET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["network"])' "$DEP")
 ID="$HOME/.config/stellar/identity"
+# mainnet: stellar-cli ships no RPC for it; a paid one in STELLAR_MAINNET_RPC (secret)
+[ "$NET" = mainnet ] && stellar network add mainnet --rpc-url "${STELLAR_MAINNET_RPC:-https://mainnet.sorobanrpc.com}" \
+  --network-passphrase "Public Global Stellar Network ; September 2015" >/dev/null 2>&1
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
 export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama $NET · keeper}"
 die() { echo "ALERT [config.secret] $1"; python3 scripts/alert.py alert "[config.secret] $1: the keeper is not running"; sleep 600; exit 1; }

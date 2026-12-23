@@ -145,7 +145,7 @@ jobs:
           if grep -q "ALERT" cycle.log; then
             grep "ALERT" cycle.log | sed 's/^/::warning::/'
           fi
-      - name: Pay the queue (after a redemption came back)
+      - name: Second keeper round (after a redemption came back)
         if: always() && hashFiles('cycle.log') != ''
         shell: bash
         run: |

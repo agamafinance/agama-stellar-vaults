@@ -211,11 +211,20 @@ class Epochs:
             return f"requests older than {self.propose_every / 3600:.0f} h"
         return None
 
+    def exits_only(self):
+        """Whether the pending proposal comes from `exits_due`: the settlements follow the NAV (--propose-every longer than
+        a day), this one is not the first of its NAV and no request has waited that long."""
+        last = self.s.get("settled") or {}
+        if self.propose_every <= self.exits_every or not last.get("nav_ts") or not self.nav:
+            return False
+        return self.due(self.read_requests(), self.supply()) is None
+
     def exits_due(self, req, liquid):
         """With a long --propose-every (a weekly settlement), redemptions whose USDC is all here do not wait for the
         next NAV: a settlement --exits-every after the last one pays them."""
         oldest = self.oldest(req, "redeem")
-        if oldest is None or self.owed is None or self.owed > liquid:
+        plan = self.s.get("exit_plan")
+        if oldest is None or not plan or plan["need"] > liquid:  # deposits do not pay these: they are not settled now
             return None
         if time.time() - max(oldest, (self.s.get("settled") or {}).get("at") or 0) <= self.exits_every:
             return None
@@ -603,8 +612,13 @@ class Epochs:
                     if x["asked"] and all(epoch < open_ids[side] for epoch, _, _ in x["asked"])]
         deposits, waiting = sum(n for _, n, _ in frozen("deposit")), frozen("redeem")
         some = any(epoch < open_ids["deposit"] for x in pending["deposit"].values() for epoch, _, _ in x["asked"])
-        picks = choose_picks(waiting, liquid + deposits, total, self.supply(), self.max_picks)
-        mode = "Both" if picks else "Deposit" if some else "None"
+        if self.exits_only():
+            # between two NAVs: a deposit settled now would enter at last week's price just before the next one
+            picks = choose_picks(waiting, liquid, total, self.supply(), self.max_picks)
+            mode = "Redeem" if picks else "None"
+        else:
+            picks = choose_picks(waiting, liquid + deposits, total, self.supply(), self.max_picks)
+            mode = "Both" if picks else "Deposit" if some else "None"
         self.log("INFO", f"settle: frozen {deposits / ONE:,.2f} USDC of deposits, {sum(w[1] for w in waiting) / ONE:,.2f} "
                          f"agUSD of redemptions; {liquid / ONE:,.2f} USDC free: {mode}, paying "
                          f"{sum(n for _, n in picks) / ONE:,.2f} agUSD of {len(picks)} controllers")

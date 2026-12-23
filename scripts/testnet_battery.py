@@ -37,8 +37,10 @@ import argparse
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -57,6 +59,7 @@ PARTNER = C["privateCreditAdapter"]
 FSHARE = json.dumps({"Other": D.get("partner", {}).get("feedSymbol", "FSHARE")}, separators=(",", ":"))
 UNLOCK_SECS = int(os.environ.get("FSHARE_UNLOCK_SECS", 7 * 86400))
 
+ALONE = tempfile.mkdtemp(prefix="battery-")  # one keystore per caller of a refused call
 checks = {"pass": 0, "fail": 0}
 log_lines = []
 
@@ -94,9 +97,22 @@ def addr(key):
     return sh(["stellar", "keys", "address", key])
 
 
-def invoke(source, contract, fn, *args, send=True):
+def alone(key):
+    """A stellar-cli configuration with this one key. The CLI signs for any address whose key it finds, so a refusal
+    tried from the shared keystore would be signed by the very user it is tried against."""
+    home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    d = os.path.join(ALONE, key)
+    if not os.path.isdir(d):
+        os.makedirs(os.path.join(d, "identity"), mode=0o700)
+        shutil.copy(os.path.join(home, "stellar", "identity", f"{key}.toml"), os.path.join(d, "identity"))
+    return d
+
+
+def invoke(source, contract, fn, *args, send=True, config=None):
     # not --quiet: it hides the error, which the retry filter and `fails` read
     cmd = ["stellar", "contract", "invoke", "--network", NET, "--source", source, "--id", contract]
+    if config:
+        cmd += ["--config-dir", config]
     if not send:
         cmd += ["--send", "no"]
     cmd += ["--", fn, *[str(a) for a in args]]
@@ -124,7 +140,7 @@ def fails(source, contract, fn, *args, code=None):
     """True if the call is refused on-chain (and with contract error `code`, if
     given). A malformed CLI call raises instead of counting as a refusal."""
     try:
-        invoke(source, contract, fn, *args)
+        invoke(source, contract, fn, *args, config=alone(source))
         return False
     except RuntimeError as e:
         err = str(e)
@@ -280,7 +296,13 @@ def snapshot():
             "max_slippage_bps": int(view(PARTNER, "config")["max_slippage_bps"]),
             "unlock_secs": int(view(ORACLE, "feed_config", "--asset", FSHARE).get("unlock_secs", 0)),
             "cap_bps": int(view(ENGINE, "adapter_info", "--adapter", PARTNER)["cap_bps"]),
+            "guard": view(ORACLE, "guard", "--asset", FSHARE),
             "paused": view(VAULT, "paused") is True}
+
+
+def set_guard(**over):
+    g = {**{k: int(v) if not isinstance(v, bool) else v for k, v in view(ORACLE, "guard", "--asset", FSHARE).items()}, **over}
+    invoke("agama", ORACLE, "set_guard", "--asset", FSHARE, "--guard", json.dumps(g))
 
 
 def restore(orig):
@@ -297,6 +319,8 @@ def restore(orig):
         ("unlock_secs", lambda: int(view(ORACLE, "feed_config", "--asset", FSHARE).get("unlock_secs", 0))
          != orig["unlock_secs"],
          lambda: invoke("agama", ORACLE, "set_unlock_secs", "--asset", FSHARE, "--unlock_secs", orig["unlock_secs"])),
+        ("feed guard", lambda: view(ORACLE, "guard", "--asset", FSHARE) != orig["guard"],
+         lambda: set_guard(min_interval=int(orig["guard"]["min_interval"]), confirm=orig["guard"]["confirm"])),
         ("adapter cap", lambda: int(view(ENGINE, "adapter_info", "--adapter", PARTNER)["cap_bps"]) != orig["cap_bps"],
          lambda: invoke("agama", ENGINE, "set_adapter_cap", "--adapter", PARTNER, "--cap_bps", orig["cap_bps"])),
     ]
@@ -321,6 +345,7 @@ def main():
         # An abort mid-phase must not leave the deployment paused, with a 1 s
         # max_age, a zero unlock or a lowered cap.
         restore(orig)
+        shutil.rmtree(ALONE, ignore_errors=True)
         with open("deployments/testnet-battery.log", "w") as f:
             f.write("\n".join(log_lines) + "\n")
 
@@ -364,14 +389,20 @@ def battery(a):
     invoke("agama", ORACLE, "force_price", "--asset", FSHARE, "--price", tk_price, "--timestamp", now - 1)
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", FSHARE,
            "--price", tk_price, "--timestamp", now)
+    check(fails("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", FSHARE,
+                "--price", tk_price, "--timestamp", now + 1, code=4016), "a push less than 5 minutes after the last one is refused")
+    # The battery pushes seconds apart and has no confirmer (docs/NAV_PROTECTION.md; both are covered by the unit tests
+    # and by the keeper and the watchdog on the app deployment): restored at the end.
+    set_guard(min_interval=0, confirm=False)
+    now += 1
     lp = view(ORACLE, "lastprice", "--asset", FSHARE)
     check(int(lp["price"]) == tk_price, "SEP-40 lastprice returns the relayed fund share price")
     bound = int(view(ORACLE, "feed_config", "--asset", FSHARE)["max_deviation_bps"])
-    check(bound == 50, f"fund share feed bound {bound} bps per window")
+    check(bound == 30, f"fund share feed bound {bound} bps per window")
     # A move past the bound halts the feed instead of being recorded.
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", FSHARE,
            "--price", tk_price * 101 // 100, "--timestamp", now + 1)
-    check(view(ORACLE, "is_halted", "--asset", FSHARE) is True, "a +1% push (past 50 bps) halts the fund share feed")
+    check(view(ORACLE, "is_halted", "--asset", FSHARE) is True, "a +1% push (past 30 bps) halts the fund share feed")
     check(view(ORACLE, "lastprice", "--asset", FSHARE) is None, "a halted feed reads no price")
     check(fails("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", FSHARE,
                 "--price", tk_price, "--timestamp", now + 2), "a reporter cannot resume a halted feed")
@@ -520,7 +551,7 @@ def battery(a):
     ta_before = live()
     units_held = num(view(PARTNER, "units"))
     now = int(time.time()) - 5
-    stepped = tk_price * 1003 // 1000
+    stepped = tk_price * 1002 // 1000  # 20 bps: inside the bound
     invoke("agv-reporter", ORACLE, "set_price", "--reporter", reporter, "--asset", FSHARE,
            "--price", stepped, "--timestamp", now)
     check(tk_price_now() == stepped, "SEP-40 lastprice has the step at once")

@@ -135,7 +135,7 @@ contract TreasuryForkTest is Test {
     }
 
     modifier onlyFork() {
-        if (!forked) return;
+        vm.skip(!forked);
         _;
     }
 

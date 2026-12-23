@@ -8,7 +8,7 @@ import {SepoliaAddresses as A} from "./SepoliaAddresses.sol";
 import {Net} from "./Net.sol";
 
 /// Deploys the Agama treasury (Safe + Zodiac Roles + custom conditions) on Sepolia or Ethereum mainnet and checks it.
-/// On mainnet OWNERS are the team's hardware wallets and the burn target stays closed until SetBurnTarget.
+/// On mainnet OWNERS are the team's three signers and the burn target stays closed until SetBurnTarget.
 ///
 ///   OWNERS=0xa,0xb,0xc THRESHOLD=2 BOT=0xbot forge script script/DeployTreasury.s.sol \
 ///     --rpc-url $SEPOLIA_RPC_URL --private-key $DEPLOYER_KEY --broadcast

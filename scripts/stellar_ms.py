@@ -18,7 +18,7 @@ simulated, then signed by M signers and sent.
     python3 scripts/stellar_ms.py show --account agv-owner
 
 Accounts and signers are stellar-cli identities (or G... addresses for the
-account). On mainnet the signers are hardware wallets: build with `invoke
+account). With hardware wallets (mainnet, before it opens): build with `invoke
 --build-only`, sign the XDR on each device (`stellar tx sign
 --sign-with-ledger`, or Stellar Lab), then `stellar tx send`.
 """

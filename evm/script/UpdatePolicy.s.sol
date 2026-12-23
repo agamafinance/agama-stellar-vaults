@@ -14,7 +14,7 @@ import {Net} from "./Net.sol";
 ///   OWNER_A_KEY=... OWNER_B_KEY=... forge script script/UpdatePolicy.s.sol --rpc-url sepolia --broadcast \
 ///     --gas-estimate-multiplier 1000   # Roles stores scopes as code: estimates come out far too low
 ///
-/// On mainnet the owners are hardware wallets: propose the same calls (a MultiSend batch) in the Safe interface.
+/// On mainnet the owners sign apart: propose the same calls (a MultiSend batch) in the Safe interface.
 contract UpdatePolicy is Script {
     function run() external {
         string memory j = Net.deployment();
@@ -22,6 +22,8 @@ contract UpdatePolicy is Script {
         address roles = vm.parseJsonAddress(j, ".treasury.roles");
         TreasuryPolicy.Policy memory p =
             Net.policy(vm.parseJsonBytes32(j, ".treasury.roleKey"), vm.parseJsonAddress(j, ".treasury.bot"));
+        // mainnet before the partner's launch: a policy with no fund would open approvals and swaps for nothing
+        require(p.fundShares != address(0) && p.matchingEngine != address(0), "no partner addresses yet");
         p.swapCondition = vm.parseJsonAddress(j, ".treasury.swapCondition");
         p.burnCondition = vm.parseJsonAddress(j, ".treasury.burnCondition");
         require(p.adapter == vm.parseJsonBytes32(j, ".treasury.adapter32"), "ADAPTER is not the deployed adapter");

@@ -46,8 +46,8 @@ library SepoliaAddresses {
     }
 
     /// Testnet policy: 10 bps max loss per swap (what the cycle asks for: a stolen bot key sandwiching its own
-    /// swaps takes at most that), CCTP fee up to 3 bps (fast is ~1), 10,000 a day of swaps, burns and orders,
-    /// no approval above 10,000.
+    /// swaps takes at most that), CCTP fee up to 3 bps (fast is ~1), 500,000 a day of swaps, burns and orders,
+    /// no approval above 500,000.
     function policy(bytes32 roleKey, address bot) internal pure returns (TreasuryPolicy.Policy memory p) {
         p.roleKey = roleKey;
         p.bot = bot;

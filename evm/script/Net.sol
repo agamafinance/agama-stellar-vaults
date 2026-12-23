@@ -8,7 +8,7 @@ import {SepoliaAddresses as S} from "./SepoliaAddresses.sol";
 import {MainnetAddresses as M} from "./MainnetAddresses.sol";
 
 /// The treasury scripts on either chain: Sepolia (testnet-app.json, owners' keys sign in the script) or
-/// Ethereum mainnet (mainnet.json, owners are hardware wallets: the scripts write a Safe Transaction Builder
+/// Ethereum mainnet (mainnet.json, owners sign apart: the scripts write a Safe Transaction Builder
 /// batch instead of sending).
 library Net {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -31,7 +31,7 @@ library Net {
     }
 
     /// Writes `calls` (all to `to`, no value) as a Safe Transaction Builder batch for the owners to import,
-    /// review and sign on their hardware wallets.
+    /// review and sign.
     function writeBatch(string memory name, address safe, address to, bytes[] memory calls) internal {
         string memory txs = "[";
         for (uint256 i; i < calls.length; i++) {

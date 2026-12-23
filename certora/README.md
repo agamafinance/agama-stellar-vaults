@@ -331,11 +331,9 @@ No property fails on the current code.
 - `Unlock::at` now computes `(target - base) * elapsed` checked: a rise too
   large to interpolate is released at once instead of trapping (only an
   absurd forced price gets there). The rules and tests bound prices to 10^25.
-- The loss window is a fixed 7-day window opened by the first fill after
-  the previous one closed (`adapters/private-credit/src/lib.rs:469`), not a
-  sliding one: fills just before and just after a window boundary can lose
-  up to two budgets within a short time. Each window, on its own, is within
-  budget (proved).
+- The loss window is a 7-day window opened by the first fill after the previous one closed (`charge_loss`,
+  `adapters/private-credit/src/lib.rs`). The previous window's loss still counts in the next one, so a boundary gives no
+  second budget; gains are charged like losses.
 - The budget is measured at each fill on the value at that time; a window's
   total is bounded by the budget of the largest value seen in it, not of the
   current one (proved), so a later drop in value (withdrawal, write-down)

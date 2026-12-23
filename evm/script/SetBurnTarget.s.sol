@@ -12,7 +12,7 @@ import {Net} from "./Net.sol";
 ///
 ///   OWNER_A_KEY=... OWNER_B_KEY=... forge script script/SetBurnTarget.s.sol --rpc-url sepolia --broadcast
 ///
-/// On mainnet the owners are hardware wallets: propose the same call (`TreasuryPolicy.burnScopeCall`) in the
+/// On mainnet the owners sign apart: propose the same call (`TreasuryPolicy.burnScopeCall`) in the
 /// Safe interface instead.
 contract SetBurnTarget is Script {
     function run() external {

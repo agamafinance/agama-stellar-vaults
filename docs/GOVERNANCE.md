@@ -18,7 +18,9 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
   set_adapter_cap --adapter $ETHERFUSE --cap_bps 2000
 ```
 
-On mainnet the signers are hardware wallets: `invoke --build-only` prints the simulated, unsigned XDR, each signer
+On mainnet, during the closed launch, the signers are software keys on one computer ([MAINNET.md](MAINNET.md)): 2 of 3 in
+form, one point of failure in fact. Before the vault opens they become hardware wallets held by three people: `invoke
+--build-only` then prints the simulated, unsigned XDR, each signer
 signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them sends it.
 
 `scripts/redeploy-app.py` deploys with a plain key, wires everything, then hands every contract to the multisig in
@@ -50,13 +52,14 @@ Roles, each set by the owner with an event:
 | Role | Key | Can | Cannot |
 | --- | --- | --- | --- |
 | valuation manager (`set_valuation_manager`) | `agv-keeper`, keeper machine | propose a valuation within `max_nav_gap_bps` of the live one and inside the guardrails; this freezes the requests | settle |
-| settler (`set_settler`) | `agv-settler`, watchdog machine | settle the proposed number, choose the redemptions paid, expire a fresh valuation, close a closing vault | propose, or settle another number |
-| fee receiver (`set_fee_receiver`) | the multisig on testnet | hold the fee shares | |
+| settler (`set_settler`) | testnet: `agv-settler`, watchdog machine; mainnet: a 2-of-3 multisig account | settle the proposed number, choose the redemptions paid, expire a fresh valuation, close a closing vault | propose, or settle another number |
+| fee receiver (`set_fee_receiver`) | the owner multisig | hold the fee shares | |
 
-On mainnet the settler is a 2-of-3 multisig of its own: the watchdog verifies and prepares each settlement, two people
+On mainnet the settler is a 2-of-3 multisig account of its own (the same three signers as the owner's, so two stolen keys
+control both): the watchdog verifies and prepares each settlement, two people
 sign it (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6). On testnet the watchdog holds the key and settles alone.
 
-The two keys stay on two machines. The owner can take either role at any time by naming its own address. To settle a
+The proposing and the checking stay on two machines. The owner can take either role at any time by naming its own address. To settle a
 real loss beyond the guardrails the owner calls `owner_propose_valuation`; the settler still settles it. The cross-check
 applies to the owner too: `force_price` first when the oracle does not show the loss.
 
@@ -67,7 +70,7 @@ applies to the owner too: `force_price` first when the oracle does not show the 
 | `set_guardrails`, `set_guardrails_active` | +100% / −50% a year, active | basis points a year since the last settlement |
 | `set_max_nav_gap_bps` | 50 | 10000 = no cross-check |
 | `set_redeem_cherry_pick` | on | |
-| `set_max_cap` | none | 0 closes deposits, exits stay open |
+| `set_max_cap` | none on testnet; **0 on mainnet** (closed launch) | 0 closes deposits, exits stay open |
 | `set_min_deposit`, `set_min_redeem` | 1 USDC, 1 agUSD | not negative; a high `min_redeem` keeps small holders out of redemptions |
 | `set_fee_rates` | every rate 0 | management 5% a year, performance 30%, entry 2%, exit 2%, haircut 2% |
 
@@ -100,8 +103,8 @@ Lowering a cap blocks new money; what the adapter holds still comes back (`deall
 Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter needs no price, a funded one does.
 
 **The Etherfuse cap stays at 0% for now.** The adapter has the private-credit protections (loss budget on every fill,
-no dispatch while paused or of what redemption requests need, `recognise_bonds` only while paused), its own operator key and a
-300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
+no dispatch while paused or of what redemption requests need, `recognise_bonds` only while paused), its own operator key on testnet (on
+mainnet it shares the private-credit operator until its cap is raised) and a 300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
 `set_max_transit`, 0 by default. Its price is trusted (no confirmer, docs/NAV_PROTECTION.md): the keeper relays
 Etherfuse's own price (`bond_relay`) once the feed is open, bounded and refused when stale; a stale bond price stops
 the whole vault once the adapter holds bonds. Opening it, by the multisig: `force_price` on the bond feed,
@@ -125,14 +128,14 @@ Rises are also released into the share price over 7 days (`unlock_secs`), falls 
 
 Each keeper round reads the Safe's fund shares on Ethereum (same RPC quorum, pinned block as the price relay) and the
 adapter's `units`, less a redemption in flight (sold on Ethereum, not yet received on Stellar, from the cycle state).
-If the adapter claims more than 2% above what the Safe holds for two rounds in a row, the guardian halts the fund
-share feed and pauses the engine and the vault. A surplus on the Safe only warns: the adapter then undervalues and
+If the adapter claims more than 2% above what the Safe holds for two rounds in a row, the keeper alerts. The watchdog
+makes the same check and freezes when the gap lasts. A surplus on the Safe only warns: the adapter then undervalues and
 nobody gains.
 
 The guardian key does not live on the keeper machine. A separate Fly app, `agama-guardian-testnet` (London; the
-keeper is in Frankfurt), holds only that key and runs [`deploy/fly/watch.sh`](../deploy/fly/watch.sh) every 15
-minutes: the same reconciliation, freezing after 8 breaching rounds (2 h: it cannot see a redemption in flight, which
-normally lasts minutes), and a liveness check: the keeper re-pushes the fund share price at least hourly, so a price
+keeper is in Frankfurt), holds that key and the testnet settler's and runs
+[`deploy/fly/watch.sh`](../deploy/fly/watch.sh) every 5 minutes: the same reconciliation, freezing after 24 breaching
+rounds (2 h), and a liveness check: the keeper pushes the fund share price again at least every 2 h, so a price
 older than 3 h raises "the keeper looks down". Every 5 minutes it also compares the Stellar price with the fund's
 NAV read on Ethereum through its own providers (`WATCH_RPCS`): the keeper relays the NAV within 1 bp and only
 smooths rises below it, so a Stellar price above the NAV (a forged rise, or a fall not relayed) freezes after
@@ -146,7 +149,7 @@ both cause a gap and suppress the freeze.
 ```sh
 # the watchdog round, by hand
 python3 scripts/keeper.py --deployment deployments/testnet-app.json --once --watch --caller agv-guardian \
-  --guardian agv-guardian --cycle-state /nonexistent --recon-rounds 8 --silent-after 10800
+  --guardian agv-guardian --cycle-state /nonexistent --recon-rounds 24 --silent-after 10800
 ```
 
 Both machines ping healthchecks.io after every round (`HEALTHCHECK_URL`, checks `agama-keeper-testnet` and

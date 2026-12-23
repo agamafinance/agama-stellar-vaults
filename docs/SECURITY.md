@@ -32,18 +32,18 @@ The vault's interface and rules are in [ASYNC_VAULT.md](ASYNC_VAULT.md).
 
 ## Trust assumptions
 
-- **Owner** (intended: multisig) can change the engine, register adapters, set caps, pause, change the
+- **Owner** (a 2-of-3 multisig, on testnet and mainnet) can change the engine, register adapters, set caps, pause, change the
   adapter operator and force an oracle price. A compromised owner can redirect capital via a malicious adapter.
 - **Valuation manager** (keeper key) proposes the valuation. Alone it can freeze requests and block settlements by
   proposing wrong numbers, never settle one. A frozen request cannot be cancelled until a settlement.
-- **Settler** (watchdog key) settles the proposed number or nothing. Alone it can refuse to settle, and choose which
+- **Settler** (testnet: the watchdog's key; mainnet: a 2-of-3 multisig that signs what the watchdog verified) settles the proposed number or nothing. Alone it can refuse to settle, and choose which
   redemptions are paid and in what order.
 - **Both together** can bias a settlement by at most `max_nav_gap_bps` from the live valuation, within the guardrails.
   Repeated, the bias does not add up: each proposal is compared with the live valuation, not with the last one.
 - **Curator** decides allocations, bounded by caps and the reserve floor.
 - **Bridge route** (`set_bridge`, owner): decides the Ethereum account bridged USDC is minted to. With the owner
   compromised it can be pointed elsewhere; production puts it behind the owner multisig, and the recipient must
-  be the Agama Safe that holds the fund share, not an EOA (testnet uses the Agama Sepolia account).
+  be the Agama Safe that holds the fund share, not an EOA (it is, on testnet and mainnet).
 - **Private credit operator** triggers dispatches (it cannot redirect them when a bridge is set), holds the
   off-chain fund share position and reports unit counts. Fills are bounded by
   the oracle price (`max_slippage_bps`); the position itself must be reconciled against Ethereum from events.
@@ -122,20 +122,22 @@ deposits priced at the next update.
 Acknowledged, not changed: request-then-cancel is free (no fees by design) and lets a large holder reserve liquidity
 temporarily; caps are allocation-time (see invariant 7).
 
-## Open points before mainnet
+## Open points before outside deposits
 
-- The partner integration (see `docs/PARTNER_VERIFICATION.md`): official Sepolia address book and source commit, KYC of the
-  Agama account on Sepolia (the partner's KYC desk role is unassigned there, only the partner can grant it), USDC↔AUSD swap
-  or USDC acceptance (the CCTP route Stellar → Sepolia is live and tested), spread fee vs `max_slippage_bps`, and a production reporter relaying
-  `MasterVault.convertToAssets(1e6)` (not `getLatestFundNav`) into the `FSHARE` feed.
-- Monitoring: reconciliation job between adapter events and the Ethereum position.
+Mainnet runs since 2026-12-23, closed ([MAINNET.md](MAINNET.md)). Before anyone else's money is taken:
+
+- the independent audit, and a redeployment with its fixes (the contracts are not upgradeable);
+- Certora and Scout runs on the asynchronous vault;
+- signers on hardware wallets, held by three people;
+- the partner's production contracts, KYC of the mainnet Safe, the bot's policy (`UpdatePolicy`), the opening of the fund
+  price, then the keeper and the watchdog on mainnet and a small round trip in the fund.
 
 ## Testnet verification
 
 `scripts/testnet_battery.py` runs the whole system on Stellar testnet with separate owner / curator / operator /
 reporter accounts and generated users, relaying the live fund share price from the partner's Sepolia Master Vault. It
 checks every invariant above after each phase and asserts the expected refusals (access control, caps, reserve
-floor, oracle deviation, fill bounds, queue ordering, pause, stale price). Last run: `deployments/testnet-battery.log`.
+floor, oracle deviation, fill bounds, settlement picks, pause, stale price). Last run: `deployments/testnet-battery.log`.
 
 ## Fifth pass (Soroban resource limits) and scope change
 
@@ -161,7 +163,8 @@ Scope: Agama allocates 100% to fund share. The Etherfuse Stablebond adapter was 
 The code was checked against the Stellar Security Portal's database of published Soroban findings, Scout's
 detector list and OpenZeppelin Stellar Contracts' issues and audits (about 45 classes, each marked not
 applicable, handled with a code pointer, or a finding), and the STRIDE model was re-derived for the fund share-only
-scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed:
+scope (`docs/threat-model/STRIDE.md`). Scout: one real finding, low, fixed (the 0 first reported here came from an aborted run,
+see `docs/threat-model/scout-triage.md`). Fixed:
 
 - **Queue minimum bypass** (low): the whole-balance exception let one contract refill a 1-stroop balance and
   queue it about 30 times per transaction, pushing honest requests back. Every request is now ≥ 1 USDC.
@@ -169,7 +172,7 @@ scope (`docs/threat-model/STRIDE.md`). Scout: 0 findings in the contracts. Fixed
 - **Zero oracle resolution** (low): refused at construction (both anchors would reset on every push).
 - **Engine swap** (low): replacing a wired engine requires the vault paused, like write-offs.
 - **Relay hides a stale NAV** (medium, keeper): the oracle timestamp is the relay's, so `max_age` could not see a
-  The partner NAV that stopped updating. The keeper now reads the partner's NAV log and stops relaying past 14 days.
+  partner NAV that stopped updating. The keeper now reads the partner's NAV log and stops relaying past 14 days.
 - **Loose price bound** (medium, configuration): the FSHARE bound is now 50 bps per one-day window (fund share moves
   about 0.1% a week), limiting what a stolen reporter key can extract before the feed halts. Since 2026-12-18: 30 bps
   per two-day window (~0.6% a week for a thief, against ~2%), see [GOVERNANCE.md](GOVERNANCE.md).
@@ -262,7 +265,7 @@ updated. Fixed:
 - **Closing deposits without locking exits**: `set_deposits_closed` (owner, error 3012); migrations retire the
   old vault with it instead of pausing.
 - **Nothing dispatched while paused**: `dispatch` refuses with 6017 while the vault is paused.
-- **`max_age` capped** at 15 days (`MAX_PRICE_AGE`): a stale the partner NAV cannot keep the vault open longer.
+- **`max_age` capped** at 15 days (`MAX_PRICE_AGE`): a stale partner NAV cannot keep the vault open longer.
 - **Events**: `book_received` emits `ReceivedBooked`, distinct from `RedemptionSettled`; `UnbookedReleased`.
 - **Oracle**: unlock interpolation is checked (an overflow returns the target instead of trapping).
 - **Off-chain**: the keeper reads the partner from at least 3 agreeing RPCs at one pinned block, checks the chain id,
@@ -388,7 +391,7 @@ Neither report has a Critical or High finding. What changes for Agama is in `doc
   refuses it (`LossBudgetExceeded` 6016): subscriptions stay in transit, redemptions are held unbooked. The e2e
   run missed it because the Sepolia NAV is exactly 1. Fixed: the deploy default and the app adapter are back to
   10 bps a week (`a_zero_loss_budget_refuses_even_a_fill_at_nav`).
-- The partner-side trust is added to the STRIDE residual risks: a compromised the partner operator can move value out of a
+- The partner-side trust is added to the STRIDE residual risks: a compromised partner operator can move value out of a
   FundingVault within its 10% spread (yAudit 2.7.7), blacklist and KYC are enforced off-chain on shares held by
   the matching engine (OpenZeppelin M-05, yAudit 2.7.5), and emergency mode freezes everything.
 - RUNBOOK: Ethereum orders must always be posted funded (the partner may revoke KYC for an order not honoured), and a
@@ -435,10 +438,11 @@ Fixed:
 Open, by decision:
 
 - The Etherfuse adapter now has the private-credit protections (see "Etherfuse parity" below); its cap stays 0% until
-  a keeper relay pushes its bond price. See [GOVERNANCE.md](GOVERNANCE.md).
+  the multisig decides otherwise (the keeper's `bond_relay` pushes its price since the sixteenth pass). See [GOVERNANCE.md](GOVERNANCE.md).
 - Testnet keys: the three Stellar signers and the three Safe owners each sit on one machine, so testnet multisigs
-  show the flow, not the protection. The Safe bot key now lives in its own file, apart from the owners'. Mainnet:
-  hardware wallets held apart, the bot key never next to owner keys.
+  show the flow, not the protection. The Safe bot key now lives in its own file, apart from the owners'. Mainnet
+  is in the same state during the closed launch ([MAINNET.md](MAINNET.md)); before it opens: hardware wallets held apart,
+  the bot key never next to owner keys.
 - Hot keys: the guardian is on its own Fly app (London, guardian key only), the GitHub fallback's signers are behind
   the protected `keeper` environment (maintainer approval, `main` only), and both Fly machines ping healthchecks.io
   every round. Mainnet: no curator, operator or partner key on the keeper machine.
@@ -584,7 +588,8 @@ Scope: PR #51 (`burn`, `burn_from`) and the testnet redeploy on it (PR #52).
 ## Nineteenth pass (three-way audit, 2026-12-21)
 
 Scope: contracts, keeper and treasury reviewed in parallel; off-chain fixes in PRs #70-#72, contract fixes below.
-Deployed since on testnet, and on mainnet on 2026-12-23.
+The oracle and adapter fixes are deployed on testnet and mainnet. The redeem-queue fixes were superseded by the next pass,
+which removed the queue: their functions and tests no longer exist.
 
 - **Queue paid on an unverified NAV** (medium): `process_redeems` was permissionless, so the keeper's hold
   (`settle_hold`: no payment in a round whose NAV read or Safe reconciliation failed) was advisory; anyone could pay
@@ -661,3 +666,23 @@ Known and accepted:
 - **Pause stops claims.** A leaked guardian key can delay claims until the owner unpauses.
 - **Archival.** A request or claim untouched for 60 days is archived, and restored automatically by the transaction that
   uses it, at a fee.
+
+## Twenty-first pass (mainnet closed launch, 2026-12-23)
+
+Scope: the launch, settlement-signing and monitoring tooling, the treasury without the partner, and every document, read by
+reviewers who had not written them. No contract changed: the Wasm on mainnet is a build of `main`.
+
+- **Signatures expired with the next price** (high, before opening): a prepared `settle` declared only the oracle entry of
+  the moment, so a price push (every 2 h) made it fail once signed. The next 16 entries are declared too. Checked on
+  testnet with the 2-of-3 settler: after four pushes the old transaction is refused and the new one settles.
+- **A blind monitor could announce "resolved"** (medium): a round that could not read everything no longer closes an alert
+  nor pings the outside check; Stellar and Ethereum are judged apart; a second change has its own alert.
+- **Settings nobody watched** (medium): the monitor compares 46 settings, the code of each contract, both multisigs and the
+  Safe (owners, modules, guard, nonce) with `deployments/mainnet.json`.
+- **Deposits settled at last week's NAV** (medium, before opening): an exit paid between two NAVs settles alone.
+- **Exits could not be settled by hand** (medium): `settle_ms.py build --mode Redeem --exits`.
+- **Treasury policy without a fund** (low): `UpdatePolicy` refuses to run before the partner's addresses are known.
+- **Battery** rewritten for the current oracle guards and run on a fresh deployment: 199 checks, 0 failed. A refused call is
+  now tried from a keystore holding only the caller's key, since stellar-cli signs for any address whose key it finds.
+
+Open: the private-credit adapter's cap is 100% on mainnet while nothing is invested ([MAINNET.md](MAINNET.md)).

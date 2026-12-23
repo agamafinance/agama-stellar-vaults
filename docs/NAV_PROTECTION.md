@@ -178,7 +178,7 @@ All of it needs new contracts (Soroban Wasm here is not upgradeable): a redeploy
 |---|---|---|
 | reporter (keeper) | propose rises, apply falls (exits only) and refreshes | raise any price alone |
 | valuation manager (keeper) | propose a valuation inside the bounds | settle |
-| settler (guardian machine) | settle the proposed number, choose the redemptions paid | propose, settle another number |
+| settler (testnet: guardian machine; mainnet: a 2-of-3 multisig, after the guardian machine's check) | settle the proposed number, choose the redemptions paid | propose, settle another number |
 | confirmer (guardian machine) | confirm the pending rise, accept a fall for entries; halt, pause | set a price of its own |
 | owner (2 of 3) | force/restore a price, propose outside the guardrails, change the bounds and the roles, unpause | propose outside the cross-check without changing it |
 

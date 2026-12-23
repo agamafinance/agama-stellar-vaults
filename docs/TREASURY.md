@@ -51,7 +51,8 @@ have filled it. With separate allowances a subscription can never hold an exit b
 set aside, only counted apart. The bot can do nothing it could not do before; what doubles is the most it can swap
 in a day (each direction has its own cap), so its worst case is about twice the old one (below).
 
-Values (testnet and mainnet, 2026-12-21): 10 bps per swap, 3 bps CCTP fee, 500,000 a day in each direction (swaps
+Values (applied on Sepolia on 2026-12-21, planned for mainnet; there the bot's role allows nothing until the owners run
+`UpdatePolicy`, once the partner's addresses are known): 10 bps per swap, 3 bps CCTP fee, 500,000 a day in each direction (swaps
 in and out, bids, asks) and of burns, approvals up to 500,000. Before: 10,000 on testnet, 50,000 planned for mainnet.
 To change them, the owners re-apply the policy: [`UpdatePolicy.s.sol`](../evm/script/UpdatePolicy.s.sol), one
 Safe transaction per Roles call (applied 2026-12-18, Safe nonce 17; per-direction allowances applied
@@ -94,13 +95,24 @@ Sepolia prices code storage far above what Foundry simulates (the node estimates
 creation), hence the gas multiplier; only the gas used is paid. If a transaction stays pending with a fee under the
 base fee, resend it with the same nonce.
 
-On mainnet the owners are hardware wallets of the team, and the partner must KYC the Safe's address: the matching
+On mainnet the owners are three keys of the team, software keys during the closed launch and hardware wallets before the
+vault opens ([MAINNET.md](MAINNET.md)). The partner must KYC the Safe's address: the matching
 engine requires a KYC'd receiver, and its interface supports a Safe (`setApprovedSigner` is meant for it; Agama posts
 as the payer, so no signer is needed).
 
 After a Stellar redeploy the new adapter has a new id: two owners re-point the bot's burns with
 [`SetBurnTarget.s.sol`](../evm/script/SetBurnTarget.s.sol) (see [GOVERNANCE.md](GOVERNANCE.md)). The keeper reconciles the
 Safe's fund shares with the adapter's units every round; a lasting shortfall makes the guardian freeze Stellar.
+
+### Ethereum mainnet
+
+| | |
+|---|---|
+| Safe | [`0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D`](https://etherscan.io/address/0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D) (2-of-3) |
+| Roles | `0x3502446FA59AF502127346635f5CD98508cB140a`, role `agama-cycle`, no permission in it yet |
+| bot | `0xae42dBDFd6070028b054e671b0aa14be70482679` |
+| StableSwapMinOutCondition | `0xEF3D38d80284Cb400dF142f83cc57Acf64663504` |
+| CctpMaxFeeCondition | `0x18503E482d8B2E11c43595AA0C25d8F8552688bB` |
 
 ### Sepolia (testnet)
 

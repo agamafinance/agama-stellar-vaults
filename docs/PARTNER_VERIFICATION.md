@@ -11,7 +11,7 @@ All checks were read-only: JSON-RPC calls with `cast`, bytecode dispatcher scans
 | MatchingEngine | 28 | 0 | 0 | `MAX_STATIC_FEE`, `MAX_SPREAD_FEE`, `feesCollected`, `TIMELOCKED_ROLE`, `EMERGENCY_ROLE` |
 | MasterVault (fund share) | 50 | 0 | 0 | MMF request queue (`requestDeposit/Redeem`, `process*`, `depositRequests`…), role constants |
 | Oracle | 18 | 0 | 0 | role constants |
-| The partnerKYC | 14 | 0 | 0 | role constants |
+| Partner KYC | 14 | 0 | 0 | role constants |
 
 - The `Order`, `SignedOrder`, `MatchingOrder` and `ERC3009Data` structs and the `EngineState`, `OrderType` and
   `OrderStatus` enums are identical. `ORDER_TYPEHASH` is the same string.
@@ -51,7 +51,7 @@ excluded: these are transparent proxies.
 | Implementation | Gist selectors present | Extra selectors | Polygon vs Sepolia bytecode |
 | --- | --- | --- | --- |
 | MatchingEngine | 44/44 | none | identical (metadata excluded) |
-| The partnerKYC | 30/30 | none | identical |
+| Partner KYC | 30/30 | none | identical |
 | MasterVault | 88/88 | none | **different** |
 | Oracle | 25/25 | Polygon: `0x15a0f1a3` (unnamed); Sepolia: none | **different** |
 
@@ -67,7 +67,7 @@ excluded: these are transparent proxies.
 
 ### Fork tests
 
-`forge test --match-path test/the partner.t.sol` in `agama-vault/ethereum` passed **35/35** against the pinned Polygon
+`forge test --match-path test/Partner.t.sol` in `agama-vault/ethereum` passed **35/35** against the pinned Polygon
 staging fork (cached state). It covers BID and ASK entry and exit, cancellation, the staleness rule, valuation and
 the denied cases. The suite has not been ported to the Sepolia addresses yet.
 
@@ -81,7 +81,7 @@ the denied cases. The suite has not been ported to the Sepolia addresses yet.
 | Staleness | `getNonStaleLatestFundNav` reverts once current week − NAV week > 1, so data is good for up to about 2 periods | `max_age` = 14 days | matches production (7-day periods); on staging a period is 300 s |
 | Entry and exit | no direct ERC-4626 entry or exit: a BID order (pay AUSD) or ASK order (sell fund share) is posted in `PRE_WINDOW`, then the partner operator settles with `matchOrders` in `SETTLING`; prices are bps of NAV (10000 = NAV) | `dispatch` → `confirm_subscription` / `settle_redemption` | the adapter's three steps fit; settlement is asynchronous and periodic |
 | Fees | 10 bps static fee on the seller side; 10% spread fee (cap at `MAX_SPREAD_FEE`) | `max_slippage_bps` = 100 | answered (§4): both apply to secondary (BLP) trades only; primary entry and exit at the NAV in the weekly settlement pay no fee |
-| KYC | orders need a KYC'd payer and receiver (`The partnerKYC`) | the operator account | The partner must KYC the Agama operator / Safe on Sepolia |
+| KYC | orders need a KYC'd payer and receiver (the partner's KYC contract) | the operator account | The partner must KYC the Agama operator / Safe on Sepolia |
 
 ## 4. The partner's answers (2026-12-11)
 
@@ -89,7 +89,7 @@ the denied cases. The suite has not been ported to the Sepolia addresses yet.
 | --- | --- | --- | --- |
 | 1, 2 | USDC ↔ AUSD | Through the AUSD/USDC Uniswap V3 pool, about 2.5 bps per swap each way. Agora is building 1:1 conversion with intents, aimed at users. Bids are in the instrument's asset (AUSD), not USDC. | Every fill loses the swap and ERC-4626 rounding: the loss budget must not be 0 (F-H in `SECURITY.md`); back to 10 bps. |
 | 3, 8 | Operator access | The partner would redeploy a dedicated set (their maintained one has timelocks) and give Agama operator access on the matching engine, funding vault and oracle. | Accept on testnet to run the full cycle ourselves. On mainnet Agama must not publish the NAV its own vault is priced on. |
-| 4 | KYC | Asks which Safe to whitelist. | Give the KYC'd Ethereum address; no Agama Safe is deployed on Sepolia yet. |
+| 4 | KYC | Asks which Safe to whitelist. | Give the KYC'd Ethereum address; no Agama Safe was deployed on Sepolia yet (done on 2026-12-18, [TREASURY.md](TREASURY.md)). |
 | 5 | Settlement | NAV updated on Thursday; bids (on- and off-chain) gathered, a match list computed (oldest first) and executed Thursday or Friday, monitored by hand. Orders posted during the NAV update wait for the next cycle. A match against a BLP can settle outside the window (~15 min target). | Fits the asynchronous adapter; the keeper's hourly cadence is ample. Entry and exit take up to a week, more if posted during the update. |
 | 6, 7 | Exit liquidity | Depends on bids, monthly inflows, MMF liquidity and redeemable deal tranches. FIFO; a bid keeps its place while valid; with more exits than inflows, requests wait and fill as money comes back. Asks below the NAV let BLPs buy sooner. | No guaranteed exit delay; with a 0% reserve the vault's queue waits on the partner. Say so in the app. |
 | 9 | NAV period | 7 days in production (5 min on staging); stale after twice the period, 14 days. | Matches the keeper's `NAV_MAX_AGE` (14 days). |
@@ -97,7 +97,7 @@ the denied cases. The suite has not been ported to the Sepolia addresses yet.
 | 11 | Fees | BLP secondary trades pay fees; matches in the weekly settlement and subscriptions or redemptions at the NAV pay none. | Fill cost = pool + rounding only. |
 | 12 | Mainnet date | None yet. | — |
 | 13 | — | "given here": content not received. | Ask again. |
-| 14 | Freezes | Blacklisting on a government request or a hack; emergency mode pauses almost everything, positions unchanged, resumes after. An order posted and not honoured may cost the KYC. | Post orders funded; frozen the partner means an ageing price and a frozen vault past `max_age`. |
+| 14 | Freezes | Blacklisting on a government request or a hack; emergency mode pauses almost everything, positions unchanged, resumes after. An order posted and not honoured may cost the KYC. | Post orders funded; a frozen partner means an ageing price and a frozen vault past `max_age`. |
 
 ## 5. The partner's audits
 
@@ -174,5 +174,5 @@ swap each way; at 1 bp of fee plus price impact it holds.
 
 - Ask the partner for their official Sepolia address book (the one above was reconstructed from the Registry) and which
   source commit Sepolia runs.
-- Port `The partner.t.sol` to the Sepolia deployment once the Agama Safe is KYC'd.
+- Port the fork suite to the Sepolia deployment (the Agama Safe is KYC'd there since 2026-12-18).
 - Confirm that the production `WEEK_DURATION` is 7 days and that the strategic-role restriction is live.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Go / no-go for mainnet (docs/MAINNET.md). Reads only: it signs and sends nothing.
+"""Go / no-go for opening mainnet (docs/MAINNET.md). Reads only: it signs and sends nothing. While the vault is closed
+and the partner not in production it says NO-GO, as it should; scripts/monitor.py checks the closed system.
 
     python3 scripts/mainnet_preflight.py prepare   # before the deployment: what is still missing
     python3 scripts/mainnet_preflight.py deployed  # after it: roles, owners, caps and settings read on chain
@@ -17,10 +18,12 @@ import urllib.request
 import stellar_ms
 
 DEP, EXAMPLE = "deployments/mainnet.json", "deployments/mainnet.example.json"
-ETH = ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://eth.llamarpc.com"]
+ETH = ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://ethereum-public.nodies.app",
+       "https://1rpc.io/eth"]
 ONE = 10_000_000
 ROLES = ("curator", "operator", "reporter", "guardian", "valuationManager")  # hot keys, one account each
 MIN_XLM = {"owner": 10, "settler": 10}
+PARTNER_KEYS = ("masterVault", "oracle", "matchingEngine", "registry", "kyc")
 FIXED = ("usdc", "usdcIssuer", "bond")  # checked values of the template, which nobody should have edited
 G = re.compile(r"^G[A-Z2-7]{55}$")
 
@@ -43,7 +46,7 @@ def todos(x, path=""):
     return [path] if isinstance(x, str) and "TODO" in x else []
 
 
-def eth(method, params):
+def eth(method, params, tries=4):
     """The answer two RPCs agree on."""
     urls = [u for u in os.environ.get("ETH_RPCS", "").split(",") if u] or ETH
     seen = []
@@ -57,6 +60,9 @@ def eth(method, params):
         if r in seen:
             return r
         seen.append(r)
+    if tries:  # public RPCs refuse bursts
+        time.sleep(4)
+        return eth(method, params, tries - 1)
     raise RuntimeError(f"{method}: no two Ethereum RPCs agree")
 
 
@@ -96,18 +102,20 @@ def balances(check, d):
 def ethereum(check, d):
     p, t = d["partner"], d["treasury"]
     check(int(eth("eth_chainId", []), 16) == 1, "Ethereum RPCs are on chain 1")
-    for name, a in [*((k, p[k]) for k in ("masterVault", "oracle", "matchingEngine", "registry", "kyc", "asset")),
+    pending = [k for k in PARTNER_KEYS if not p.get(k)]
+    check(not pending, "the partner's production addresses are given", ", ".join(pending))
+    for name, a in [*((k, p[k]) for k in (*PARTNER_KEYS, "asset") if p.get(k)),
                     *((f"swap.{k}", p["swap"][k]) for k in ("pool", "router", "quoter")),
                     *((k, t[k]) for k in ("safe", "roles", "swapCondition", "burnCondition"))]:
         ok = re.match(r"^0x[0-9a-fA-F]{40}$", a or "")
         check(bool(ok) and len(eth("eth_getCode", [a, "latest"])) > 2, f"{name} is a contract on Ethereum", a)
-    if re.match(r"^0x[0-9a-fA-F]{40}$", p["masterVault"]):
+    if re.match(r"^0x[0-9a-fA-F]{40}$", p.get("masterVault") or ""):
         nav = words(p["masterVault"], "0x07a2d13a" + f"{10 ** 6:064x}")[0]  # convertToAssets(1e6)
         check(900_000 < nav < 2_000_000, f"fund NAV readable: {nav / 1e6:.6f}")
     if re.match(r"^0x[0-9a-fA-F]{40}$", t["safe"]):
         owners = words(t["safe"], "0xa0e67e2b")  # getOwners()
         want = {int(o, 16) for o in t["owners"]}
-        check(len(want) == 3 and set(owners[2:]) == want, "Safe owners are the three hardware wallets")
+        check(len(want) == 3 and set(owners[2:]) == want, "Safe owners are the three listed")
         check(words(t["safe"], "0xe75235b8")[0] == 2, "Safe threshold is 2")  # getThreshold()
 
 
@@ -132,6 +140,7 @@ def prepare(check, d):
     check(not set(people) & set(given), "no hot key is a multisig signer")
     multisig(check, d, "owner")
     multisig(check, d, "settler")
+    check(not d.get("softwareSigners"), "the signers are hardware wallets held by three people", "software keys (closed launch)")
     balances(check, d)
     if not missing:
         ethereum(check, d)
@@ -144,15 +153,21 @@ def deployed(check, d):
     c, me = d["contracts"], d["valuationManager"]
 
     def view(cid, fn, *a):
-        out = stellar_ms.sh(["stellar", "contract", "invoke", "--quiet", "--network", "mainnet", "--source", me,
-                             "--send", "no", "--id", cid, "--", fn, *a])
-        return json.loads(out) if out else None
+        for n in range(5):  # not --quiet: it hides the error; public RPCs refuse bursts
+            try:
+                out = stellar_ms.sh(["stellar", "contract", "invoke", "--network", "mainnet", "--source", me, "--send", "no",
+                                     "--id", cid, "--", fn, *a])
+                return json.loads(out) if out else None
+            except RuntimeError as e:
+                if n == 4 or "Error(Contract" in str(e) or "Invalid URL" in str(e):
+                    raise
+                time.sleep(3 * (n + 1))
 
     def is_(cid, fn, want, *a, name=None):
         try:
             got = view(cid, fn, *a)
         except RuntimeError as e:
-            check(False, name or fn, str(e).splitlines()[-1][:200])
+            check(False, name or fn, "could not be read: " + str(e).splitlines()[-1][:200])
             return
         check(str(got) == str(want), f"{name or fn} = {want}", f"read {got}")
     check("deployStatus" not in d, "the deployment script ran to its end")
@@ -167,6 +182,7 @@ def deployed(check, d):
         is_(cid, "guardian", d["guardian"], name=f"{name}: guardian")
     is_(o, "confirmer", d["guardian"], name="oracle: confirmer")
     is_(o, "is_reporter", True, "--reporter", d["reporter"], name="oracle: reporter allowed")
+    check(not d.get("softwareSigners"), "the signers are hardware wallets held by three people", "software keys (closed launch)")
     seed = int(view(v, "total_supply") or 0)
     check(seed >= 100 * ONE, f"the vault is seeded ({seed / ONE:,.2f} agUSD)", "100 USDC first")
     price = view(o, "lastprice", "--asset", json.dumps({"Other": d["partner"].get("feedSymbol", "FSHARE")}))

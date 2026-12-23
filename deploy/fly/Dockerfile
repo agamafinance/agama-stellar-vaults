@@ -1,4 +1,4 @@
-# Agama testnet keeper on Fly.io: the same rounds as .github/workflows/keeper.yml, in a loop.
+# Agama's Fly.io machines: testnet keeper and watchdog, mainnet monitoring (deploy/fly/README.md).
 # Runs as root: Fly mounts the state volume as root. No port is exposed.
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 COPY scripts/keeper.py scripts/epochs.py scripts/settle_ms.py scripts/cctp_relay.py scripts/partner_cycle.py scripts/alert.py scripts/activity.py scripts/stellar_ms.py scripts/mainnet_preflight.py scripts/monitor.py scripts/
-# testnet-app.json, and mainnet.json once it exists: DEP picks one
+# testnet-app.json, and mainnet.json: DEP picks one
 COPY deployments/*.json deployments/
 COPY deploy/fly/run.sh deploy/fly/watch.sh deploy/fly/monitor.sh /app/
 ENV PYTHONUNBUFFERED=1

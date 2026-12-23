@@ -6,7 +6,7 @@
 
 Role accounts and the two 2-of-3 multisigs, every contract, a deposit of the team's own USDC settled by two signers, a
 small agUSD/USDC pool, a withdrawal, the deposit cap at 0, and ownership to the multisig. The deposit cap is set to
-that one deposit before the vault can take any. No fund price is opened: nothing can be invested.
+that one deposit before the vault can take any. No fund price is opened: no fund share can be booked.
 
 Each step reads the chain first, so a run that stopped is run again as is. Transactions are listed in <out>.log.
 Identities: <prefix>-{deployer,owner,settler,ms1,ms2,ms3,keeper,reporter,guardian,curator,operator}.
