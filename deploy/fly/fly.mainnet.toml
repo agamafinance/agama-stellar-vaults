@@ -13,8 +13,13 @@ kill_timeout = 300
   # epochs (docs/RUNBOOK.md, "Epochs"): a valuation at least this often while a request waits (the watchdog needs the
   # same value), an alert when it is not settled in time or when a redemption waits this long. The partner matches
   # weekly, so a wait of up to 8 days is normal.
-  PROPOSE_EVERY = "86400"
-  SETTLE_DELAY = "3600"
+  # Settlements are weekly, signed by the settler multisig: a new fund NAV makes one due, so a deposit is priced and
+  # invested in the same partner window. PROPOSE_EVERY only covers a week without a NAV relayed. In between, redemptions
+  # whose USDC has come back are settled too, EXITS_EVERY after the last settlement.
+  PROPOSE_EVERY = "691200"
+  EXITS_EVERY = "86400"
+  # people sign: alert after 12 h, not 1
+  SETTLE_DELAY = "43200"
   # a pending proposal further than this from the value computed now is replaced, at most this often (TOLERANCE_BPS:
   # same value on the watchdog)
   TOLERANCE_BPS = "10"

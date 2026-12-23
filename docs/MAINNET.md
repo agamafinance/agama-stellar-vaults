@@ -36,6 +36,34 @@ The code paths for mainnet:
 - `PARTNER_RPCS` (keeper, relay, cycle) and `WATCH_RPCS` (watchdog) as Fly secrets: paid providers carry keys in
   their URLs and never go in the repository.
 
+- Settlements signed by people: the vault's settler is a 2-of-3 multisig account, the watchdog verifies and prepares
+  (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6). One settlement a week, at the fund's NAV, plus one when
+  redemptions' USDC has come back.
+- `scripts/mainnet_preflight.py prepare`, then `deployed`: every value of `deployments/mainnet.json` and every on-chain
+  setting, GO or NO-GO. It only reads.
+
+## Closed launch, before the partner is in production
+
+The system is deployed and used on mainnet with the team's own money, closed to everyone else, while the partner's
+production contracts and the audit are awaited. Contracts are not upgradeable: audit fixes mean a redeployment.
+
+- `scripts/launch_closed.py --network mainnet --prefix agm --safe <Safe> --i-mean-mainnet`: accounts and multisigs, all
+  contracts, a deposit of 170 USDC settled by two signers, a 50/50 agUSD/USDC Soroswap pool and a swap in it, a
+  withdrawal of 10 agUSD, `set_max_cap` 0, ownership to the 2-of-3. Rehearsed on testnet on 2026-12-23 with the same
+  script. It is resumable: each step reads the chain first.
+- The Safe comes first: `DeployTreasury` with a `deployments/mainnet.json` whose partner section has no `masterVault`
+  gives the bot a role that allows nothing. The owners add the policy with `UpdatePolicy` once the addresses are known.
+- **Deposits: closed.** The cap is set to the team's deposit before the vault can take any, then to 0; only the owner
+  multisig can raise it. The Soroswap pool is public: anyone can buy its few agUSD, then ask the vault for USDC
+  (`closed.request`), which the team settles by hand.
+- **No fund price is opened**, so nothing can be invested. The money stays in the vault and earns nothing.
+- **Signing keys are software keys on one computer** (`softwareSigners`): 2-of-3 in form, one point of failure in fact.
+  Three people with hardware wallets replace them before the vault opens.
+- Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
+
+To open later: the partner's addresses, `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
+machines, a small round trip in the fund, then `set_max_cap`.
+
 ## Needed from the partner
 
 1. The production address book: Master Vault, matching engine, oracle, registry, KYC (into
@@ -46,9 +74,10 @@ The code paths for mainnet:
 
 ## Needed from the team
 
-1. Three hardware wallets for the Stellar owner multisig (2 of 3) and three for the Safe (2 of 3), held by
-   different people; the bot, guardian, settler, reporter, keeper, curator and operator keys are new hot keys, never testnet
-   ones.
+1. Three hardware wallets, held by three people. The same three devices can sign for the Stellar owner multisig, the
+   settler multisig (another Stellar account, so a settlement never touches the owner's) and the Safe, 2 of 3 each.
+   The bot, relayer, guardian, reporter, keeper, curator and operator keys are new hot keys, never testnet ones.
+   Two signers must be reachable within hours of the weekly NAV.
 2. Paid Ethereum RPC accounts: at least three providers for the keeper (`PARTNER_RPCS`, `minRpcs` 3) and two or
    three *other* companies for the watchdog (`WATCH_RPCS`), so one provider cannot feed both a wrong NAV.
 3. A Stellar RPC for mainnet in stellar-cli (`stellar network add mainnet --rpc-url …`; the public ones answer:
@@ -69,19 +98,27 @@ The code paths for mainnet:
    --rpc-url $MAINNET_RPC --broadcast --private-key <a deployer that only pays gas>`. Copy safe, roles, conditions
    into `deployments/mainnet.json`. Burns stay closed (adapter 0).
 2. **Partner.** The partner KYCs the Safe.
-3. **Stellar.** Create and fund the role accounts and the multisig account (`scripts/stellar_ms.py setup`), then
+3. **Stellar.** Create and fund the role accounts and the two multisig accounts, owner and settler
+   (`scripts/stellar_ms.py setup --network mainnet`). Copy `deployments/mainnet.example.json` to
+   `deployments/mainnet.json`, fill it in, and get GO from `scripts/mainnet_preflight.py prepare`. Then
    `NET=mainnet I_MEAN_MAINNET=yes SOURCE=<deployer> USDC=CCW67… CURATOR=… OPERATOR=… REPORTER=… GUARDIAN=…
+   VALUATION_MANAGER=<keeper> SETTLER=<settler multisig> FEE_RECEIVER=<owner multisig> FEE_EXIT_BPS=<final: it can only
+   decrease later>
    BOND=CAL6ER2… BOND_OPERATOR=… CCTP_MESSENGER=CAE2G5… CCTP_DOMAIN=0 CCTP_RECIPIENT=<Safe>
    CCTP_TRANSMITTER=CACMENF… PARTNER_JSON="$(jq .partner deployments/mainnet.json)" OUT=deployments/mainnet.json
    ./scripts/deploy-testnet.sh`. The guardian becomes the oracle's confirmer.
+   The script writes the deployer as `owner`: put the owner multisig back once step 5 is done.
 4. **Open the feed and seed.** Owner `force_price` on FSHARE at `convertToAssets(1e6) × 10` read from three
-   providers; deployer deposits 100 USDC (never redeemed).
-5. **Hand over.** Every contract to the multisig (`transfer_ownership`, the multisig accepts); check `get_owner`.
+   providers. The owner multisig's account deposits 100 USDC (kept there as long as the vault has other holders):
+   `request_deposit`, the keeper's key proposes 0, `scripts/settle_ms.py build seed.xdr --deployment
+   deployments/mainnet.json`, two people sign it (`sign`, the second with `--send`), then `deposit`.
+5. **Hand over.** Every contract to the multisig (`transfer_ownership`, the multisig accepts); check `get_owner`,
+   then GO from `scripts/mainnet_preflight.py deployed`.
 6. **Burn target.** `treasury.adapter32` = the new adapter; `forge script script/SetBurnTarget.s.sol --rpc-url
    $MAINNET_RPC` writes `evm/safe-tx/set-burn-target.json`; two owners sign it in the Safe interface.
 7. **Machines.** `fly apps create agama-keeper-mainnet` and `agama-guardian-mainnet`, volumes
    `keeper_state_mainnet` (keeper, fra) and `guardian_state_mainnet` (watchdog, lhr: its freeze counter must survive a
-   restart), secrets (`AGV_*_TOML`, `SETTLER_KEY` on the watchdog only, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
+   restart), secrets (`AGV_*_TOML`, `RELAYER_KEY`, `TREASURY_BOT_KEY`, `PARTNER_RPCS`, `WATCH_RPCS`,
    `ALERT_TELEGRAM_*`, `HEALTHCHECK_URL`), deploy both, watch the first rounds: reconcile ok, NAV check ok, price
    pushed, watchdog alive.
 8. **First money.** A small deposit by the team, swept (curator `allocate`, operator `dispatch`: 1,000 USDC minimum
@@ -93,6 +130,7 @@ The code paths for mainnet:
 
 - [ ] `cargo test`, clippy, fmt, `forge test` green on the tagged commit; Certora rules rerun on it.
 - [ ] Testnet drill on the same commit: e2e 100%, a NAV rise confirmed by the watchdog, a freeze and an owner resume.
+- [ ] `scripts/mainnet_preflight.py prepare` says GO, and `deployed` after the deployment.
 - [ ] Every address in `deployments/mainnet.json` checked on-chain by a second person.
 - [ ] The multisigs: a 2-of-3 signature tried on a harmless call before money goes in.
 - [ ] Alerts reach the Telegram chat; healthchecks fire when a machine is stopped.

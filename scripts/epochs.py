@@ -3,7 +3,8 @@
 Keeper (valuation manager): `epochs` reads the pending requests and writes the exit plan, `unwind` brings USDC back to
 the vault, `claims` delivers settled requests to their controllers, `propose` proposes a valuation.
 Watchdog (settler): `settle` recomputes the valuation on its own and settles it, oldest redemptions first, or refuses
-and alerts. Each machine keeps its own state and reads the chain itself.
+and alerts. When the settler is a multisig account it prepares the transaction for the signers instead (settle_ms.py).
+Each machine keeps its own state and reads the chain itself.
 
 Who asked, in which epoch and when comes from the vault itself (`deposit_request_at`, `redeem_request_at`), amounts from
 its `*_request(controller)` views: a redemption can wait for weeks, longer than any RPC keeps events. A redemption paid
@@ -12,10 +13,12 @@ events, and remembers every controller in its state until nothing is left to cla
 """
 import base64
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import activity
+import settle_ms
 
 ONE = 10_000_000
 BPS = 10_000
@@ -30,11 +33,17 @@ RECHECK_SECS = 15  # a mismatch is read again after this: a keeper transfer betw
 MAX_REPLACED = 3  # a proposal replaced more often than this without a settlement is reported
 # The watchdog does not settle in a round that raised one of these (nor any recon.* or freeze.*)
 WATCH_HOLD = {"nav.read", "nav.jump", "nav.above", "nav.below", "feed.halted", "feed.empty", "confirm.mismatch"}
+SIGN_MARGIN = 3600  # a prepared settlement with less than this left is prepared again
 
 
 def cost(shares, total, supply):
     """USDC that `shares` are worth at a valuation, rounded up (OpenZeppelin's virtual offset)."""
     return -(-shares * (total + 1) // (supply + 1)) if shares else 0
+
+
+def settle_ms_file(digest):
+    """The file's name, which is also what tells two requests for signatures apart (alert.py)."""
+    return f"settle-{digest[:8]}.xdr"
 
 
 def last_line(e):
@@ -66,6 +75,9 @@ def choose_picks(frozen, budget, total, supply, most=MAX_PICKS):
 
 class Epochs:
     """Mixed into keeper.Keeper, which gives view/call/alert/log/save, the state `s` and the round's `nav`."""
+
+    exits_every = 86_400  # --exits-every
+    settler_account = sign_dir = None  # watchdog, multisig settler: its address, where its transactions are written
 
     # ------------------------------------------------------------ reads
 
@@ -198,6 +210,16 @@ class Epochs:
         if oldest is not None and time.time() - max(oldest, last.get("at") or 0) > self.propose_every:
             return f"requests older than {self.propose_every / 3600:.0f} h"
         return None
+
+    def exits_due(self, req, liquid):
+        """With a long --propose-every (a weekly settlement), redemptions whose USDC is all here do not wait for the
+        next NAV: a settlement --exits-every after the last one pays them."""
+        oldest = self.oldest(req, "redeem")
+        if oldest is None or self.owed is None or self.owed > liquid:
+            return None
+        if time.time() - max(oldest, (self.s.get("settled") or {}).get("at") or 0) <= self.exits_every:
+            return None
+        return "redemptions waiting, their USDC is here"
 
     def track_proposal(self):
         """Compares the proposal in the state with the chain, which decides: pending, settled, or never landed.
@@ -343,12 +365,12 @@ class Epochs:
         if self.req is None or not self.nav:
             self.log("INFO", "valuation: NAV or requests unknown this round: nothing proposed")
             return
-        why = self.due(self.req, self.supply())
+        v = self.valuation(self.nav["price"])
+        why = self.due(self.req, self.supply()) or self.exits_due(self.req, v["liquid"])
         if not why:
             self.s["held"] = 0
             self.log("INFO", "valuation: nothing to propose (no new fund NAV, no request old enough)")
             return
-        v = self.valuation(self.nav["price"])
         if why != "new fund NAV" and not self.req["pending"]["deposit"] and v["liquid"] < MIN_PICK:
             self.s["held"] = 0  # redeem.waiting reports this one
             self.log("INFO", f"valuation: {why}, but no USDC to pay redemptions yet: nothing to settle")
@@ -480,15 +502,18 @@ class Epochs:
         and the chain; else alerts and leaves it."""
         prop = self.track_proposal()
         if prop is None:
+            self.s["to_sign"] = None
             self.expire()
             return
         what = f"settle: {prop / ONE:,.2f} USDC proposed"
-        if not self.settler:
+        if not self.settler and not self.settler_account:
             self.alert("settle.failed", f"{what}: no settler key on this machine (SETTLER_KEY): not settled")
             return
         hold = self.watch_hold()
         if hold:
             self.alert("settle.failed", f"{what}: not verified ({hold}): not settled")
+            if any(c.startswith(("recon.", "freeze.")) or c in ("nav.above", "confirm.mismatch") for c in self.codes):
+                self.do_not_sign(hold)
             return
         try:
             v = self.valuation(self.nav["price"])
@@ -502,10 +527,18 @@ class Epochs:
                 gap = (prop - v["total"]) * BPS / v["total"] if v["total"] else float("inf")
                 self.alert("valuation.mismatch", f"{what}, {v['total'] / ONE:,.2f} computed here ({gap:+.1f} bps, tolerance "
                                                  f"{self.tolerance_bps}): not settled")
+                self.do_not_sign(f"{v['total'] / ONE:,.2f} USDC computed here, {prop / ONE:,.2f} in the file")
+                return
+            if self.settler_account and self.still_to_sign(prop):
+                self.ask_signatures(v["total"])
                 return
             mode, picks = self.settlement(prop, v["liquid"])
             if self.dry:
                 self.log("INFO", f"{what}: DRY-RUN would settle ({mode}, {len(picks)} redemptions)")
+                return
+            if self.settler_account:
+                self.prepare(prop, mode, picks)
+                self.ask_signatures(v["total"])
                 return
             self.call(self.settler, self.c["vault"], "settle", "--total_assets", prop, "--mode", json.dumps(mode),
                       "--redeem_picks", json.dumps([[who, str(n)] for who, n in picks]), once=True)
@@ -516,6 +549,37 @@ class Epochs:
                 self.alert("settle.failed", f"{what}: {last_line(e)}")
             return
         self.log("INFO", f"{what}: settled ({mode}, {len(picks)} redemptions), {v['total'] / ONE:,.2f} computed here")
+
+    # a settler that is a multisig account: this machine verifies and prepares, people sign (settle_ms.py)
+
+    def still_to_sign(self, prop):
+        """The transaction already sent to the signers can still settle this proposal. It is kept as it is: another one
+        would make the signatures already given useless."""
+        t = self.s.get("to_sign")
+        return bool(t and t["total"] == prop and t["expires"] - time.time() > SIGN_MARGIN
+                    and settle_ms.sequence(self.settler_account, self.net) + 1 == t["seq"])
+
+    def prepare(self, prop, mode, picks):
+        t = settle_ms.build(self.net, self.settler_account, self.c["vault"], prop, mode, picks, time.time())
+        self.s["to_sign"] = {**t, "total": prop, "mode": mode, "picks": len(picks),
+                             "shares": sum(n for _, n in picks)}
+        if self.sign_dir:
+            path = os.path.join(self.sign_dir, settle_ms_file(t["hash"]))
+            with open(path + ".tmp", "w") as f:
+                f.write(t["xdr"] + "\n")
+            os.replace(path + ".tmp", path)
+
+    def ask_signatures(self, mine):
+        t = self.s["to_sign"]
+        self.alert("settle.sign", f"{settle_ms_file(t['hash'])}: {t['total'] / ONE:,.2f} USDC proposed, {mine / ONE:,.2f} "
+                                  f"computed here; {t['mode']}, {t['picks']} redemptions of {t['shares'] / ONE:,.2f} "
+                                  f"agUSD; to send before {time.strftime('%d/%m %H:%M', time.gmtime(t['expires']))} UTC; "
+                                  f"hash {t['hash']}")
+
+    def do_not_sign(self, why):
+        t = self.s.get("to_sign")
+        if t:
+            self.alert("settle.dont_sign", f"{settle_ms_file(t['hash'])}: {why}; hash {t['hash']}")
 
     def overtaken(self, prop):
         """The keeper replaced the proposal while it was being settled (`settle` then refuses the old number)."""

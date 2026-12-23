@@ -38,8 +38,8 @@ library MainnetAddresses {
         });
     }
 
-    /// Launch policy: same loss bounds as testnet (10 bps a swap, CCTP fee up to 3 bps), 50,000 a day of
-    /// swaps, burns and orders, no approval above 50,000. Raised by the owners as the vault grows.
+    /// Launch policy: same loss bounds as testnet (10 bps a swap, CCTP fee up to 3 bps), 500,000 a day of
+    /// swaps, burns and orders, no approval above 500,000. Raised by the owners as the vault grows.
     function policy(bytes32 roleKey, address bot) internal view returns (TreasuryPolicy.Policy memory p) {
         string memory j = vm.readFile(DEPLOYMENT);
         require(vm.parseJsonUint(j, ".partner.evmChainId") == 1, "deployments/mainnet.json: evmChainId");
@@ -50,8 +50,13 @@ library MainnetAddresses {
         p.bot = bot;
         p.usdc = USDC;
         p.ausd = AUSD;
-        p.fundShares = vm.parseJsonAddress(j, ".partner.masterVault");
-        p.matchingEngine = vm.parseJsonAddress(j, ".partner.matchingEngine");
+        // the partner is not in production yet: the treasury is deployed with a bot that is allowed nothing, and the
+        // owners apply the policy (UpdatePolicy) once its addresses are known
+        bool pending = !vm.keyExistsJson(j, ".partner.masterVault");
+        if (!pending) {
+            p.fundShares = vm.parseJsonAddress(j, ".partner.masterVault");
+            p.matchingEngine = vm.parseJsonAddress(j, ".partner.matchingEngine");
+        }
         p.swapRouter = SWAP_ROUTER;
         p.swapFee = SWAP_FEE;
         p.tokenMessenger = TOKEN_MESSENGER;
@@ -60,7 +65,8 @@ library MainnetAddresses {
         // recipient): burns stay closed (adapter 0) until the owners run SetBurnTarget
         p.adapter =
             vm.keyExistsJson(j, ".treasury.adapter32") ? vm.parseJsonBytes32(j, ".treasury.adapter32") : bytes32(0);
-        require(p.fundShares.code.length > 0 && p.matchingEngine.code.length > 0, "partner contracts not deployed");
+        require(pending || p.fundShares.code.length > 0, "partner fund not deployed");
+        require(pending || p.matchingEngine.code.length > 0, "partner contracts not deployed");
         p.swapMaxLossBps = 10;
         p.burnMaxFeeBps = 3;
         p.swapPerDay = 500_000e6;

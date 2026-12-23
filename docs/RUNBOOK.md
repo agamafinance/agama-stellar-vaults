@@ -426,6 +426,26 @@ Specified in [ASYNC_VAULT.md](ASYNC_VAULT.md); the code is `scripts/epochs.py`. 
 - **Fresh valuation.** With a lifespan above 0, the vault refuses a proposal until the settled valuation expires. The
   watchdog calls `expire_total_assets` when a new valuation is due; without `SETTLER_KEY`, `valuation.held` says so.
 
+### Settlements signed by people (mainnet)
+
+The mainnet settler is a 2-of-3 multisig account (`settlerSigners`, `settlerThreshold` in the deployment file), separate
+from the owner multisig. With `settlerThreshold` set, the watchdog holds no settler key: it verifies a proposal as
+above, then prepares the `settle` transaction and sends it as a file on Telegram (`settle.sign`).
+
+1. First signer, on their own computer with this repository and stellar-cli:
+   `python3 scripts/settle_ms.py sign settle-XXXXXXXX.xdr --deployment deployments/mainnet.json --ledger`.
+   It shows the value, the price of one agUSD, the redemptions paid and the hash to compare with the device, and writes
+   `settle-XXXXXXXX.signed.xdr`.
+2. Second signer: the same on the signed file, with `--send`.
+
+- The tool refuses (`DO NOT SIGN`) anything else than one `settle` of the number proposed on chain now, on our vault.
+- A file is valid 24 h and stays the same until then, so signatures are not lost. A new NAV or a sent transaction makes
+  a new file. `settle.dont_sign`: do not sign, wait for the next file.
+- Rhythm: one settlement a week, when the fund's NAV comes out. Sign within hours: until then its requests are frozen
+  and nothing is invested. In between, redemptions whose USDC is all in the vault get a settlement of their own, at most
+  one a day (`EXITS_EVERY`).
+- One signer lost: the owner multisig names another settler (`set_settler`), or the two others replace the key.
+
 ### Ethereum side: the partner orders
 
 - Post every BID and ASK with its funds deposited (`deposit = true`): the partner may revoke KYC for an order that is
