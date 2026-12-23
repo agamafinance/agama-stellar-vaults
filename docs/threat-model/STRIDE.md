@@ -5,7 +5,7 @@ Scope: the Soroban contracts in `agamafinance/agama-stellar-vaults` (vault, allo
 keeper (`scripts/keeper.py`); the app's CCTP bridge (user USDC into Stellar) is covered where it meets Circle's
 contracts. Version: the asynchronous vault (`docs/ASYNC_VAULT.md`, twentieth pass of `docs/SECURITY.md`), 2026-12-22, on
 top of the eighth-pass model of the other contracts. Network: Stellar testnet (the previous vault is live, this one is not
-deployed), mainnet not yet deployed. Code pointers are file and function names. Status markers: ✅
+deployed), on mainnet since 2026-12-23, closed to outside deposits (docs/MAINNET.md). Code pointers are file and function names. Status markers: ✅
 implemented (with code pointer) · ❌ open · ☑️ accepted risk.
 
 ## 1. What are we working on?

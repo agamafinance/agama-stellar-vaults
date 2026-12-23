@@ -584,7 +584,7 @@ Scope: PR #51 (`burn`, `burn_from`) and the testnet redeploy on it (PR #52).
 ## Nineteenth pass (three-way audit, 2026-12-21)
 
 Scope: contracts, keeper and treasury reviewed in parallel; off-chain fixes in PRs #70-#72, contract fixes below.
-Contracts not deployed yet: testnet redeploy and the mainnet deploy carry them.
+Deployed since on testnet, and on mainnet on 2026-12-23.
 
 - **Queue paid on an unverified NAV** (medium): `process_redeems` was permissionless, so the keeper's hold
   (`settle_hold`: no payment in a round whose NAV read or Safe reconciliation failed) was advisory; anyone could pay
@@ -625,7 +625,7 @@ Contracts not deployed yet: testnet redeploy and the mainnet deploy carry them.
 ## Twentieth pass (asynchronous vault, 2026-12-22)
 
 The redeem queue and the deposits at the oracle price are replaced by requests settled at a proposed valuation
-([ASYNC_VAULT.md](ASYNC_VAULT.md)). Contracts not deployed yet. This is a rewrite of the vault, reviewed by its author and
+([ASYNC_VAULT.md](ASYNC_VAULT.md)). Deployed since on testnet, and on mainnet on 2026-12-23. This is a rewrite of the vault, reviewed by its author and
 its tests only: it needs an independent review.
 
 - **What it closes.** The held surplus, the quote at request time, the cancel delay, the entry and exit valuations read by
