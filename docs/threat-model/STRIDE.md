@@ -149,7 +149,7 @@ Also noted (info): `set_bridge(None)` restores operator custody of dispatches (T
   operator's account (Elevation.3) was the largest custody gap and is now closed on the bridged path.
 - **Are the treatments adequate?** On-chain: yes for user-facing threats; 260 unit, property and integration
   tests pass (`cargo test --locked`), the testnet battery (separate owner, curator, operator, reporter, keeper and settler
-  accounts, 12 users) passes on the current contracts (`deployments/testnet-battery.log`), and
+  accounts, 12 users) passes 199/199 on the current contracts (`deployments/testnet-battery.log`), and
   every hit of the Scout run made before the asynchronous vault is triaged (`scout-triage.md`: one real low finding, the uncapped feed list, fixed with
   `MAX_FEEDS`). Residual trust is concentrated in keys (owner, operator, reporter) and in the Ethereum leg;
   mainnet runs closed to outside deposits (docs/MAINNET.md). Still open before they are taken: hardware signers held by

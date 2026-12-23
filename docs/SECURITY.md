@@ -666,3 +666,23 @@ Known and accepted:
 - **Pause stops claims.** A leaked guardian key can delay claims until the owner unpauses.
 - **Archival.** A request or claim untouched for 60 days is archived, and restored automatically by the transaction that
   uses it, at a fee.
+
+## Twenty-first pass (mainnet closed launch, 2026-12-23)
+
+Scope: the launch, settlement-signing and monitoring tooling, the treasury without the partner, and every document, read by
+reviewers who had not written them. No contract changed: the Wasm on mainnet is a build of `main`.
+
+- **Signatures expired with the next price** (high, before opening): a prepared `settle` declared only the oracle entry of
+  the moment, so a price push (every 2 h) made it fail once signed. The next 16 entries are declared too. Checked on
+  testnet with the 2-of-3 settler: after four pushes the old transaction is refused and the new one settles.
+- **A blind monitor could announce "resolved"** (medium): a round that could not read everything no longer closes an alert
+  nor pings the outside check; Stellar and Ethereum are judged apart; a second change has its own alert.
+- **Settings nobody watched** (medium): the monitor compares 46 settings, the code of each contract, both multisigs and the
+  Safe (owners, modules, guard, nonce) with `deployments/mainnet.json`.
+- **Deposits settled at last week's NAV** (medium, before opening): an exit paid between two NAVs settles alone.
+- **Exits could not be settled by hand** (medium): `settle_ms.py build --mode Redeem --exits`.
+- **Treasury policy without a fund** (low): `UpdatePolicy` refuses to run before the partner's addresses are known.
+- **Battery** rewritten for the current oracle guards and run on a fresh deployment: 199 checks, 0 failed. A refused call is
+  now tried from a keystore holding only the caller's key, since stellar-cli signs for any address whose key it finds.
+
+Open: the private-credit adapter's cap is 100% on mainnet while nothing is invested ([MAINNET.md](MAINNET.md)).
