@@ -5,6 +5,10 @@
   "usdcIssuer": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
   "bond": "CAL6ER2TI6CTRAY6BFXWNWA7WTYXUXTQCHUBCIBU5O6KM3HJFG6Z6VXV",
   "bondSymbol": "CETES",
+  "ownerSigners": ["TODO hardware wallet 1", "TODO hardware wallet 2", "TODO hardware wallet 3"],
+  "ownerThreshold": 2,
+  "settlerSigners": ["TODO hardware wallet 1", "TODO hardware wallet 2", "TODO hardware wallet 3"],
+  "settlerThreshold": 2,
   "partnerBridge": {
     "cctpTokenMessenger": "CAE2G5Z77UP7GYPYGFOWFGW7C7J6I4YP2AFGSADRKQY62SYUFLPNFTXL",
     "messageTransmitter": "CACMENFFJPJMSDAJQLX4R7K3SFZIW2LJSE3R2UMLGSWHFHS353FVXAZV",

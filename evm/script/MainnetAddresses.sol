@@ -38,8 +38,8 @@ library MainnetAddresses {
         });
     }
 
-    /// Launch policy: same loss bounds as testnet (10 bps a swap, CCTP fee up to 3 bps), 50,000 a day of
-    /// swaps, burns and orders, no approval above 50,000. Raised by the owners as the vault grows.
+    /// Launch policy: same loss bounds as testnet (10 bps a swap, CCTP fee up to 3 bps), 500,000 a day of
+    /// swaps, burns and orders, no approval above 500,000. Raised by the owners as the vault grows.
     function policy(bytes32 roleKey, address bot) internal view returns (TreasuryPolicy.Policy memory p) {
         string memory j = vm.readFile(DEPLOYMENT);
         require(vm.parseJsonUint(j, ".partner.evmChainId") == 1, "deployments/mainnet.json: evmChainId");
