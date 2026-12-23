@@ -1,9 +1,20 @@
-# Keeper on Fly.io (testnet)
+# Machines on Fly.io
+
+| App | Network | Role |
+| --- | --- | --- |
+| `agama-keeper-testnet` | testnet | keeper, below |
+| `agama-guardian-testnet` | testnet | guardian watchdog and settler, below |
+| `agama-monitor-mainnet` | **mainnet** | monitoring of the closed launch: [`monitor.sh`](monitor.sh), [`monitor.mainnet.toml`](monitor.mainnet.toml), `scripts/monitor.py`. It reads owners, roles, Wasm, deposit cap, balances, multisigs and the Safe every 15 minutes and alerts. It holds no key and sends no transaction |
+
+`fly.mainnet.toml` and `watch.mainnet.toml` are the mainnet keeper and watchdog. They are not deployed: they start with the
+partner ([docs/MAINNET.md](../../docs/MAINNET.md)).
+
+## Keeper (testnet)
 
 One machine (`agama-keeper-testnet`, Frankfurt, shared-cpu-1x, 512 MB) runs [`run.sh`](run.sh) in a loop, every
 `INTERVAL` seconds (900):
 
-1. `keeper.py --once`: Safe/adapter reconciliation (the guardian freezes on a lasting gap), fund share price relay,
+1. `keeper.py --once`: Safe/adapter reconciliation (alerts on a gap; the watchdog freezes on a lasting one), fund share price relay,
    epochs (USDC back for redemptions, claims, valuation proposal), sweep to the partner, health checks, daily TTL
    extension;
 2. `cctp_relay.py`: completes the adapter's CCTP burns on Ethereum (minted to the treasury Safe);
@@ -25,8 +36,8 @@ Round state (`keeper-state.json`, `relay-state.json`, `cycle-state.json`) lives 
 
 | Variable (`fly.toml`, `fly.mainnet.toml`) | Default | What |
 | --- | --- | --- |
-| `PROPOSE_EVERY` | 86400 | propose a valuation when a request has waited this long (s); same value on the watchdog |
-| `SETTLE_DELAY` | 3600 | alert when a proposal is not settled after this (s) |
+| `PROPOSE_EVERY` | 86400 (testnet 1800, mainnet 691200) | propose a valuation when a request has waited this long (s); same value on the watchdog |
+| `SETTLE_DELAY` | 3600 (mainnet 43200) | alert when a proposal is not settled after this (s) |
 | `REPROPOSE_EVERY`, `TOLERANCE_BPS` | 900, 10 | a pending proposal further than this (bps) from the value computed now is replaced, at most this often (s); same tolerance on the watchdog |
 | `REDEEM_WAIT_DAYS` | 3 (mainnet 8) | alert when a redemption has waited for USDC for this many days |
 | `SWEEP_MIN`, `SWEEP_EVERY` | 1000, 3600 | USDC invested at once, and time between two decisions (s) |
@@ -95,8 +106,7 @@ fly machine restart <id> -a agama-keeper-testnet     # a round now instead of wa
 
 The GitHub `keeper` workflow is the manual fallback (no schedule). Its signers are secrets of the protected `keeper`
 environment (none at repository level): a run waits for a maintainer's approval, only from `main`, and refuses to
-send unless the Fly keeper is confirmed stopped (they share nonces, not state). Mainnet keeps the curator, operator
-and partner keys off this machine.
+send unless the Fly keeper is confirmed stopped (they share nonces, not state).
 
 **Validated 2026-12-18**, Fly alone: 150 USDC deposited, swept, burned to the Safe, subscribed (150.688860 units);
 150 agUSD queued, 150.280035 units redeemed through Roles, burned back, received, queue paid, 149.9753399 USDC

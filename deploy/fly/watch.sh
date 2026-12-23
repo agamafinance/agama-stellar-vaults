@@ -9,7 +9,7 @@
 #     the guardian halt the feed and pause the engine and the vault;
 #   - NAV check: the Stellar price against the fund's NAV read on Ethereum (WATCH_RPCS: the watchdog's own
 #     providers); above the NAV for 45 min, or 50 bps either way, freezes at once;
-#   - keeper liveness: the keeper re-pushes the fund share price every hour, so a price older than 3 h means the
+#   - keeper liveness: the keeper pushes the fund share price again every 2 h, so a price older than 3 h means the
 #     keeper is down, whatever the reason;
 #   - settlement (docs/ASYNC_VAULT.md): a proposed valuation is recomputed from the partner's NAV (WATCH_RPCS) and the
 #     chain; within TOLERANCE_BPS it is settled, oldest redemptions first, else it is left and an alert is sent.
@@ -24,6 +24,9 @@ DATA=${DATA:-/tmp/watch}
 DEP=${DEP:-deployments/testnet-app.json}
 NET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["network"])' "$DEP")
 ID="$HOME/.config/stellar/identity"
+# mainnet: stellar-cli ships no RPC for it; a paid one in STELLAR_MAINNET_RPC (secret)
+[ "$NET" = mainnet ] && stellar network add mainnet --rpc-url "${STELLAR_MAINNET_RPC:-https://mainnet.sorobanrpc.com}" \
+  --network-passphrase "Public Global Stellar Network ; September 2015" >/dev/null 2>&1
 mkdir -p "$ID" "$DATA" && chmod 700 "$ID"
 export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama $NET · watchdog}"
 
