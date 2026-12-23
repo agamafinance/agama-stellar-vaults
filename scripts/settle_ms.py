@@ -16,9 +16,10 @@ The watchdog verifies a proposed valuation, builds the `settle` transaction and 
 `sign` refuses a file that is anything else than one `settle`, on the deployment's vault, from its settler account, for
 the number proposed on chain right now. The file is not trusted: a stolen watchdog cannot have another call signed.
 
-Without the watchdog (the first deposit of a new vault), `build` prepares the pending proposal, deposits only:
+Without the watchdog, `build` prepares the pending proposal: its deposits, or the exits that wait:
 
     python3 scripts/settle_ms.py build seed.xdr --deployment deployments/mainnet.json
+    python3 scripts/settle_ms.py build exit.xdr --deployment deployments/mainnet.json --mode Redeem --exits
 """
 import argparse
 import json
@@ -30,6 +31,8 @@ import time
 ONE = 10_000_000
 BPS = 10_000
 VALID_SECS = 24 * 3600  # a prepared transaction cannot be sent after this; the watchdog then prepares another
+PRICE_SLOTS = 32  # the oracle keeps its last prices in a ring of 32 entries
+NEXT_PRICES = 16  # price pushes a prepared settlement survives: one every 2 h at most, plus the fund's NAV
 INCLUSION_FEE = 1_000_000  # stroops, a maximum: signed hours before it is sent, whatever the fees are then
 
 
@@ -59,10 +62,36 @@ def build(net, account, vault, total, mode, picks, now=None):
               "--inclusion-fee", INCLUSION_FEE, "--id", vault, "--", "settle", "--total_assets", total,
               "--mode", json.dumps(mode), "--redeem_picks", json.dumps([[who, str(n)] for who, n in picks])])
     env = decode(sh(["stellar", "tx", "simulate", "--network", net, "--source", account], stdin=xdr))
+    outlive_prices(env["tx"]["tx"])
     expires = int(now or time.time()) + VALID_SECS
     env["tx"]["tx"]["cond"] = {"time": {"min_time": "0", "max_time": str(expires)}}
     xdr = sh(["stellar", "tx", "encode"], stdin=json.dumps(env))
     return {"xdr": xdr, "hash": tx_hash(xdr, net), "seq": int(env["tx"]["tx"]["seq_num"]), "expires": expires}
+
+
+def outlive_prices(tx):
+    """A Soroban transaction may only read the entries it declares, and `settle` reads the oracle's latest price, which
+    sits in another entry after every push. Declares the entries of the next pushes too: signatures gathered over hours
+    stay good. The settlement still checks the price it finds."""
+    soroban = tx["ext"]["v1"] if isinstance(tx.get("ext"), dict) else None
+    if not soroban:
+        return
+    keys = soroban["resources"]["footprint"]["read_only"]
+    for k in list(keys):
+        vec = (k.get("contract_data", {}).get("key") or {}) if isinstance(k, dict) else {}
+        vec = vec.get("vec") if isinstance(vec, dict) else None
+        if not vec or vec[0] != {"symbol": "Record"} or len(vec) != 3 or "u32" not in vec[2]:
+            continue
+        for i in range(1, NEXT_PRICES + 1):
+            nxt = json.loads(json.dumps(k))
+            nxt["contract_data"]["key"]["vec"][2]["u32"] = (vec[2]["u32"] + i) % PRICE_SLOTS
+            if nxt not in keys:
+                keys.append(nxt)
+    # what it costs moves a little with the entries read: a margin, refunded for what is not used
+    margin = int(soroban["resource_fee"]) // 4
+    soroban["resources"]["instructions"] = int(soroban["resources"]["instructions"]) * 11 // 10
+    soroban["resource_fee"] = str(int(soroban["resource_fee"]) + margin)
+    tx["fee"] = int(tx["fee"]) + margin
 
 
 def inspect(env, vault, account):
@@ -111,13 +140,40 @@ def verify(xdr, d):
     if int(proposed) != t["total"]:
         raise ValueError(f"it settles {t['total'] / ONE:,.7f} USDC but {int(proposed) / ONE:,.7f} is proposed: it was "
                          "replaced, wait for the new file")
-    if t["expires"] and t["expires"] <= time.time():
-        raise ValueError("it has expired: wait for the new file")
+    if t["expires"] <= time.time():
+        raise ValueError("it has expired, or never does: wait for the new file")
+    if t["expires"] > time.time() + VALID_SECS + 600:
+        raise ValueError("it stays valid for more than a day: only the watchdog's own file is signed")
     if t["seq"] != sequence(account, net) + 1:
         raise ValueError("the settler account sent another transaction since: wait for the new file")
     t["live"] = int(view(net, account, vault, "live_valuation"))
     t["supply"] = int(view(net, account, vault, "total_supply"))
     return t
+
+
+def _order(pick):
+    import epochs
+    return epochs.address_key(pick[0])
+
+
+def waiting(d):
+    """The redemptions frozen by the pending proposal that the vault's free USDC can pay, oldest first."""
+    import epochs
+    net, account, vault = d["network"], d["settler"], d["contracts"]["vault"]
+
+    def ask(fn, *a):
+        out = sh(["stellar", "contract", "invoke", "--network", net, "--source", account, "--send", "no", "--id", vault,
+                  "--", fn, *a])
+        return json.loads(out) if out else None
+    first, end = ask("redeem_request_bounds")
+    open_epoch = int(ask("epoch_ids")[1])
+    queue = []
+    for i in range(first, end):
+        r = ask("redeem_request_at", "--seq", str(i))
+        if r and int(r["epoch"]) < open_epoch:
+            queue.append((r["controller"], int(ask("pending_redeem_request", "--controller", r["controller"])), i))
+    return epochs.choose_picks(queue, int(ask("liquid_assets")), int(ask("proposed_valuation")), int(ask("total_supply")),
+                               epochs.MAX_PICKS)
 
 
 def describe(t, d, digest):
@@ -131,7 +187,7 @@ def describe(t, d, digest):
              f"  signatures          {t['signatures']} of {d.get('settlerThreshold', '?')}",
              f"  at most             {t['fee'] / ONE:.4f} XLM of fees",
              f"  hash                {digest}",
-             "Compare the hash with the one on the hardware wallet."]
+             "Compare the hash with the one your wallet shows."]
     return "\n".join(lines)
 
 
@@ -144,6 +200,10 @@ def main():
     ap.add_argument("cmd", choices=["build", "show", "sign"])
     ap.add_argument("file")
     ap.add_argument("--deployment", required=True)
+    ap.add_argument("--mode", choices=["Deposit", "Redeem"], default="Deposit", help="build: what to settle")
+    ap.add_argument("--exits", action="store_true", help="build: pay every redemption waiting, oldest first, that the free "
+                                                         "USDC covers")
+    ap.add_argument("--pay", action="append", default=[], metavar="ACCOUNT=UNITS", help="build: pay this redemption")
     ap.add_argument("--ledger", action="store_true", help="sign with a Ledger")
     ap.add_argument("--lab", action="store_true", help="sign in lab.stellar.org (other wallets)")
     ap.add_argument("--key", help="sign with a stellar-cli identity (testnet)")
@@ -154,7 +214,12 @@ def main():
         total = view(d["network"], d["settler"], d["contracts"]["vault"], "proposed_valuation")
         if total is None:
             raise SystemExit("no valuation is proposed")
-        t = build(d["network"], d["settler"], d["contracts"]["vault"], int(total), "Deposit", [])
+        picks = [(who, int(n)) for who, n in (p.split("=") for p in a.pay)]
+        if a.exits:
+            picks = waiting(d)
+        if picks and a.mode != "Redeem":
+            raise SystemExit("redemptions are paid with --mode Redeem")
+        t = build(d["network"], d["settler"], d["contracts"]["vault"], int(total), a.mode, sorted(picks, key=_order))
         with open(a.file, "w") as f:
             f.write(t["xdr"] + "\n")
     xdr = open(a.file).read().strip()

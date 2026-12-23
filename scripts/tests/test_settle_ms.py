@@ -120,6 +120,30 @@ class Weekly(Base):
         self.keeper.round()
         self.assertIsNotNone(c.proposal)
 
+    def test_a_deposit_does_not_enter_with_an_exit_at_the_old_nav(self):
+        c = self.weekly(liquid=100 * ONE)
+        self.dog.over = {"propose_every": 8 * DAY, "exits_every": DAY}
+        c.request("redeem", BOB, 60 * ONE)
+        c.now += DAY + 1
+        c.request("deposit", ALICE, 50 * ONE)
+        self.keeper.round()
+        self.dog.round()
+        self.assertEqual(c.sent[-1][2]["mode"], '"Redeem"')
+        self.assertEqual(c.claimable["deposit"], {})
+        c.now += 3600
+        c.nav_ts = c.now - 60
+        self.keeper.round()
+        self.dog.round()
+        self.assertIn(ALICE, c.claimable["deposit"])
+
+    def test_a_deposit_does_not_pay_an_exit_between_two_navs(self):
+        c = self.weekly(liquid=20 * ONE, units=1000 * 10 ** 6)
+        c.request("redeem", BOB, 60 * ONE)
+        c.request("deposit", ALICE, 500 * ONE)
+        c.now += 2 * DAY
+        self.keeper.round()
+        self.assertIsNone(c.proposal)
+
     def test_an_exit_whose_money_is_not_here_waits(self):
         c = self.weekly(liquid=20 * ONE, units=1000 * 10 ** 6)
         c.request("redeem", BOB, 60 * ONE)
@@ -176,17 +200,37 @@ class Inspect(unittest.TestCase):
         d = {"network": "testnet", "settler": SETTLER, "contracts": {"vault": VAULT}}
         chain = {"settler": SETTLER, "proposed_valuation": "1000", "live_valuation": "1000", "total_supply": "900"}
 
-        def run(seq=7, now=1_900_000_000, **over):
+        def run(seq=7, now=1_999_990_000, **over):
             with mock.patch.object(settle_ms, "decode", return_value=envelope()), \
                     mock.patch.object(settle_ms, "view", side_effect=lambda n, a, v, fn: {**chain, **over}[fn]), \
                     mock.patch.object(settle_ms, "sequence", return_value=seq), \
                     mock.patch.object(settle_ms.time, "time", return_value=now):
                 return settle_ms.verify("x", d)
         self.assertEqual(run()["live"], 1000)
-        for kw in ({"seq": 8}, {"now": 2_000_000_001}, {"settler": "GOTHER"}, {"proposed_valuation": None},
+        for kw in ({"seq": 8}, {"now": 2_000_000_001}, {"now": 1_999_000_000}, {"settler": "GOTHER"}, {"proposed_valuation": None},
                    {"proposed_valuation": "1001"}):
             with self.assertRaises(ValueError, msg=kw):
                 run(**kw)
+
+
+class Footprint(unittest.TestCase):
+    def test_the_next_prices_are_declared(self):
+        def record(n, asset="FSHARE"):
+            return {"contract_data": {"contract": "O", "key": {"vec": [{"symbol": "Record"}, {"vec": [{"symbol": "Other"},
+                    {"symbol": asset}]}, {"u32": n}]}, "durability": "persistent"}}
+        other = {"contract_data": {"contract": "O", "key": "ledger_key_contract_instance", "durability": "persistent"}}
+        tx = {"fee": 1100, "ext": {"v1": {"resource_fee": "1000", "resources": {
+            "instructions": 100, "footprint": {"read_only": [other, record(30), {"contract_code": {"hash": "0"}}]}}}}}
+        settle_ms.outlive_prices(tx)
+        keys = tx["ext"]["v1"]["resources"]["footprint"]["read_only"]
+        slots = [k["contract_data"]["key"]["vec"][2]["u32"] for k in keys[1:] if "contract_data" in k]
+        self.assertEqual(slots, [30, 31, *range(0, 15)])
+        self.assertEqual((tx["fee"], tx["ext"]["v1"]["resource_fee"]), (1350, "1250"))
+
+    def test_a_transaction_without_soroban_data_is_left_alone(self):
+        tx = {"fee": 100, "ext": "v0"}
+        settle_ms.outlive_prices(tx)
+        self.assertEqual(tx, {"fee": 100, "ext": "v0"})
 
 
 class Telegram(test_alert.Base):
