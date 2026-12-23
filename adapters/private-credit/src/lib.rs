@@ -120,7 +120,7 @@ pub struct Config {
     pub feed: Asset,
     /// Decimals of the units (tkUSD: 6).
     pub unit_decimals: u32,
-    /// Oldest acceptable price, in seconds. Tenka publishes weekly and
+    /// Oldest acceptable price, in seconds. The partner publishes weekly and
     /// treats a NAV as stale after one missed week, so 14 days.
     pub max_age: u64,
     /// Tolerance between operator-reported fills and the oracle price.
@@ -135,7 +135,7 @@ pub struct Bridge {
     pub token_messenger: Address,
     /// CCTP domain of the destination chain (Ethereum: 0).
     pub domain: u32,
-    /// The account that receives the USDC there (the Agama Tenka account), left-padded to 32 bytes.
+    /// The account that receives the USDC there (the treasury Safe), left-padded to 32 bytes.
     pub mint_recipient: BytesN<32>,
     /// Most of each burn Circle may keep as a fast-transfer fee.
     pub max_fee_bps: u32,
