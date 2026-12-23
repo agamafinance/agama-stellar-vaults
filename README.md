@@ -52,6 +52,8 @@ flowchart LR
 | Etherfuse Stablebond adapter (0% cap) | `adapters/etherfuse` | `StrategyAdapter`, reads SEP-40 |
 | Shared interfaces | `crates/agama-interfaces` | SEP-40 types, adapter / engine / vault clients |
 
+- **On Stellar mainnet since 2026-12-23**, closed to outside deposits until the audit and the partner's production launch:
+  addresses and transactions in [`docs/MAINNET.md`](docs/MAINNET.md); app: https://app.agama.finance/stellar
 - How it works: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); the vault's interface: [`docs/ASYNC_VAULT.md`](docs/ASYNC_VAULT.md)
 - Trust model, invariants and open points for the audit: [`docs/SECURITY.md`](docs/SECURITY.md)
 - Owner multisig, guardian, adapter split, price bound and Safe reconciliation: [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md)
