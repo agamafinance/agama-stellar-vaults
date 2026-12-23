@@ -75,7 +75,9 @@ library TreasuryDeploy {
         IRoles r = IRoles(d.roles);
         r.setAvatar(d.safe);
         r.setTarget(d.safe);
-        TreasuryPolicy.apply_(r, p);
+        // no fund yet: the bot gets its role with no permission in it
+        if (p.fundShares == address(0)) TreasuryPolicy.assign(r, p);
+        else TreasuryPolicy.apply_(r, p);
         r.transferOwnership(d.safe);
     }
 

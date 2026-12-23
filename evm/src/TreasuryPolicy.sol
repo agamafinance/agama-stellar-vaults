@@ -96,12 +96,7 @@ library TreasuryPolicy {
     /// Applies the whole policy. The caller must be the Roles owner (the deployer, before it hands ownership to
     /// the Safe).
     function apply_(IRoles roles, Policy memory p) internal {
-        roles.enableModule(p.bot);
-        bytes32[] memory keys = new bytes32[](1);
-        keys[0] = p.roleKey;
-        bool[] memory member = new bool[](1);
-        member[0] = true;
-        roles.assignRoles(p.bot, keys, member);
+        assign(roles, p);
         bytes[] memory calls = scopeCalls(p, uint64(block.timestamp));
         for (uint256 i; i < calls.length; i++) {
             (bool ok, bytes memory ret) = address(roles).call(calls[i]);
@@ -111,6 +106,16 @@ library TreasuryPolicy {
                 }
             }
         }
+    }
+
+    /// The bot's role alone: until `scopeCalls` runs, it allows no call at all.
+    function assign(IRoles roles, Policy memory p) internal {
+        roles.enableModule(p.bot);
+        bytes32[] memory keys = new bytes32[](1);
+        keys[0] = p.roleKey;
+        bool[] memory member = new bool[](1);
+        member[0] = true;
+        roles.assignRoles(p.bot, keys, member);
     }
 
     /// Every Roles call that scopes the role and sets its allowances (full), in order. Idempotent: the Safe's
