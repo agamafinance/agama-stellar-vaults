@@ -73,7 +73,8 @@ Testnet: [`scripts/deploy-testnet.sh`](scripts/deploy-testnet.sh) deploys and wi
 runs the end-to-end battery against it ([last run](deployments/testnet-battery.log)).
 
 - Keeper (price relays, valuations, claims): `python3 scripts/keeper.py` (`--once` for a single round)
-- Testnet keeper in production on Fly.io: [`deploy/fly`](deploy/fly/README.md)
+- Testnet keeper and watchdog, and mainnet monitoring, on Fly.io: [`deploy/fly`](deploy/fly/README.md)
+- Public documentation: https://docs.agama.finance
 - The partner source review vs deployed contracts: [`docs/PARTNER_VERIFICATION.md`](docs/PARTNER_VERIFICATION.md)
 
 ## License

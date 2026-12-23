@@ -338,9 +338,9 @@ Each leg is simulated first: a reserve floor or a cap makes
 it skip, not fail. Costs: Stellar fees are a fraction of a cent per call; CCTP
 standard transfers charge no fee (`max_fee_bps` 0); each dispatch needs one
 mint transaction on Ethereum, so on mainnet `--sweep-min` is at least 1,000
-USDC (only the maximum wait lets less through) and the curator and operator keys are not CI secrets. Testnet runs on
-GitHub Actions with `AGV_CURATOR_TOML` and `AGV_OPERATOR_TOML`; delete them to
-stop the sweep.
+USDC (only the maximum wait lets less through) and the curator and operator keys are not CI secrets. The testnet keeper runs on
+Fly.io (`deploy/fly`); remove its `AGV_CURATOR_TOML` and `AGV_OPERATOR_TOML` secrets to stop the sweep. The GitHub
+workflow is a manual fallback, with no schedule.
 
 Then `scripts/cctp_relay.py` completes each burn on Ethereum: it finds the
 operator's burns through Horizon and Circle Iris and sends
