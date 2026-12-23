@@ -2,6 +2,10 @@
 
 Private credit yield vaults on Stellar, built on standards so they are simple to audit.
 
+> **Status.** Deployed on Stellar mainnet on 2026-12-23, closed to outside deposits. Not audited yet, and nothing is
+> invested: the vault holds the team's own USDC. [Addresses](docs/MAINNET.md) · [App](https://app.agama.finance/stellar) ·
+> [Documentation](https://docs.agama.finance)
+
 Users deposit USDC and receive **agUSD**, the vault share. agUSD is a **SEP-56** tokenized vault
 (the Stellar equivalent of ERC-4626) and a **SEP-41** token, built on the
 [OpenZeppelin Stellar Contracts](https://github.com/OpenZeppelin/stellar-contracts) library. It is the only
@@ -40,7 +44,7 @@ flowchart LR
     K -- "fund NAV (Ethereum RPC quorum) · bond price (Etherfuse sources)" --> O
     K -- "propose_valuation · claims · allocate · dispatch · partner orders" --> V
     G -- "checks NAV and Safe = adapter · can freeze" --> O
-    G -- "recomputes and settles the valuation" --> V
+    G -- "recomputes each valuation; settles it (mainnet: 2 of 3 signers do)" --> V
 ```
 
 | Contract | Path | Standards |
@@ -52,8 +56,7 @@ flowchart LR
 | Etherfuse Stablebond adapter (0% cap) | `adapters/etherfuse` | `StrategyAdapter`, reads SEP-40 |
 | Shared interfaces | `crates/agama-interfaces` | SEP-40 types, adapter / engine / vault clients |
 
-- **On Stellar mainnet since 2026-12-23**, closed to outside deposits until the audit and the partner's production launch:
-  addresses and transactions in [`docs/MAINNET.md`](docs/MAINNET.md); app: https://app.agama.finance/stellar
+- Mainnet, what is deployed and what is left to open it: [`docs/MAINNET.md`](docs/MAINNET.md)
 - How it works: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); the vault's interface: [`docs/ASYNC_VAULT.md`](docs/ASYNC_VAULT.md)
 - Trust model, invariants and open points for the audit: [`docs/SECURITY.md`](docs/SECURITY.md)
 - Owner multisig, guardian, adapter split, price bound and Safe reconciliation: [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md)
@@ -66,15 +69,27 @@ Requires Rust (see `rust-toolchain.toml`) and `stellar-cli` ≥ 25.2 (soroban-sd
 ```sh
 stellar contract build      # all contracts -> target/wasm32v1-none/release/*.wasm
 cargo test --workspace      # unit + integration tests
+python3 -m unittest discover -s scripts/tests                                  # keeper, watchdog, settlement tooling
+cd evm && SEPOLIA_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com forge test   # treasury; fork tests are skipped without it
+```
+
+## Check mainnet yourself
+
+Read only, no key needed:
+
+```sh
+stellar network add mainnet --rpc-url https://mainnet.sorobanrpc.com \
+  --network-passphrase "Public Global Stellar Network ; September 2015"      # once
+python3 scripts/monitor.py --deployment deployments/mainnet.json             # owners, roles, code, cap, balances, multisigs, Safe
+shasum -a 256 target/wasm32v1-none/release/agama_*.wasm                      # after the build: equal to "wasm" in deployments/mainnet.json
 ```
 
 Testnet: [`scripts/deploy-testnet.sh`](scripts/deploy-testnet.sh) deploys and wires everything (addresses in
 [`deployments/testnet.json`](deployments/testnet.json)); [`scripts/testnet_battery.py`](scripts/testnet_battery.py)
-runs the end-to-end battery against it ([last run](deployments/testnet-battery.log)).
+runs the end-to-end battery against it ([last run](deployments/testnet-battery.log), 2026-12-23, on the current contracts).
 
 - Keeper (price relays, valuations, claims): `python3 scripts/keeper.py` (`--once` for a single round)
 - Testnet keeper and watchdog, and mainnet monitoring, on Fly.io: [`deploy/fly`](deploy/fly/README.md)
-- Public documentation: https://docs.agama.finance
 - The partner source review vs deployed contracts: [`docs/PARTNER_VERIFICATION.md`](docs/PARTNER_VERIFICATION.md)
 
 ## License

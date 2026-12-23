@@ -10,8 +10,9 @@ comment les lire. Le code est dans [`scripts/alert.py`](../scripts/alert.py) et 
 | --- | --- | --- | --- |
 | Keeper | `agama-keeper-testnet` | publie le prix, propose les valorisations, remet les agUSD et les USDC réglés, envoie et rapatrie l'argent (toutes les 15 min) | `Agama testnet · keeper` |
 | Watchdog | `agama-guardian-testnet` | surveille et gèle si besoin (clé du guardian), vérifie et règle les valorisations (clé du settler) (toutes les 5 min) | `Agama testnet · watchdog` |
+| Surveillance mainnet | `agama-monitor-mainnet` | tant que le vault mainnet est fermé : vérifie propriétaires, rôles, code, plafond, USDC et multisigs, sans aucune clé (toutes les 15 min) | `Agama mainnet · surveillance` |
 
-Les deux machines regardent en partie les mêmes choses (concordance du Safe, prix). C'est voulu : si le keeper
+Sur testnet, le keeper et le watchdog regardent en partie les mêmes choses (concordance du Safe, prix). C'est voulu : si le keeper
 est compromis ou arrêté, le watchdog voit encore le problème et peut geler.
 
 ## Les trois niveaux
@@ -130,7 +131,7 @@ et rachats synchrones (fermés au lancement), les achats et ventes d'agUSD dans 
 ## Testnet : le plafond journalier du Safe
 
 Le Safe n'autorise le bot qu'à un montant par jour et par sens (Zodiac Roles : 500 000 USDC pour les achats,
-500 000 pour les sorties, sur Sepolia comme sur le mainnet). Si un sens atteint son plafond, ce sens du cycle
+500 000 pour les sorties, sur Sepolia ; sur le mainnet, le rôle du bot n'autorise encore rien). Si un sens atteint son plafond, ce sens du cycle
 partenaire attend que le plafond se recharge : c'est l'alerte 🟠 `partner.allowance`. Les achats n'empêchent jamais
 une sortie.
 

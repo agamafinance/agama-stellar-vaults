@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ethereum legs on the partner's dedicated testnet set, both ways: turns the USDC
+"""Ethereum legs of the private-credit adapter, both ways: turns the USDC
 the private-credit adapter has in transit into fund shares and books them, and
 sells shares back when the vault's pending redemptions need USDC.
 
@@ -14,7 +14,7 @@ only lets it approve the router/engine/CCTP, swap USDC <-> AUSD back to the Safe
 with a minimum output, post orders at NAV for the Safe, and burn USDC to the
 Agama adapter on Stellar (evm/src/TreasuryPolicy.sol).
 
-TESTNET ONLY. On the dedicated set Agama's Ethereum account (PARTNER_OPERATOR_KEY)
+On testnet, on the dedicated set Agama's Ethereum account (PARTNER_OPERATOR_KEY)
 holds the matching engine's OPERATOR and STRATEGIC roles and the oracle's
 OPERATOR role, so one run also plays the partner's side of the weekly cycle
 (fund NAV, window, matching). USDC <-> AUSD goes through a Uniswap V3 pool
@@ -38,8 +38,8 @@ vault's free USDC and the adapter's are counted):
 
 Each leg is a resumable state machine in the state file: a run that stops half
 way picks up at the step it reached instead of paying twice. On mainnet the
-window, the matching and the NAV belong to the partner: this script refuses to
-run there.
+window, the matching and the NAV belong to the partner: PARTNER_OPERATOR_KEY is
+refused there, and the cycle posts Agama's orders and waits for them to be filled.
 """
 import argparse, base64, hashlib, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
 from decimal import Decimal, ROUND_CEILING

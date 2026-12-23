@@ -1,7 +1,8 @@
 # Mainnet launch
 
-What is ready, what each party still has to give, and the order of operations. The testnet system runs the same
-code end to end (docs/GOVERNANCE.md, docs/NAV_PROTECTION.md); this file only lists what changes on mainnet.
+**The system is on Stellar mainnet since 2026-12-23, closed to outside deposits.** This file says what is deployed, what is
+still missing to open it, and in which order. The testnet system runs the same code end to end (docs/GOVERNANCE.md,
+docs/NAV_PROTECTION.md), with the partner's side of the fund played by the team.
 
 ## Ready, checked on-chain (2026-12-19)
 
@@ -22,9 +23,9 @@ The code paths for mainnet:
 
 - `scripts/deploy-testnet.sh` with `NET=mainnet I_MEAN_MAINNET=yes`: refuses without explicit roles, a guardian, the
   partner section, the Safe as CCTP recipient and Circle's USDC; marks the Etherfuse feed trusted.
-- `evm/script/{DeployTreasury,UpdatePolicy,SetBurnTarget}.s.sol` on chain 1: the Safe is deployed with the
-  hardware-wallet owners; policy and burn-target changes are written to `evm/safe-tx/*.json` for the owners to import
-  in the Safe Transaction Builder (no owner key ever touches a script). Launch policy: 500,000 a day in each direction
+- `evm/script/{DeployTreasury,UpdatePolicy,SetBurnTarget}.s.sol` on chain 1: the Safe is deployed with its
+  three owners; policy and burn-target changes are written to `evm/safe-tx/*.json` for the owners to import
+  in the Safe Transaction Builder (no owner key ever touches a script). Planned policy: 500,000 a day in each direction
   (swaps, orders) and of burns, 10 bps loss per swap, CCTP fee up to 3 bps.
 - `scripts/partner_cycle.py` without `PARTNER_OPERATOR_KEY`: posts Agama's orders at NAV and waits for the partner's
   window, finds the fill in the engine's logs, books it on Stellar. Orders live 8 days.
@@ -39,12 +40,14 @@ The code paths for mainnet:
 - Settlements signed by people: the vault's settler is a 2-of-3 multisig account, the watchdog verifies and prepares
   (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6). One settlement a week, at the fund's NAV, plus one when
   redemptions' USDC has come back.
-- `scripts/mainnet_preflight.py prepare`, then `deployed`: every value of `deployments/mainnet.json` and every on-chain
-  setting, GO or NO-GO. It only reads.
+- `scripts/mainnet_preflight.py prepare`, then `deployed`: GO or NO-GO for opening, once the partner's addresses are known
+  (NO-GO until then). `scripts/monitor.py` checks the closed system. Both only read.
 
 ## Closed launch, before the partner is in production
 
-**Deployed on 2026-12-23** (`deployments/mainnet.json`; every transaction in `deployments/mainnet-launch.log`). Deposits are closed.
+**Deployed on 2026-12-23** (`deployments/mainnet.json`). Deposits are closed. The main transactions are in
+`deployments/mainnet-launch.log` (times in UTC+1); uploads, contract creation, wiring and account set-up are on the
+deployer's account, [`GDZRRIDJ…HFFC`](https://stellar.expert/explorer/public/account/GDZRRIDJ5TBFVAL7A4M3ZGYKU4LUZ75I55WLRLM3AVOZY3PDIJCYHFFC).
 
 | What | Address |
 | --- | --- |
@@ -70,12 +73,18 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
 - **Deposits: closed.** The cap is set to the team's deposit before the vault can take any, then to 0; only the owner
   multisig can raise it. The Soroswap pool is public: anyone can buy its few agUSD, then ask the vault for USDC
   (`closed.request`), which the team settles by hand.
-- **No fund price is opened**, so nothing can be invested. The money stays in the vault and earns nothing.
+- **No fund price is opened**, so no fund share can be booked. The money stays in the vault and earns nothing. The curator
+  key could still move the USDC to the private-credit adapter (its cap is 100%), and the operator key burn it to our own
+  Safe: not a theft, but exits would wait for its return. Both keys are off every machine, and the monitoring reports it
+  (`closed.short`).
+- **Someone asks for an exit** (`closed.request`): the keeper's key calls `propose_valuation` with the vault's
+  `live_valuation`; `python3 scripts/settle_ms.py build exit.xdr --deployment deployments/mainnet.json --mode Redeem
+  --exits`; two signers sign it, the second with `--send`; then `redeem` to the holder, by any account.
 - **Signing keys are software keys on one computer** (`softwareSigners`): 2-of-3 in form, one point of failure in fact.
   Three people with hardware wallets replace them before the vault opens.
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
 
-To open later: the partner's addresses, `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
+To open later: the partner's addresses, `treasury.adapter32` then `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
 machines, a small round trip in the fund, then `set_max_cap`.
 
 ## Needed from the partner
@@ -94,8 +103,8 @@ machines, a small round trip in the fund, then `set_max_cap`.
    Two signers must be reachable within hours of the weekly NAV.
 2. Paid Ethereum RPC accounts: at least three providers for the keeper (`PARTNER_RPCS`, `minRpcs` 3) and two or
    three *other* companies for the watchdog (`WATCH_RPCS`), so one provider cannot feed both a wrong NAV.
-3. A Stellar RPC for mainnet in stellar-cli (`stellar network add mainnet --rpc-url …`; the public ones answer:
-   mainnet.sorobanrpc.com, rpc.lightsail.network).
+3. A Stellar RPC for mainnet in stellar-cli (the command is in the README; the public ones answer but limit bursts:
+   mainnet.sorobanrpc.com, rpc.lightsail.network). A paid one for the keeper.
 4. XLM for the Stellar accounts (deployer, multisig, reporter, keeper, guardian, settler, curator, operator) and ETH for the
    relayer and the bot; the seed deposit (100 USDC, never redeemed).
 5. Decisions:
@@ -106,7 +115,9 @@ machines, a small round trip in the fund, then `set_max_cap`.
      so up to about a week. A position under 1 USDC can only leave through the pool or a transfer;
    - the Telegram chat and two new healthchecks.io checks for the mainnet apps.
 
-## Order of operations
+## Order of operations, for a complete deployment with the partner
+
+The closed launch did steps 1, 3 and 5 with `scripts/launch_closed.py`. The audit's fixes will mean doing it again.
 
 1. **Treasury.** `OWNERS=<3 hardware wallets> THRESHOLD=2 BOT=<bot> forge script script/DeployTreasury.s.sol
    --rpc-url $MAINNET_RPC --broadcast --private-key <a deployer that only pays gas>`. Copy safe, roles, conditions
@@ -140,7 +151,11 @@ machines, a small round trip in the fund, then `set_max_cap`.
    Safe = adapter after each leg.
 9. **Open.** App pointed at `deployments/mainnet.json`, Etherfuse at 0% (the multisig raises it later).
 
-## Go / no-go
+## Go / no-go for opening deposits
+
+Checked for the closed launch: CI green on the deployed code, the Wasm on chain identical to a build of it, the whole
+sequence rehearsed twice on testnet, 2-of-3 signatures used on chain, alerts received on Telegram. Nothing below is ticked
+yet.
 
 - [ ] `cargo test`, clippy, fmt, `forge test` green on the tagged commit; Certora rules rerun on it.
 - [ ] Testnet drill on the same commit: e2e 100%, a NAV rise confirmed by the watchdog, a freeze and an owner resume.
@@ -162,7 +177,7 @@ machines, a small round trip in the fund, then `set_max_cap`.
   (`SWEEP_MAX_WAIT`). Batching saves the Ethereum
   transactions each investment costs (mint, approve, swap, order); the partner fills orders on its own schedule
   anyway, so investing faster earns nothing.
-- **Daily cap: 500,000 USDC in each direction** (team decision 2026-12-21; testnet the same). The Safe's Roles
+- **Planned daily cap: 500,000 USDC in each direction** (team decision 2026-12-21; testnet the same). The Safe's Roles
   policy bounds what is swapped, ordered and burned per day: subscriptions (USDC → AUSD swaps, bids) and exits (asks,
   AUSD → USDC swaps, burns) have separate allowances, so a day of subscriptions never holds an exit back
   (docs/TREASURY.md). Deposits on Stellar have no limit: the cap only sets how fast they reach the fund, and flows

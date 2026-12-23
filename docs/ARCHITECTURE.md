@@ -155,13 +155,12 @@ published NAV: a deposit settled at the smoothed price would buy the part still 
 (`tests/integration`: `a_deposit_timed_around_the_nav_step_gains_nothing`).
 
 Every fill the operator reports is checked against the **raw** oracle price (`lastprice`, the one real trades
-happen at) within `max_slippage_bps` (100 deployed). On top of the band, what fills lose against that price is
-summed in a 7-day window: a subscription loses `max(0, usdc - fair(units))`, a redemption (`settle_redemption`,
-`receive_redemption` when booked, `book_received`) `max(0, fair(units) - usdc)`. A fill is refused
-(`LossBudgetExceeded`) when the window's loss plus its own would pass `loss_budget_bps` of the adapter's
-`total_value` (owner-set with `LossBudgetSet`, default 10 = 0.1% a week, at most 100). Gains are not netted
-against losses. The window opens at the first fill after the previous one expired, so across a boundary up to
-twice the budget can be lost within 7 days. Without the budget, ten redeem/subscribe cycles at the edge of a 1%
+happen at) within `max_slippage_bps` (100 deployed). On top of the band, how far fills land from that price is
+summed in a 7-day window, for subscriptions and redemptions (`settle_redemption`, `receive_redemption` when booked,
+`book_received`): a gain is charged like a loss, so a good fill never buys room for a bad one. A fill is refused
+(`LossBudgetExceeded`) when the previous window, this one and the fill together would pass `loss_budget_bps` of the adapter's
+`total_value` (owner-set with `LossBudgetSet`, default 10 = 0.1% a week, at most 100). The previous window counts,
+so a boundary gives no second budget. Without the budget, ten redeem/subscribe cycles at the edge of a 1%
 band cut a 1M vault by 18%. `RedemptionReceived` carries the SHA-256 of the CCTP message, so each booking can be
 matched to its burn on Ethereum.
 
@@ -190,7 +189,7 @@ time `t`:
 - `p >= cur`: `base = cur, target = p, start = t`, the rise is released linearly from where it was, with no jump
   even mid-unlock;
 - `p < cur`: `base = target = p`, a fall applies at once;
-- `force_price`: `base = target = p` (owner repricing applies at once).
+- `force_price` follows the same rules; only `restore_price` (owner, on a halted feed) applies a rise at once.
 
 `unlocked(t) = base + (target - base) × min(1, (t - start) / secs)`, rounded down. `unlocked_price(asset)`
 (interface `UnlockedPrice` in `agama-interfaces`) returns `min(lastprice, unlocked(now))` with `lastprice`'s
@@ -209,7 +208,7 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 | Operator | private credit adapter | dispatch, confirm subscriptions, receive / settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |
 | Valuation manager (keeper) | vault | propose a valuation, within the cross-check and the guardrails |
-| Settler (watchdog) | vault | settle the proposed valuation, choose the redemptions paid, expire a fresh valuation |
+| Settler (testnet: the watchdog; mainnet: a 2-of-3 multisig) | vault | settle the proposed valuation, choose the redemptions paid, expire a fresh valuation |
 | Anyone | vault | request, and claim for a controller to that controller |
 
 ## Keeper
@@ -224,8 +223,8 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 - once a day, extends the TTL of every contract instance.
 
 The watchdog (`keeper.py --watch`, another machine, region, key set and list of Ethereum RPCs) reconciles the Safe,
-checks the price against the NAV, and is the vault's settler: it recomputes each proposed valuation itself and settles
-only what matches. It reads nothing from the keeper but the chain.
+checks the price against the NAV, and recomputes each proposed valuation itself. On testnet it is the vault's settler and
+settles only what matches; on mainnet it prepares the settlement, which two of three signers sign (`scripts/settle_ms.py`). It reads nothing from the keeper but the chain.
 
 A price move beyond a feed's deviation bound is never pushed by the keeper: it alerts, and the owner decides
 (`force_price`).

@@ -23,7 +23,7 @@ digraph G {
   subgraph cluster_stellar { label="Stellar / Soroban (in audit scope)"; style=rounded; color="#4a72b8";
     vault [label="Vault agUSD\nSEP-56, async requests\nstored valuation, cross-check,\nguardrails, picks" fillcolor="#dde6f4"];
     engine [label="Allocation engine\ncaps + reserve floor" fillcolor="#dde6f4"];
-    oracle [label="Oracle SEP-40\nFSHARE feed, 50 bps/day bound,\nhalt on breach, 7-day unlock" fillcolor="#dde6f4"];
+    oracle [label="Oracle SEP-40\nFSHARE and bond feeds, 30 bps per 2 days,\nhalt on breach, 7-day unlock" fillcolor="#dde6f4"];
     partner [label="Private-credit adapter\n(fund share)\nidle / in_transit / units / unbooked\nloss budget" fillcolor="#dde6f4"];
   }
 

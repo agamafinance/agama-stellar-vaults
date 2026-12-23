@@ -10,7 +10,7 @@ this branch (`contracts/`, `adapters/private-credit`, `crates/agama-interfaces`)
 ```sh
 NET=mainnet                      # stellar-cli network alias
 VAULT=C...   ENGINE=C...   ORACLE=C...   PARTNER=C...     # deployments/<net>.json "contracts"
-OWNER=G...                       # owner multisig account (same address on all four contracts)
+OWNER=G...                       # owner multisig account (same address on all five contracts)
 CURATOR=agv-curator  OPERATOR=agv-operator  REPORTER=agv-reporter   # stellar-cli key aliases
 VIEWER=G...                      # any funded account, used as the simulation source for views
 FSHARE='{"Other":"FSHARE"}'
@@ -20,7 +20,7 @@ view() { local id=$1; shift
   stellar contract invoke --quiet --network "$NET" --source "$VIEWER" --send no --id "$id" -- "$@"; }
 
 # Owner calls: build with --build-only, then pipe into msig, which collects the multisig signatures.
-msig() { stellar tx simulate --network "$NET" \
+msig() { stellar tx simulate --network "$NET" --source-account "$OWNER" \
   | stellar tx sign --network "$NET" --sign-with-key "$SIGNER_1" \
   | stellar tx sign --network "$NET" --sign-with-key "$SIGNER_2" \
   | stellar tx send --network "$NET"; }       # add signers up to the account's threshold
@@ -37,8 +37,8 @@ Circle's own contracts also use 4-digit codes (e.g. `#6906` `InvalidDestinationC
 `InvalidMintRecipient`): a code outside the Agama table comes from Circle.
 
 The keeper (`scripts/keeper.py`) logs `ALERT` lines; every alert it can raise is listed in the scenario it
-belongs to. Before mainnet its `PARTNER_MASTER_VAULT`, `PARTNER_ORACLE` and `SEPOLIA_RPC` constants must point to
-Ethereum mainnet, and it runs with `agv-keeper` by default (`--caller`): the vault's valuation manager, which can propose a valuation and
+belongs to. It reads the partner's addresses and Ethereum RPCs from the `partner` section of the deployment file and
+refuses a mainnet one that is not on Ethereum mainnet. It runs with `agv-keeper` by default (`--caller`): the vault's valuation manager, which can propose a valuation and
 never settle one.
 
 ## Daily checks
@@ -47,10 +47,10 @@ never settle one.
 | --- | --- | --- |
 | Keeper alive, no `ALERT` | keeper log | one `INFO vault: total ...` line per round |
 | Feed not halted | `view $ORACLE is_halted --asset "$FSHARE"` | `false` |
-| Feed fresh | `view $ORACLE lastprice --asset "$FSHARE"` | `timestamp` < 6 h old (`--refresh`) and ≪ `max_age` |
-| The partner NAV fresh | keeper (no `The partner's last fund NAV` alert) | NAV < 14 days old |
+| Feed fresh | `view $ORACLE lastprice --asset "$FSHARE"` | `timestamp` < 3 h old (pushed again every 2 h) and ≪ `max_age` |
+| The partner NAV fresh | keeper (no `nav.stale` alert) | NAV < 14 days old |
 | Unlock state | `view $ORACLE unlock_state --asset "$FSHARE"` | `target` = last price |
-| Vault values | `view $VAULT total_assets` | returns a number (a failure is a halt or a stale price) |
+| Vault values | `view $VAULT live_valuation` | returns a number (a failure is a halt or a stale price; `total_assets` is the last settled number and always answers) |
 | Share price, impairment | `total_assets` / `total_supply` | ≥ 0.01; near the expected NAV |
 | Paused flags | `view $VAULT paused`, `view $ENGINE paused` | `false`, `false` |
 | Requests | keeper `epochs: pending ...` line | nothing to redeem from the fund, or a return leg under way |
@@ -60,8 +60,8 @@ never settle one.
 | Loss budget | `view $PARTNER loss_window` vs `loss_budget_bps` × `total_value` / 10000 | used well under budget |
 | Bridge | `view $PARTNER bridge`, `view $PARTNER transmitter` | as in the deployment file, `max_fee_bps` 0 |
 | Roles | `view $ENGINE curator`, `view $PARTNER config` (`operator`), `view $ORACLE is_reporter --reporter G..` | expected addresses |
-| Owner | `view <each> get_owner` | `$OWNER` on all four |
-| TTL | keeper `ttl: extended ...` lines | all four instances extended in the last 24 h |
+| Owner | `view <each> get_owner` | `$OWNER` on all five |
+| TTL | keeper `ttl: extended ...` lines | all five instances extended in the last 24 h |
 
 Reconciliation (Ethereum side, daily): the Safe's fund share balance = `units` (6 dp); CCTP burns from the adapter
 not yet minted on Ethereum + USDC on the Safe not yet subscribed = `in_transit`; each `RedemptionReceived` /
@@ -100,16 +100,9 @@ the agUSD/USDC Soroswap pool (which keeps trading at the old price).
      stellar contract invoke --network $NET --source $OWNER --build-only --id $ORACLE -- \
        force_price --asset "$FSHARE" --price <NEW_PRICE_7DP> --timestamp $(( $(date +%s) - 30 )) | msig
      ```
-   - **A rise**: `force_price` applies a rise at once (it resets the unlock), handing the whole step to
-     whoever is in the vault at that instant. To keep the rise unlocked over `unlock_secs`, clear the halt at the
-     last price, widen the bound for one push, let the reporter push, restore the bound:
-     ```sh
-     stellar contract invoke ... --id $ORACLE -- force_price --asset "$FSHARE" --price <LAST_PRICE> --timestamp <T1> | msig
-     stellar contract invoke ... --id $ORACLE -- set_max_deviation --asset "$FSHARE" --max_deviation_bps <WIDE> | msig
-     stellar contract invoke --network $NET --source $REPORTER --id $ORACLE -- \
-       set_price --reporter $(stellar keys address $REPORTER) --asset "$FSHARE" --price <NEW_PRICE> --timestamp <T2>
-     stellar contract invoke ... --id $ORACLE -- set_max_deviation --asset "$FSHARE" --max_deviation_bps 50 | msig
-     ```
+   - **A rise**: the same call. A forced rise is released over `unlock_secs` like a push, so nobody gains by arriving
+     that day. Only `restore_price`, on a halted feed, applies one at once: it is for undoing a false fall pushed with a
+     stolen reporter key (scenario 8).
 5. Book any proceeds held during the halt (`book_received`, scenario 5a).
 6. Check `view $VAULT total_assets` and the share price, then unpause:
    ```sh
@@ -126,7 +119,7 @@ a valuation. A loss beyond the guardrails is refused (3030): the owner proposes 
 
 Two causes, one effect: the adapter refuses a price older than `max_age` (14 days, `view $PARTNER config`).
 
-**a. Keeper or reporter down.** Detection: `lastprice.timestamp` older than `--refresh` (6 h) and growing; no
+**a. Keeper or reporter down.** Detection: `lastprice.timestamp` older than 3 h (`--refresh`: 2 h on Fly) and growing; no
 keeper log. Once older than `max_age`, every valuation fails with `StalePrice` (6004), with the same reach as a
 halt (scenario 1), and the keeper (if alive) logs `ALERT vault valuation failing`.
 Action (reporter): restart the keeper (`python3 scripts/keeper.py --deployment <file> --reporter <alias>
@@ -136,7 +129,7 @@ stellar contract invoke --network $NET --source $REPORTER --id $ORACLE -- \
   set_price --reporter $(stellar keys address $REPORTER) --asset "$FSHARE" --price <PRICE_7DP> --timestamp <NOW-5>
 ```
 After a gap longer than two windows the bound is measured against the last recorded price only; a NAV that
-drifted more than 50 bps in the meantime halts the feed (go to scenario 1). If the reporter key is lost, the
+drifted more than 30 bps in the meantime halts the feed (go to scenario 1). If the reporter key is lost, the
 owner adds a new one: `set_reporter --reporter <NEW_G> --allowed true` (scenario 8).
 
 **b. The partner NAV older than 14 days.** The on-chain timestamp is the relay's, so `max_age` cannot see it. The keeper
@@ -154,7 +147,7 @@ Never run the mainnet keeper with `--allow-stale-nav`.
 ## 3. A real loss at the partner (NAV down)
 
 **Detection.** Keeper relays a lower price (`PriceUpdated{forced: false}` with a lower `price`), or halts on a
-fall larger than 50 bps (scenario 1). `unlock_state` shows `base = target = price`: a fall applies at once to
+fall larger than 30 bps (scenario 1). `unlock_state` shows `base = target = price`: a fall applies at once to
 `unlocked_price` and to the live valuation, and to the share price at the next settlement.
 
 **Immediate actions.** A fall within the oracle's bound and the vault's guardrails needs no action: the next settlement
@@ -200,7 +193,7 @@ view $VAULT total_assets
 stellar contract invoke --network $NET --source $OWNER --build-only --id $VAULT -- unpause --caller $OWNER | msig
 ```
 
-Event `WrittenOff{amount}`. Holders take the loss at once through the share price.
+Event `WrittenOff{amount}`. Holders take the loss in the share price at the next settlement.
 
 **If the money comes back later.** As USDC: transfer it (or have it minted) to the adapter while the vault is
 paused; it counts as idle at once. As units: there is no way to book them (`confirm_subscription` needs
@@ -294,8 +287,9 @@ A route with a fee needs a new adapter (scenario 11). Restore the route with
 
 **What it is.** Every fill (`confirm_subscription`, `settle_redemption`, `receive_redemption` when booked,
 `book_received`) is checked against the raw oracle price: `|usdc − fair| ≤ max_slippage_bps` (6006), and its loss
-(`usdc − fair` for a subscription, `fair − usdc` for a redemption, gains not netted) is added to a 7-day window.
-A fill is refused when `used + loss > total_value × loss_budget_bps / 10000` (default 10, at most 100).
+(`usdc − fair` for a subscription, `fair − usdc` for a redemption) is added to a 7-day window. A gain is charged like a
+loss, never netted, and the previous window still counts.
+A fill is refused when `previous + used + loss > total_value × loss_budget_bps / 10000` (default 10, at most 100).
 
 **Detection.** The operator's call fails with `#6016`; `view $PARTNER loss_window` returns `(start, used)`
 (a `start` more than 7 days ago means the window has expired and the next fill opens a new one).
@@ -314,12 +308,12 @@ A fill is refused when `used + loss > total_value × loss_budget_bps / 10000` (d
 
 **Sizing.** Never 0: the partner fills at the NAV still lose ERC-4626 rounding (shares rounded down) and the
 AUSD/USDC Uniswap V3 pool (~2.5 bps each way), so a zero budget refuses every fill at a NAV other than 1.
-Primary subscriptions and redemptions at the NAV during the weekly settlement carry no the partner fee.
+Primary subscriptions and redemptions at the NAV during the weekly settlement carry no partner fee.
 Weekly budget ≥ (weekly fill volume / adapter value) × cost in bps, with a margin of 2×.
 Example: 10% of the book redeemed per week at a 20 bps spread needs 2 bps; the default 10 bps covers it. A full
 unwind (100% of the book in a week) at 20 bps needs 20 bps or more, so raise the budget for the unwind. The budget
 is measured on `total_value` at the time of the fill: book redemptions before deallocating, since deallocation
-shrinks the base. The fixed window allows up to twice the budget across a boundary.
+shrinks the base.
 
 **Users see.** Nothing directly; queued exits wait for the USDC that cannot be booked.
 
@@ -345,7 +339,7 @@ workflow is a manual fallback, with no schedule.
 Then `scripts/cctp_relay.py` completes each burn on Ethereum: it finds the
 operator's burns through Horizon and Circle Iris and sends
 `receiveMessage(message, attestation)` from a dedicated relayer
-(`SEPOLIA_RELAYER_KEY`, no role, a little ETH; the burns name no destination
+(`RELAYER_KEY`, no role, a little ETH; the burns name no destination
 caller and always mint to `partnerBridge.recipient`, and a message to another
 recipient is refused). It also reports whether Agama's account holds partner KYC.
 
@@ -388,8 +382,8 @@ the adapter's events from that ledger, and if the write landed set `confirmed` (
 (`confirm_subscription --order <hash>`, `OrderBooked` 6018 on a second try): the cycle reads `order_booked` first and
 records an order already booked without sending. A fill is booked only when the engine's `OrderFilled` events for the order add up
 to the whole order (the engine can fill in parts). It needs `PARTNER_OPERATOR_KEY` (Agama's Ethereum account key); without the
-secret the CI step is skipped. It refuses to run on mainnet, where the window, the
-matching and the NAV belong to the partner. Costs: about 1 bp per swap and 1 bp of
+secret it does not play the partner's side. On mainnet the window, the matching and the NAV belong to the partner: the
+cycle refuses that key there, posts Agama's orders and waits for them to be filled. Costs: about 1 bp per swap and 1 bp of
 CCTP fast fee on exits, shared by all holders and bounded by the loss budget; NAV
 gains are released over the feed's `unlock_secs` (7 days), so a round trip can
 leave the share price a little under 1 for about a day on testnet, where the fund
@@ -510,7 +504,7 @@ Rotation is per contract: each role is stored on the contract it controls. No se
 | Reporter | Push the FSHARE price up to 30 bps from both window anchors (two-day windows: ~0.6% a week at most) (falls apply at once, rises unlock over 7 days); halt the feed at will with one out-of-bound push (a freeze, scenario 1); keep re-pushing an old price with a fresh timestamp so `max_age` never trips. | `set_reporter --reporter <OLD_G> --allowed false`, then `set_reporter --reporter <NEW_G> --allowed true` on `$ORACLE` (event `ReporterSet`). If it halted the feed: scenario 1 after the revocation. |
 | Keeper (valuation manager) | Propose a wrong valuation: bounded by `max_nav_gap_bps` and the guardrails, and never settled, since the watchdog recomputes it (`valuation.mismatch`). Block settlements meanwhile. Claims only pay the controllers. | `set_valuation_manager` to the new address on `$VAULT`. A wrong proposal left pending: section 7. |
 | Settler (watchdog) | Settle a proposal it should refuse, but only one the keeper made, inside the bounds above; choose which redemptions are paid, or settle none; expire a fresh valuation. | `set_settler` to the new address on `$VAULT`, then the `SETTLER_KEY` secret of the watchdog app. |
-| Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default, 2× across a window boundary); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
+| Operator | With a bridge set, `dispatch` can only burn to the configured recipient. Book fills off-market within `max_slippage_bps` (100) and the loss budget (≤ 0.1%/week by default); report wrong unit counts; withhold the Ethereum leg (Safe custody depends on its own signers). Without a bridge, `dispatch` hands all idle USDC to the attacker. | `set_operator --operator <NEW_G>` on `$PARTNER` (event `OperatorSet`). Check `view $PARTNER bridge` is set; never `set_bridge` without `--bridge` while this is open. Reconcile `units` / `in_transit` against Ethereum; write off what is lost (scenario 4). |
 | Curator | `allocate` free liquidity into the adapter within caps and the reserve floor (100% / 0 today): no theft; `deallocate` (harmless). | `set_curator --curator <NEW_G>` on `$ENGINE` (event `CuratorSet`); meanwhile `pause --caller $OWNER` on `$ENGINE` stops `allocate`. |
 | Ethereum operator (Safe signer or keeper EOA) | Post the partner orders in the Safe's name. A posted order cannot be cancelled during `SETTLING` (only in `PRE_WINDOW`), and revoking a signer does not invalidate orders it already posted (OpenZeppelin L-03). Proceeds go to the order's KYC'd receiver. | Remove the signer at the Safe; cancel its open orders in the next `PRE_WINDOW`; ask the partner not to match them meanwhile. |
 | Guardian | Halt the feed, pause the engine and the vault (a freeze, no theft). | `set_guardian --guardian <NEW_G>` on `$VAULT`, `$ENGINE`, `$ORACLE`; then resume (`force_price`, `unpause`). |
@@ -525,7 +519,7 @@ stellar tx new set-options --network $NET --source $OWNER --signer <STOLEN_G> --
   | stellar tx send --network $NET        # classic operation: no simulate; needs the account's high threshold
 ```
 
-To move ownership to another account, on each of `$VAULT`, `$ENGINE`, `$ORACLE`, `$PARTNER` (two steps, OpenZeppelin
+To move ownership to another account, on each of `$VAULT`, `$ENGINE`, `$ORACLE`, `$PARTNER`, `$ETHERFUSE` (two steps, OpenZeppelin
 `Ownable`):
 
 ```sh
@@ -544,7 +538,7 @@ signer threshold itself is compromised, race the attacker: pause, revoke the rep
 ## 9. Storage archival or TTL expiry
 
 Every write extends what it touches to 60 days (`TTL_EXTEND_TO` = 1,036,800 ledgers) once under 30 days; reads do
-not. The keeper extends each contract instance daily. Not covered by the keeper: the Wasm code entries, queued
+not. The keeper extends each contract instance and its Wasm code daily. Not covered by the keeper: open
 requests and claims (`DepositRequest`, `RedeemRequest`, `DepositClaim`, `RedeemClaim`, by controller), the list pages
 (`DepositPage`, `RedeemPage`), settlements (`Settle`, `EpochSettle`), oracle records, the halt flag, the unlock state.
 
@@ -609,7 +603,7 @@ No contract can be upgraded, and the adapter's engine, oracle and feed, the engi
 **New adapter on the same vault and engine** (`scripts/migrate-fund-only.py`):
 
 1. Owner deploys the adapter with the same config (`config` of the old one), `set_bridge`, and `set_transmitter`
-   (the script omits it; without it `receive_redemption` fails with 6013).
+   (without it `receive_redemption` fails with 6013).
 2. Unwind the old adapter: units come back as USDC through CCTP (`receive_redemption` on the **old** adapter;
    the script's `settle_redemption` at the oracle price is testnet only), `cancel_transit` for USDC with the
    operator, curator `deallocate` of `available`. USDC burned but not yet subscribed must first be subscribed and

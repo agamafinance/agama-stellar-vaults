@@ -1,7 +1,8 @@
 # Scout triage
 
-This run predates the asynchronous vault (2026-12-22): its vault rows describe the former redeem queue. Scout has to be
-run again on the new vault.
+This run (2026-12-10) predates the asynchronous vault and the Etherfuse adapter: its vault rows describe the former redeem
+queue, `queue.rs` no longer exists, and the source links and line numbers of the raw report point at the code of that day.
+Scout has to be run again on the deployed code.
 
 `cargo scout-audit` (CoinFabrik Scout 0.3.17, 39 detectors, all loaded) on the whole workspace. Raw report:
 [`scout-report.md`](scout-report.md).
@@ -34,15 +35,14 @@ the current RustSec database (CVSS 4.0 entries) and reports nothing; `cargo audi
 - Release profile matches Stellar's recommendation (`opt-level = "z"`, `overflow-checks`, `lto`,
   `panic = "abort"`, `codegen-units = 1`, symbols stripped).
 
-## Wasm artifacts
+## Wasm artifacts (deployed on mainnet, 2026-12-23)
 
 | Contract | Size | of 128 KiB |
 | --- | --- | --- |
-| vault | 47.8 KB | 36.5% |
-| private-credit adapter | 24.0 KB | 18.3% |
-| oracle | 16.5 KB | 12.6% |
-| allocation engine | 15.9 KB | 12.2% |
+| vault | 87.2 KB | 68.2% |
+| private-credit adapter | 35.0 KB | 27.3% |
+| oracle | 32.1 KB | 25.1% |
+| Etherfuse adapter | 24.8 KB | 19.3% |
+| allocation engine | 17.7 KB | 13.8% |
 
-No test, mock or debug function is exported; exports match the contract specs. The only state-changing
-public functions without an auth check are `process_redeems` (permissionless by design) and the adapter's
-`total_value` (writes only the decimals cache on first use).
+No test, mock or debug function is exported; exports match the contract specs.
