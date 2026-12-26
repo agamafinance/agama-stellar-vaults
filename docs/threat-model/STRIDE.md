@@ -6,7 +6,7 @@ registered at a 0% cap, shared interfaces) and the off-chain
 keeper (`scripts/keeper.py`); the app's CCTP bridge (user USDC into Stellar) is covered where it meets Circle's
 contracts. Version: the asynchronous vault (`docs/ASYNC_VAULT.md`, twentieth pass of `docs/SECURITY.md`), 2026-12-22, on
 top of the eighth-pass model of the other contracts. Network: Stellar testnet, and
-mainnet since 2026-12-23, closed to outside deposits (docs/MAINNET.md). Code pointers are file and function names. Status markers: ✅
+mainnet since 2026-12-23, with a deposit cap of 1,000 USDC since 2026-12-26 (docs/MAINNET.md). Code pointers are file and function names. Status markers: ✅
 implemented (with code pointer) · ❌ open · ☑️ accepted risk.
 
 ## 1. What are we working on?
@@ -152,7 +152,7 @@ Also noted (info): `set_bridge(None)` restores operator custody of dispatches (T
   accounts, 12 users) passes 199/199 on the current contracts (`deployments/testnet-battery.log`), and
   every hit of the Scout run made before the asynchronous vault is triaged (`scout-triage.md`: one real low finding, the uncapped feed list, fixed with
   `MAX_FEEDS`). Residual trust is concentrated in keys (owner, operator, reporter) and in the Ethereum leg;
-  mainnet runs closed to outside deposits (docs/MAINNET.md). Still open before they are taken: hardware signers held by
+  mainnet takes at most 1,000 USDC of deposits (docs/MAINNET.md). Still open before that cap is raised: hardware signers held by
   three people, the independent audit, the timelock, `register_adapter` behind a pause, and the keeper and watchdog on
   mainnet, which start with the partner.
 - **Were additional issues found after threat modeling?** Yes, in the seventh and eighth passes (economic PoCs,

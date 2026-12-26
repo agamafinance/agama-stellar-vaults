@@ -262,9 +262,12 @@ CATALOG = {
                        "Un propriétaire, un rôle, un signataire ou le code d'un contrat n'est plus celui du déploiement.",
                        "Si personne de l'équipe ne l'a fait, une clé est compromise : pause par le multisig, puis changer "
                        "les clés.", True),
-    "closed.open": (URGENT, "Les dépôts sont ouverts alors que le vault doit être fermé",
-                    "Le plafond du vault n'est plus à zéro : n'importe qui peut déposer.",
-                    "Le multisig remet set_max_cap à 0.", True),
+    "closed.open": (URGENT, "Le plafond des dépôts a changé",
+                    "Le plafond du vault n'est plus celui que l'équipe a fixé.",
+                    "Si personne de l'équipe ne l'a fait, le multisig remet set_max_cap à la valeur prévue.", True),
+    "closed.deposit": (WATCH, "Un dépôt attend sur mainnet",
+                       "Quelqu'un a déposé des USDC et attend ses agUSD.",
+                       "Lancer scripts/settle_now.py : il propose la valeur et fait signer deux signataires.", True),
     "closed.short": (URGENT, "Le vault détient moins que sa valeur",
                      "Ses USDC et ses obligations Etherfuse doivent faire toute sa valeur.",
                      "Le multisig met en pause, puis chercher la transaction qui a sorti les USDC.", True),
@@ -272,8 +275,8 @@ CATALOG = {
                       "Vérifier que c'est voulu ; sinon le multisig relance avec unpause.", True),
     "closed.request": (WATCH, "Un retrait attend sur mainnet",
                        "Un détenteur d'agUSD (acheté dans la pool Soroswap) demande ses USDC.",
-                       "Proposer la valeur, faire signer le règlement à deux signataires, puis remettre les USDC "
-                       "(docs/MAINNET.md, « Closed launch »).", True),
+                       "Lancer scripts/settle_now.py : il propose la valeur et fait signer deux signataires. Le détenteur "
+                       "réclame ensuite ses USDC dans l'app.", True),
     "health.error": (WATCH, "Un contrôle de santé a échoué",
                      "Le keeper n'a pas pu lire un indicateur.", "Lire le détail ; souvent un RPC.", False),
     # --- the partner cycle

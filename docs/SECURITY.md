@@ -124,7 +124,8 @@ temporarily; caps are allocation-time (see invariant 7).
 
 ## Open points before outside deposits
 
-Mainnet runs since 2026-12-23, closed ([MAINNET.md](MAINNET.md)). Before anyone else's money is taken:
+Mainnet runs since 2026-12-23, and takes deposits since 2026-12-26 up to 1,000 USDC in total
+([MAINNET.md](MAINNET.md)). Before that cap is raised:
 
 - the independent audit, and a redeployment with its fixes (the contracts are not upgradeable);
 - Certora and Scout runs on the asynchronous vault;
@@ -441,7 +442,7 @@ Open, by decision:
   the multisig decides otherwise (the keeper's `bond_relay` pushes its price since the sixteenth pass). See [GOVERNANCE.md](GOVERNANCE.md).
 - Testnet keys: the three Stellar signers and the three Safe owners each sit on one machine, so testnet multisigs
   show the flow, not the protection. The Safe bot key now lives in its own file, apart from the owners'. Mainnet
-  is in the same state during the closed launch ([MAINNET.md](MAINNET.md)); before it opens: hardware wallets held apart,
+  is in the same state during the closed launch ([MAINNET.md](MAINNET.md)); before the cap is raised: hardware wallets held apart,
   the bot key never next to owner keys.
 - Hot keys: the guardian is on its own Fly app (London, guardian key only), the GitHub fallback's signers are behind
   the protected `keeper` environment (maintainer approval, `main` only), and both Fly machines ping healthchecks.io

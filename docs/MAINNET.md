@@ -1,6 +1,7 @@
 # Mainnet launch
 
-**The system is on Stellar mainnet since 2026-12-23, closed to outside deposits.** This file says what is deployed, what is
+**The system is on Stellar mainnet since 2026-12-23, open to deposits since 2026-12-26 up to 1,000 USDC for the
+whole vault.** This file says what is deployed, what is
 still missing to open it, and in which order. The testnet system runs the same code end to end (docs/GOVERNANCE.md,
 docs/NAV_PROTECTION.md), with the partner's side of the fund played by the team.
 
@@ -45,7 +46,7 @@ The code paths for mainnet:
 
 ## Closed launch, before the partner is in production
 
-**Deployed on 2026-12-23** (`deployments/mainnet.json`). Deposits are closed. The main transactions are in
+**Deployed on 2026-12-23** (`deployments/mainnet.json`), with deposits closed until 2026-12-26. The main transactions are in
 `deployments/mainnet-launch.log` (times in UTC+1); uploads, contract creation, wiring and account set-up are on the
 deployer's account, [`GDZRRIDJ…HFFC`](https://stellar.expert/explorer/public/account/GDZRRIDJ5TBFVAL7A4M3ZGYKU4LUZ75I55WLRLM3AVOZY3PDIJCYHFFC).
 
@@ -61,7 +62,7 @@ deployer's account, [`GDZRRIDJ…HFFC`](https://stellar.expert/explorer/public/a
 | Settler, 2 of 3 | [`GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE`](https://stellar.expert/explorer/public/account/GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE) |
 | Treasury Safe, Ethereum, 2 of 3 | [`0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D`](https://etherscan.io/address/0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D) |
 
-The system is deployed and used on mainnet with the team's own money, closed to everyone else, while the partner's
+The system is deployed and used on mainnet with the team's own money and a small cap, while the partner's
 production contracts and the audit are awaited. Contracts are not upgradeable: audit fixes mean a redeployment.
 
 - `scripts/launch_closed.py --network mainnet --prefix agm --safe <Safe> --i-mean-mainnet`: accounts and multisigs, all
@@ -70,7 +71,7 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
   script. It is resumable: each step reads the chain first.
 - The Safe comes first: `DeployTreasury` with a `deployments/mainnet.json` whose partner section has no `masterVault`
   gives the bot a role that allows nothing. The owners add the policy with `UpdatePolicy` once the addresses are known.
-- **Deposits: closed.** The cap is set to the team's deposit before the vault can take any, then to 0; only the owner
+- **Deposits: closed at launch**, open since (see below). The cap was set to the team's deposit before the vault could take any, then to 0; only the owner
   multisig can raise it. The Soroswap pool is public: anyone can buy its few agUSD, then ask the vault for USDC
   (`closed.request`), which the team settles by hand.
 - **No fund price is opened**, so no fund share can be booked. Apart from the Etherfuse position
@@ -78,11 +79,13 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
   key could still move the USDC to the private-credit adapter (its cap is 100%), and the operator key burn it to our own
   Safe: not a theft, but exits would wait for its return. Both keys are off every machine, and the monitoring reports it
   (`closed.short`).
-- **Someone asks for an exit** (`closed.request`): the keeper's key calls `propose_valuation` with the vault's
+- **Someone deposits or asks for an exit** (`closed.deposit`, `closed.request`): `python3 scripts/settle_now.py
+  --deployment deployments/mainnet.json --manager agm-keeper --sign agm-ms1,agm-ms2`. With hardware wallets, for an
+  exit: the keeper's key calls `propose_valuation` with the vault's
   `live_valuation`; `python3 scripts/settle_ms.py build exit.xdr --deployment deployments/mainnet.json --mode Redeem
   --exits`; two signers sign it, the second with `--send`; then `redeem` to the holder, by any account.
 - **Signing keys are software keys on one computer** (`softwareSigners`): 2-of-3 in form, one point of failure in fact.
-  Three people with hardware wallets replace them before the vault opens (`scripts/change_signers.py`).
+  Three people with hardware wallets replace them before the cap is raised (`scripts/change_signers.py`).
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
 
 To open later: the partner's addresses, `treasury.adapter32` then `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
@@ -113,6 +116,19 @@ way out (`scripts/first_allocation.py`, rehearsed on testnet the same day; every
 - The bonds were bought on the open market, not through Etherfuse's API, which needs an account with them. CETES follow the
   Mexican peso, so the vault's value now moves a little both ways. The settled share price moves at the next settlement.
 - `agama-price-mainnet` (`scripts/bond_price.py`) publishes the price once a day: the adapter refuses one older than 3 days.
+
+## Open with a small cap, 2026-12-26
+
+The owner multisig set the deposit cap to **1,000 USDC for the whole vault**, the team's 160 included (`maxCap` in
+`deployments/mainnet.json`). Anyone can deposit under it: the vault has no list of depositors and no limit per person.
+
+- Known and accepted at this size: no external audit, the three signing keys on one team computer, no keeper or watchdog
+  on mainnet. The cap stays small until hardware signers and the audit.
+- Settled by hand: the monitoring alerts when a request waits, two signers settle it (`scripts/settle_now.py`), the holder
+  claims in the app. There is no guaranteed delay. A request can be cancelled until a settlement starts.
+- Tried the same day from an ordinary account: [deposit request of 5 USDC](https://stellar.expert/explorer/public/tx/af8dfec6774f0dc382a3b78ef825184e07974c01f8c5a7b0d1a2ea518d2a7057), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/0fa833e35787a7abe2537cfde0452eb45fd747a644b85c34397b134d217f03be), [withdrawal request of 2 agUSD](https://stellar.expert/explorer/public/tx/f95831cd410f7f3b1be23b9892b9a4353f06f7e6c0c2c6d2ae376bb65c006743), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/ffeef763b0ff3c5877321cead4b2b0250359123e0ef52e3791a9c872efeeac15), [uSDC paid out](https://stellar.expert/explorer/public/tx/a3d896bb1a1950d07c79998521e48ccf0970a6670443df5f3bbe5e782cb9eec0).
+  The cap itself: [transaction](https://stellar.expert/explorer/public/tx/465410d31f8307cef4733c70267cbea9dfead5b808587ff66f188927302f94ba).
+- To close again: `set_max_cap` 0 by the owner multisig. Exits stay open.
 
 ## Needed from the partner
 
