@@ -23,6 +23,10 @@ form, one point of failure in fact. Before the vault opens they become hardware 
 --build-only` then prints the simulated, unsigned XDR, each signer
 signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them sends it.
 
+`scripts/change_signers.py` replaces the signers without touching the accounts or the contracts: the old signers add the
+new ones, then two of the new ones remove the old. A device that cannot sign shows before the old keys go. Rehearsed on
+testnet on 2026-12-26 with new software keys: one signature refused, two accepted, the old keys refused afterwards.
+
 `scripts/redeploy-app.py` deploys with a plain key, wires everything, then hands every contract to the multisig in
 two steps: the deployer calls `transfer_ownership`, the multisig calls `accept_ownership`. The deployer keeps no
 role. Retired contracts are handed over the same way (`scripts/handover_retired.py`): an old vault keeps its
