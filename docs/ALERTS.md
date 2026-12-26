@@ -225,6 +225,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `bond.sources` | À surveiller | Les sources de prix Etherfuse ne sont pas d'accord | Rien si c'est ponctuel. |
 | `bond.stale` | À surveiller | Les sources de prix Etherfuse sont trop vieilles | Rien si c'est ponctuel. |
 | `bond.late` | URGENT | Le prix de l'obligation Etherfuse n'est plus publié | Vérifier l'app Fly agama-price-mainnet, ou lancer scripts/bond_price.py à la main. |
+| `bond.gap` | URGENT | Le prix de l'obligation sur Stellar n'est pas celui d'Etherfuse | Vérifier l'app Fly agama-price-mainnet. Si son prix est faux, sa clé est compromise : le multisig la retire. |
 | `bond.config` | À surveiller | Le flux de l'obligation attend une confirmation | Le multisig règle set_guard avec confirm à false. |
 | `keeper.down` | URGENT | Le keeper semble arrêté | fly status puis fly logs sur l'app du keeper ; redémarrer la machine. |
 | `config.secret` | URGENT | Un secret manque : la machine ne tourne pas | fly secrets set sur l'application concernée, puis redémarrer. |
@@ -248,10 +249,10 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `claim.failed` | À surveiller | Des versements aux déposants échouent | Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même plus tard. |
 | `closed.changed` | URGENT | Un réglage du système mainnet a changé | Si personne de l'équipe ne l'a fait, une clé est compromise : pause par le multisig, puis changer les clés. |
 | `closed.open` | URGENT | Le plafond des dépôts a changé | Si personne de l'équipe ne l'a fait, le multisig remet set_max_cap à la valeur prévue. |
-| `closed.deposit` | À surveiller | Un dépôt attend sur mainnet | Lancer scripts/settle_now.py : il propose la valeur et fait signer deux signataires. |
+| `closed.deposit` | À surveiller | Un dépôt attend sur mainnet | Plus d'une heure d'attente : vérifier les apps Fly agama-keeper-mainnet et agama-settler-mainnet. |
 | `closed.short` | URGENT | Le vault détient moins que sa valeur | Le multisig met en pause, puis chercher la transaction qui a sorti les USDC. |
 | `closed.paused` | À surveiller | Un contrat mainnet est en pause | Vérifier que c'est voulu ; sinon le multisig relance avec unpause. |
-| `closed.request` | À surveiller | Un retrait attend sur mainnet | Lancer scripts/settle_now.py ; le détenteur réclame ensuite ses USDC dans l'app. |
+| `closed.request` | À surveiller | Un retrait attend sur mainnet | Plus d'une heure d'attente : vérifier les USDC libres du vault, puis les apps Fly agama-keeper-mainnet et agama-settler-mainnet. |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |
 | `partner.allowance` | À surveiller | Plafond journalier du Safe atteint | Rien, sauf si des rachats attendent. |
 | `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |

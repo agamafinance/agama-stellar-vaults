@@ -1,0 +1,27 @@
+# The mainnet keeper while the partner is not in production (auto.sh). The other role runs on another app.
+#   fly deploy . --config deploy/fly/auto-keeper.mainnet.toml --dockerfile deploy/fly/Dockerfile --ha=false
+app = "agama-keeper-mainnet"
+primary_region = "fra"
+kill_signal = "SIGTERM"
+kill_timeout = 120
+
+[experimental]
+  cmd = ["/app/auto.sh"]
+
+[env]
+  DATA = "/data"
+  DEP = "deployments/mainnet.json"
+  INTERVAL = "120"
+  PROPOSE_EVERY = "300"
+  ROLE = "keeper"
+
+[mounts]
+  source = "auto_keeper_state"
+  destination = "/data"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

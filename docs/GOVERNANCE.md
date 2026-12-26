@@ -56,12 +56,13 @@ Roles, each set by the owner with an event:
 | Role | Key | Can | Cannot |
 | --- | --- | --- | --- |
 | valuation manager (`set_valuation_manager`) | `agv-keeper`, keeper machine | propose a valuation within `max_nav_gap_bps` of the live one and inside the guardrails; this freezes the requests | settle |
-| settler (`set_settler`) | testnet: `agv-settler`, watchdog machine; mainnet: a 2-of-3 multisig account | settle the proposed number, choose the redemptions paid, expire a fresh valuation, close a closing vault | propose, or settle another number |
+| settler (`set_settler`) | testnet: `agv-settler`, watchdog machine; mainnet: its own key on its own server since 2026-12-26, a 2-of-3 account before | settle the proposed number, choose the redemptions paid, expire a fresh valuation, close a closing vault | propose, or settle another number |
 | fee receiver (`set_fee_receiver`) | the owner multisig | hold the fee shares | |
 
-On mainnet the settler is a 2-of-3 multisig account of its own (the same three signers as the owner's, so two stolen keys
-control both): the watchdog verifies and prepares each settlement, two people
-sign it (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6). On testnet the watchdog holds the key and settles alone.
+On mainnet, while the partner is not in production, two servers settle with one key each (`scripts/auto.py`,
+[MAINNET.md](MAINNET.md)). The vault also accepts a 2-of-3 account as settler: the watchdog then verifies and prepares each
+settlement and two people sign it (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6), as the first mainnet ones were.
+On testnet the watchdog holds the key and settles alone.
 
 The proposing and the checking stay on two machines. The owner can take either role at any time by naming its own address. To settle a
 real loss beyond the guardrails the owner calls `owner_propose_valuation`; the settler still settles it. The cross-check

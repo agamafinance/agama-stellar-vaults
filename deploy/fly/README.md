@@ -5,9 +5,10 @@
 | `agama-keeper-testnet` | testnet | keeper, below |
 | `agama-guardian-testnet` | testnet | guardian watchdog and settler, below |
 | `agama-monitor-mainnet` | **mainnet** | monitoring of the closed launch: [`monitor.sh`](monitor.sh), [`monitor.mainnet.toml`](monitor.mainnet.toml), `scripts/monitor.py`. It reads owners, roles, Wasm, deposit cap, balances, multisigs and the Safe every 15 minutes and alerts. It holds no key and sends no transaction |
+| `agama-keeper-mainnet`, `agama-settler-mainnet` | **mainnet** | settle the vault without people while the partner is not in production: [`auto.sh`](auto.sh), `auto-keeper.mainnet.toml`, `auto-settler.mainnet.toml`, `scripts/auto.py`. One key each (`ROLE_KEY_TOML`) |
 | `agama-price-mainnet` | **mainnet** | publishes the CETES price once a day while the vault holds some: [`price.sh`](price.sh), [`price.mainnet.toml`](price.mainnet.toml), `scripts/bond_price.py`. Its one key, `AGV_REPORTER_TOML`, can only push prices, bounded by the oracle |
 
-`fly.mainnet.toml` and `watch.mainnet.toml` are the mainnet keeper and watchdog. They are not deployed: they start with the
+`fly.mainnet.toml` and `watch.mainnet.toml` are the mainnet keeper and watchdog for the partner's fund. They are not deployed: they start with the
 partner ([docs/MAINNET.md](../../docs/MAINNET.md)).
 
 ## Keeper (testnet)

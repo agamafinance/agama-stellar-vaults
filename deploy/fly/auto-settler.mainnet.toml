@@ -1,0 +1,27 @@
+# The mainnet settler while the partner is not in production (auto.sh). The other role runs on another app.
+#   fly deploy . --config deploy/fly/auto-settler.mainnet.toml --dockerfile deploy/fly/Dockerfile --ha=false
+app = "agama-settler-mainnet"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 120
+
+[experimental]
+  cmd = ["/app/auto.sh"]
+
+[env]
+  DATA = "/data"
+  DEP = "deployments/mainnet.json"
+  INTERVAL = "120"
+  PROPOSE_EVERY = "300"
+  ROLE = "settler"
+
+[mounts]
+  source = "auto_settler_state"
+  destination = "/data"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

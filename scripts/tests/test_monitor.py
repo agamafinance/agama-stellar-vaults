@@ -48,12 +48,16 @@ class Judge(unittest.TestCase):
                 ("closed.short", "the vault holds", {"invested": 14 * ONE}),
                 ("bond.late", "the bond price", {"now": 1001 + monitor.BOND_LATE}),
                 ("bond.late", "the bond price", {"now": 1001 + 3 * monitor.BOND_LATE, "live": None, "invested": 0}),
-                ("bond.halted", "the bond feed", {"bond_price": None, "live": None, "invested": 0}), ("closed.request", "", {"pending": ONE}), ("closed.deposit", "", {"deposits": ONE}),
+                ("bond.halted", "the bond feed", {"bond_price": None, "live": None, "invested": 0}), ("closed.request", "", {"pending": ONE, "pending_since": 2000 - 3601}),
+                ("closed.deposit", "", {"deposits": ONE, "deposits_since": 2000 - 3601}),
                 ("xlm.low", "", {"xlm": {"owner": 1.0}})):
             got = self.found(**over)
             self.assertEqual([c for c, _ in got], [code], over)
             self.assertTrue(got[0][1].startswith(what), got)
             self.assertIn(code, alert.CATALOG)
+
+    def test_a_recent_request_is_not_an_alert(self):
+        self.assertEqual(self.found(pending=ONE, pending_since=1990, deposits=ONE, deposits_since=1990), [])
 
     def test_one_side_unread_does_not_hide_the_other(self):
         only = {k: v for k, v in OK.items() if k == "ethereum"}
