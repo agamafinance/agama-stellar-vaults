@@ -198,8 +198,11 @@
       "operator": "GB5LBLAMEWZBOITOUDS43HOJ5GWZN74LBWXYZPRBWSSPVTXERLONOSKC",
       "oracle": "CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7"
     },
-    "etherfuseAdapter max_transit": "0",
-    "etherfuseAdapter loss_budget_bps": 10,
+    "etherfuseAdapter max_transit": "250000000",
+    "etherfuseAdapter loss_budget_bps": 50,
+    "etherfuseAdapter bonds": "2480291411",
+    "etherfuseAdapter usdc_in_transit": "0",
+    "etherfuseAdapter bonds_in_transit": "0",
     "etherfuseAdapter get_owner": "GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC",
     "privateCreditAdapter cap": {
       "cap_bps": 10000,
@@ -207,7 +210,7 @@
       "originator": "PARTNER"
     },
     "etherfuseAdapter cap": {
-      "cap_bps": 0,
+      "cap_bps": 1500,
       "jurisdiction": "MX",
       "originator": "EFUSE"
     },
@@ -232,7 +235,13 @@
       "floor_secs": 604800,
       "max_source_age": 3600,
       "min_interval": 300
-    },
-    "oracle bond price": null
+    }
+  },
+  "firstAllocation": {
+    "funded": true,
+    "bought": 3307055215,
+    "usdc": 200000000,
+    "sold": 826763804,
+    "done": 1798297659
   }
 }

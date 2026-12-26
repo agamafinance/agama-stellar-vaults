@@ -224,6 +224,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `bond.halted` | URGENT | Le prix de l'obligation Etherfuse est gelé | Le multisig vérifie le prix Etherfuse puis force_price. |
 | `bond.sources` | À surveiller | Les sources de prix Etherfuse ne sont pas d'accord | Rien si c'est ponctuel. |
 | `bond.stale` | À surveiller | Les sources de prix Etherfuse sont trop vieilles | Rien si c'est ponctuel. |
+| `bond.late` | URGENT | Le prix de l'obligation Etherfuse n'est plus publié | Vérifier l'app Fly agama-price-mainnet, ou lancer scripts/bond_price.py à la main. |
 | `bond.config` | À surveiller | Le flux de l'obligation attend une confirmation | Le multisig règle set_guard avec confirm à false. |
 | `keeper.down` | URGENT | Le keeper semble arrêté | fly status puis fly logs sur l'app du keeper ; redémarrer la machine. |
 | `config.secret` | URGENT | Un secret manque : la machine ne tourne pas | fly secrets set sur l'application concernée, puis redémarrer. |
@@ -247,7 +248,7 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `claim.failed` | À surveiller | Des versements aux déposants échouent | Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même plus tard. |
 | `closed.changed` | URGENT | Un réglage du système mainnet a changé | Si personne de l'équipe ne l'a fait, une clé est compromise : pause par le multisig, puis changer les clés. |
 | `closed.open` | URGENT | Les dépôts sont ouverts alors que le vault doit être fermé | Le multisig remet set_max_cap à 0. |
-| `closed.short` | URGENT | Le vault détient moins d'USDC que sa valeur | Le multisig met en pause, puis chercher la transaction qui a sorti les USDC. |
+| `closed.short` | URGENT | Le vault détient moins que sa valeur | Le multisig met en pause, puis chercher la transaction qui a sorti les USDC. |
 | `closed.paused` | À surveiller | Un contrat mainnet est en pause | Vérifier que c'est voulu ; sinon le multisig relance avec unpause. |
 | `closed.request` | À surveiller | Un retrait attend sur mainnet | Proposer la valeur, faire signer le règlement à deux signataires, puis remettre les USDC (docs/MAINNET.md, « Closed launch »). |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |

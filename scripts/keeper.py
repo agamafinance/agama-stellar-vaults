@@ -210,7 +210,38 @@ class Disagreement(Exception):
     pass
 
 
+class BondQuote(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def bond_quote(symbol):
+    """(price with 7 decimals, its time, sources kept): the median of Etherfuse's FX providers. Raises BondQuote."""
+    try:
+        req = urllib.request.Request(ETHERFUSE_COST.format(symbol=symbol), headers={"User-Agent": "agama-keeper"})
+        data = json.load(urllib.request.urlopen(req, timeout=15))
+    except Exception as e:
+        raise BondQuote(None, f"Etherfuse lookup failed ({str(e)[:120]})")
+    now = int(time.time())
+    srcs = [(float(v["token_cost_in_usd"]), int(v["updated_at"])) for v in (data.get("sources") or {}).values()
+            if float(v.get("token_cost_in_usd") or 0) > 0]
+    if not srcs:
+        raise BondQuote(None, "Etherfuse returned no source price")
+    prices = sorted(p for p, _ in srcs)
+    mid = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
+    kept = [t for p, t in srcs if abs(p - mid) * BPS <= BOND_SPREAD_BPS * mid]
+    if len(kept) < BOND_SOURCES_MIN:
+        raise BondQuote("bond.sources", f"{len(kept)}/{len(srcs)} Etherfuse sources within {BOND_SPREAD_BPS} bps of the "
+                                        f"median {mid}")
+    if now - max(kept) > BOND_SOURCE_MAX_AGE:
+        raise BondQuote("bond.stale", f"newest Etherfuse source is {(now - max(kept)) // 60} min old")
+    return round(mid * ONE), min(max(kept), now - 5), len(kept)
+
+
 class Keeper(epochs.Epochs):
+    bond_move_bps = 1  # bond_relay: a smaller move waits for the refresh
+
     def __init__(self, a):
         d = json.load(open(a.deployment))
         if os.environ.get("PARTNER_RPCS") and not a.rpcs:
@@ -642,39 +673,22 @@ class Keeper(epochs.Epochs):
         if self.view(oracle, "is_halted", "--asset", feed):
             self.alert("bond.halted", "bond: feed halted, the vault is frozen; owner must reprice it")
             return
-        symbol = self.d.get("bondSymbol", "CETES")
         try:
-            req = urllib.request.Request(ETHERFUSE_COST.format(symbol=symbol), headers={"User-Agent": "agama-keeper"})
-            data = json.load(urllib.request.urlopen(req, timeout=15))
-        except Exception as e:
-            self.log("WARN", f"bond: Etherfuse lookup failed ({str(e)[:120]}); next round")
+            price, ts, n = bond_quote(self.d.get("bondSymbol") or "CETES")
+        except BondQuote as e:
+            if not e.code:
+                self.log("WARN", f"bond: {e}; next round")
+            else:
+                self.alert(e.code, f"bond: {e}: not pushed")
             return
         now = int(time.time())
-        srcs = [(float(v["token_cost_in_usd"]), int(v["updated_at"])) for v in (data.get("sources") or {}).values()
-                if float(v.get("token_cost_in_usd") or 0) > 0]
-        if not srcs:
-            self.log("WARN", "bond: Etherfuse returned no source price")
-            return
-        prices = sorted(p for p, _ in srcs)
-        mid = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
-        kept = [(p, t) for p, t in srcs if abs(p - mid) * BPS <= BOND_SPREAD_BPS * mid]
-        if len(kept) < BOND_SOURCES_MIN:
-            self.alert("bond.sources", f"bond: {len(kept)}/{len(srcs)} Etherfuse sources within {BOND_SPREAD_BPS} bps of the "
-                              f"median {mid}: not pushed")
-            return
-        newest = max(t for _, t in kept)
-        if now - newest > BOND_SOURCE_MAX_AGE:
-            self.alert("bond.stale", f"bond: newest Etherfuse source is {(now - newest) // 60} min old: not pushed")
-            return
-        price = round(mid * ONE)
-        ts = min(newest, now - 5)
         lp, lt = int(last["price"]), int(last["timestamp"])
         if ts <= lt:
             self.log("INFO", f"bond: source time {ts} not after the last price's; nothing to push")
             return
-        moved = abs(price - lp) * BPS >= lp
+        moved = abs(price - lp) * BPS >= lp * self.bond_move_bps
         if not moved and now - lt < self.refresh:
-            self.log("INFO", f"bond: {price / ONE:.7f} vs on-chain {lp / ONE:.7f} (< 1 bp); nothing to push")
+            self.log("INFO", f"bond: {price / ONE:.7f} vs on-chain {lp / ONE:.7f} (< {self.bond_move_bps} bp); nothing to push")
             return
         if self.dry:
             self.log("INFO", f"bond: DRY-RUN would push {price / ONE:.7f} @ {ts}")
@@ -694,7 +708,7 @@ class Keeper(epochs.Epochs):
             self.alert("bond.config", "bond: the rise waits for a confirmer: the bond feed should be trusted "
                               "(set_guard confirm false)")
             return
-        self.log("INFO", f"bond: pushed {price / ONE:.7f} @ {ts} ({len(kept)} Etherfuse sources)")
+        self.log("INFO", f"bond: pushed {price / ONE:.7f} @ {ts} ({n} Etherfuse sources)")
 
     def sweep(self):
         if not (self.curator and self.operator):

@@ -17,11 +17,11 @@ import test_alert  # noqa: E402
 ONE = monitor.ONE
 D = {"network": "mainnet", "owner": "GO", "ownerSigners": ["A", "B", "C"], "ownerThreshold": 2,
      "settlerSigners": ["A", "B", "C"], "settlerThreshold": 2, "wasm": {"vault": "1"},
-     "settings": {"vault get_owner": "GO", "vault paused": False, "privateCreditAdapter bridge": {"mint_recipient": "safe"}},
+     "settings": {"vault get_owner": "GO", "vault paused": False, "etherfuseAdapter bonds": "100", "privateCreditAdapter bridge": {"mint_recipient": "safe"}},
      "treasury": {"watched": {"Safe threshold": 2, "Safe nonce": 0}}}
 MS = {"signers": {"A": 1, "B": 1, "C": 1, "GO": 0}, "thresholds": [2, 2, 2]}
 OK = {"settings": copy.deepcopy(D["settings"]), "wasm": {"vault": "1"}, "max_cap": 0, "usdc": 160 * ONE, "liquid": 160 * ONE,
-      "live": 160 * ONE, "supply": 160 * ONE, "pending": 0, "multisig": {"owner": MS, "settler": MS}, "xlm": {"owner": 5.0},
+      "live": 175 * ONE, "invested": 15 * ONE, "bond_price": {"timestamp": 1000}, "now": 2000, "supply": 160 * ONE, "pending": 0, "multisig": {"owner": MS, "settler": MS}, "xlm": {"owner": 5.0},
       "min_xlm": 1.5, "ethereum": {"Safe threshold": 2, "Safe nonce": 0}}
 
 
@@ -44,7 +44,11 @@ class Judge(unittest.TestCase):
                 ("closed.changed", "settler signers", {"multisig": {"owner": MS, "settler": extra}}),
                 ("closed.changed", "Safe nonce", {"ethereum": {"Safe threshold": 2, "Safe nonce": 1}}),
                 ("closed.open", "max_cap", {"max_cap": 1}), ("closed.short", "the vault holds", {"usdc": 159 * ONE}),
-                ("closed.short", "the vault holds", {"liquid": 0}), ("closed.request", "", {"pending": ONE}),
+                ("closed.short", "the vault holds", {"liquid": 0}),
+                ("closed.short", "the vault holds", {"invested": 14 * ONE}),
+                ("bond.late", "the bond price", {"now": 1001 + monitor.BOND_LATE}),
+                ("bond.late", "the bond price", {"now": 1001 + 3 * monitor.BOND_LATE, "live": None, "invested": 0}),
+                ("bond.halted", "the bond feed", {"bond_price": None, "live": None, "invested": 0}), ("closed.request", "", {"pending": ONE}),
                 ("xlm.low", "", {"xlm": {"owner": 1.0}})):
             got = self.found(**over)
             self.assertEqual([c for c, _ in got], [code], over)

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Watches the mainnet system while it is closed (docs/MAINNET.md, "Closed launch"): no fund, nothing invested, no key.
+"""Watches the mainnet system while it is closed (docs/MAINNET.md, "Closed launch"): no fund, no key.
 
     python3 scripts/monitor.py --deployment deployments/mainnet.json | python3 scripts/alert.py tee monitor
 
 One round compares with the deployment file: owners, roles, every setting, the code of each contract, the bridge's
-recipient, the oracle's feeds (no price is open), the two Stellar multisigs, and on Ethereum the Safe's owners, threshold,
-modules, guard and nonce. It checks that deposits are closed, that the vault holds its value in free USDC and that nobody
-waits for an exit. The keeper and the watchdog replace it once the partner is in production.
+recipient, the oracle's feeds (the fund share's is closed), the two Stellar multisigs, and on Ethereum the Safe's owners,
+threshold, modules, guard and nonce. It checks that deposits are closed, that the vault's free USDC and its Stablebonds
+make up its value, that the bond price is fresh and that nobody waits for an exit. The keeper and the watchdog replace it once the partner is in production.
 """
 import argparse
 import json
@@ -17,6 +17,8 @@ import time
 import stellar_ms
 
 ONE = 10_000_000
+BOND_LATE = 36 * 3600  # the price is pushed once a day, the adapter refuses it after 3 days
+BOND_NOISE = 100_000  # 0.01 USDC: a price pushed between two reads
 BLIND = 3  # exit code: something could not be read, so this round vouches for nothing
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--deployment", required=True)
@@ -47,7 +49,8 @@ VIEWS = {
     "allocationEngine": ("curator", "guardian", "adapters", "reserve_floor_bps", "paused", "get_owner"),
     "oracle": ("guardian", "confirmer", "get_owner"),
     "privateCreditAdapter": ("config", "bridge", "transmitter", "loss_budget_bps", "units", "in_transit", "get_owner"),
-    "etherfuseAdapter": ("config", "max_transit", "loss_budget_bps", "get_owner"),
+    "etherfuseAdapter": ("config", "max_transit", "loss_budget_bps", "bonds", "usdc_in_transit", "bonds_in_transit",
+                         "get_owner"),
 }
 SAFE_GUARD = "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8"  # keccak("guard_manager.guard.address")
 
@@ -67,9 +70,16 @@ def judge(d, seen):
             changed(f"{name} code", h, d["wasm"][name])
         if seen["max_cap"] != 0:
             out.append(("closed.open", f"max_cap is {seen['max_cap'] / ONE:,.2f} USDC: the vault takes deposits"))
-        if seen["usdc"] + 10 < seen["live"] or seen["liquid"] + 10 < seen["live"]:
-            out.append(("closed.short", f"the vault holds {seen['usdc'] / ONE:,.7f} USDC ({seen['liquid'] / ONE:,.7f} free) for "
-                                        f"{seen['live'] / ONE:,.7f} of value"))
+        # live is None when the adapter's price is too old: said below, and nothing to compare with
+        if seen["live"] is not None and min(seen["usdc"], seen["liquid"]) + seen["invested"] + BOND_NOISE < seen["live"]:
+            out.append(("closed.short", f"the vault holds {seen['usdc'] / ONE:,.7f} USDC ({seen['liquid'] / ONE:,.7f} free) and "
+                                        f"{seen['invested'] / ONE:,.7f} of bonds for {seen['live'] / ONE:,.7f} of value"))
+        if d["settings"]["etherfuseAdapter bonds"] not in (None, "0"):
+            if seen["bond_price"] is None:
+                out.append(("bond.halted", "the bond feed gives no price: the vault cannot be valued"))
+            elif seen["now"] - int(seen["bond_price"]["timestamp"]) > BOND_LATE:
+                out.append(("bond.late", f"the bond price is {(seen['now'] - int(seen['bond_price']['timestamp'])) // 3600} h "
+                                         "old, refused after 72 h: scripts/bond_price.py does not publish it"))
         if seen["pending"]:
             out.append(("closed.request", f"{seen['pending'] / ONE:,.2f} agUSD of redemptions wait: propose, sign, claim"))
         for role, s in seen["multisig"].items():
@@ -102,14 +112,25 @@ def settings(d, view):
         name = "fund share" if "Other" in feed else "bond"
         s[f"oracle {name} feed"] = view(c["oracle"], "feed_config", "--asset", json.dumps(feed))
         s[f"oracle {name} guard"] = view(c["oracle"], "guard", "--asset", json.dumps(feed))
-        s[f"oracle {name} price"] = view(c["oracle"], "lastprice", "--asset", json.dumps(feed))
+        if name == "fund share":  # closed; the bond's moves every day (read_stellar)
+            s[f"oracle {name} price"] = view(c["oracle"], "lastprice", "--asset", json.dumps(feed))
     return s
 
 
 def read_stellar(a, d):
     net, c, view = d["network"], d["contracts"], viewer(d)
     v = c["vault"]
-    s = {"settings": settings(d, view), "max_cap": int(view(v, "max_cap")), "live": int(view(v, "live_valuation")),
+    price = view(c["oracle"], "lastprice", "--asset", json.dumps({"Stellar": d["bond"]}))
+
+    def value(cid, fn):  # fails when the bond price is missing or too old: judge says so, any other failure is a blind round
+        try:
+            return int(view(cid, fn))
+        except Exception:
+            if price and time.time() - int(price["timestamp"]) < BOND_LATE:
+                raise
+            return None
+    s = {"settings": settings(d, view), "max_cap": int(view(v, "max_cap")), "live": value(v, "live_valuation"),
+         "invested": value(c["etherfuseAdapter"], "total_value") or 0, "bond_price": price, "now": int(time.time()),
          "liquid": int(view(v, "liquid_assets")), "usdc": int(view(d["usdc"], "balance", "--id", v)), "min_xlm": a.min_xlm,
          "supply": int(view(v, "total_supply")), "pending": int(view(v, "pending_shares")),
          "wasm": {n: retry(wasm, net, cid) for n, cid in c.items()}, "multisig": {}, "xlm": {}}
@@ -171,12 +192,13 @@ def main():
     for code, msg in bad:
         say("ALERT", f"[{code}] {msg}")
     if "settings" in s:
-        say("INFO", f"monitor: {len(bad)} problem(s); {s['usdc'] / ONE:,.2f} USDC in the vault, {s['supply'] / ONE:,.2f} agUSD, "
+        say("INFO", f"monitor: {len(bad)} problem(s); {s['usdc'] / ONE:,.2f} USDC in the vault, "
+                    f"{s['invested'] / ONE:,.2f} in bonds, {s['supply'] / ONE:,.2f} agUSD, "
                     f"deposits {'closed' if not s['max_cap'] else 'OPEN'}, {len(s['settings'])} settings and the Safe checked, "
                     f"lowest XLM {min(s['xlm'].values()):,.1f}")
         if a.status:
             with open(a.status, "w") as f:
-                json.dump({"time": int(time.time()), "total": s["live"] / ONE, "liquid": s["usdc"] / ONE,
+                json.dump({"time": int(time.time()), "total": (s["live"] or s["usdc"]) / ONE, "liquid": s["usdc"] / ONE,
                            "supply": s["supply"] / ONE, "xlm": s["xlm"]}, f)
     return BLIND if blind else 0
 
