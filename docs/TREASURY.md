@@ -95,8 +95,8 @@ Sepolia prices code storage far above what Foundry simulates (the node estimates
 creation), hence the gas multiplier; only the gas used is paid. If a transaction stays pending with a fee under the
 base fee, resend it with the same nonce.
 
-On mainnet the owners are three keys of the team, software keys during the closed launch and hardware wallets before the
-vault opens ([MAINNET.md](MAINNET.md)). The partner must KYC the Safe's address: the matching
+On mainnet the owners are three keys of the team, software keys for now and hardware wallets before the
+cap is raised ([MAINNET.md](MAINNET.md)). The partner must KYC the Safe's address: the matching
 engine requires a KYC'd receiver, and its interface supports a Safe (`setApprovedSigner` is meant for it; Agama posts
 as the payer, so no signer is needed).
 

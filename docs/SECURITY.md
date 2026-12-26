@@ -129,7 +129,7 @@ Mainnet runs since 2026-12-23, and takes deposits since 2026-12-26 up to 1,000 U
 
 - the independent audit, and a redeployment with its fixes (the contracts are not upgradeable);
 - Certora and Scout runs on the asynchronous vault;
-- signers on hardware wallets, held by three people;
+- signers on hardware wallets;
 - the partner's production contracts, KYC of the mainnet Safe, the bot's policy (`UpdatePolicy`), the opening of the fund
   price, then the keeper and the watchdog on mainnet and a small round trip in the fund.
 
@@ -441,9 +441,8 @@ Open, by decision:
 - The Etherfuse adapter now has the private-credit protections (see "Etherfuse parity" below); its cap stays 0% until
   the multisig decides otherwise (the keeper's `bond_relay` pushes its price since the sixteenth pass). See [GOVERNANCE.md](GOVERNANCE.md).
 - Testnet keys: the three Stellar signers and the three Safe owners each sit on one machine, so testnet multisigs
-  show the flow, not the protection. The Safe bot key now lives in its own file, apart from the owners'. Mainnet
-  is in the same state during the closed launch ([MAINNET.md](MAINNET.md)); before the cap is raised: hardware wallets held apart,
-  the bot key never next to owner keys.
+  show the flow, not the protection. The Safe bot key now lives in its own file, apart from the owners'. Mainnet's
+  signers move to hardware wallets before the cap is raised ([MAINNET.md](MAINNET.md)).
 - Hot keys: the guardian is on its own Fly app (London, guardian key only), the GitHub fallback's signers are behind
   the protected `keeper` environment (maintainer approval, `main` only), and both Fly machines ping healthchecks.io
   every round. Mainnet: no curator, operator or partner key on the keeper machine.

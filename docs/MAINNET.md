@@ -78,12 +78,12 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
 - **No fund price is opened**, so no fund share can be booked. Apart from the Etherfuse position
   below, the money stays in the vault. The curator
   key could still move the USDC to the private-credit adapter (its cap is 100%), and the operator key burn it to our own
-  Safe: not a theft, but exits would wait for its return. Both keys are off every machine, and the monitoring reports it
+  Safe: not a theft, but exits would wait for its return. Neither key is on a server, and the monitoring reports it
   (`closed.short`).
 - **A request that waits over an hour** (`closed.deposit`, `closed.request`): the two servers below are looked at first.
   `scripts/settle_now.py` settles by hand if they are down.
-- **Signing keys are software keys on one computer** (`softwareSigners`): 2-of-3 in form, one point of failure in fact.
-  Three people with hardware wallets replace them before the cap is raised (`scripts/change_signers.py`).
+- **The signing keys are software keys for now** (`softwareSigners`), weaker than hardware wallets, which replace them before
+  the cap is raised (`scripts/change_signers.py`).
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
 
 To open later: the partner's addresses, `treasury.adapter32` then `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
@@ -120,8 +120,7 @@ way out (`scripts/first_allocation.py`, rehearsed on testnet the same day; every
 The owner multisig set the deposit cap to **1,000 USDC for the whole vault**, the team's 160 included (`maxCap` in
 `deployments/mainnet.json`). Anyone can deposit under it: the vault has no list of depositors and no limit per person.
 
-- Known and accepted at this size: no external audit, the three signing keys on one team computer, settlement keys on
-  servers. The cap stays small until hardware signers and the audit.
+- Known and accepted at this size: no external audit, software signing keys, settlement keys on servers. The cap stays small until hardware signers and the audit.
 - Settled automatically, usually within half an hour (next section). There is no guaranteed delay. A request can be
   cancelled until a value is proposed.
 - Tried the same day from an ordinary account: [deposit request of 5 USDC](https://stellar.expert/explorer/public/tx/af8dfec6774f0dc382a3b78ef825184e07974c01f8c5a7b0d1a2ea518d2a7057), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/0fa833e35787a7abe2537cfde0452eb45fd747a644b85c34397b134d217f03be), [withdrawal request of 2 agUSD](https://stellar.expert/explorer/public/tx/f95831cd410f7f3b1be23b9892b9a4353f06f7e6c0c2c6d2ae376bb65c006743), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/ffeef763b0ff3c5877321cead4b2b0250359123e0ef52e3791a9c872efeeac15), [uSDC paid out](https://stellar.expert/explorer/public/tx/a3d896bb1a1950d07c79998521e48ccf0970a6670443df5f3bbe5e782cb9eec0).
@@ -159,7 +158,7 @@ Two servers run `scripts/auto.py` every two minutes, one key each:
 
 ## Needed from the team
 
-1. Three hardware wallets, held by three people. The same three devices can sign for the Stellar owner multisig, the
+1. Three hardware wallets. The same devices can sign for the Stellar owner multisig, the
    settler multisig (another Stellar account, so a settlement never touches the owner's) and the Safe, 2 of 3 each.
    The bot, relayer, guardian, reporter, keeper, curator and operator keys are new hot keys, never testnet ones.
    Two signers must be reachable within hours of the weekly NAV.
