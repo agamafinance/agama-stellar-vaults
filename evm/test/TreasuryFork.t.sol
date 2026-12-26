@@ -92,9 +92,16 @@ interface ITokenMessenger {
 
 /// Deploys the treasury on a Sepolia fork against the partner's dedicated set, the Uniswap pool and CCTP, runs a
 /// full cycle as the bot through Roles, and checks that every way out of the policy is refused.
+interface IPool {
+    function slot0() external view returns (uint160, int24, uint16, uint16, uint16, uint8, bool);
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+}
+
 /// Skipped unless SEPOLIA_RPC_URL is set.
 contract TreasuryForkTest is Test {
     bytes32 constant ROLE = "agama-cycle";
+    address constant POOL = 0x701070BFc2e2373608F8f3052beD002D3F285674; // AUSD/USDC, fee 100, the dedicated set's
     uint8 constant BID = 0;
     uint8 constant ASK = 1;
 
@@ -132,6 +139,24 @@ contract TreasuryForkTest is Test {
         vm.prank(A.PARTNER_OPERATOR);
         IKyc(A.KYC).mint(safe, uint256(uint160(safe)));
         deal(A.USDC, safe, 2_000e6);
+        _poolAtPar();
+    }
+
+    /// The live testnet pool drifts with use, past the 10 bps a swap may lose. Swaps it back to 1:1 on the fork.
+    function _poolAtPar() internal {
+        (uint160 price,,,,,,) = IPool(POOL).slot0();
+        uint160 par = uint160(1 << 96); // both tokens have 6 decimals
+        if (price == par) return;
+        // over par, token0 is sold until the price is back; under it, token1
+        address tin = price > par ? IPool(POOL).token0() : IPool(POOL).token1();
+        address tout = tin == A.USDC ? A.AUSD : A.USDC;
+        uint256 amount = 10_000_000e6;
+        deal(tin, address(this), amount);
+        IERC20(tin).approve(A.SWAP_ROUTER, amount);
+        IRouter(A.SWAP_ROUTER)
+            .exactInputSingle(IRouter.ExactInputSingleParams(tin, tout, 100, address(this), amount, 0, par));
+        (price,,,,,,) = IPool(POOL).slot0();
+        assertEq(price, par, "pool at par");
     }
 
     modifier onlyFork() {
