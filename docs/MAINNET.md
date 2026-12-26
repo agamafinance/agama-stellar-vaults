@@ -1,6 +1,6 @@
 # Mainnet launch
 
-**The system is on Stellar mainnet since 2026-12-23, open to deposits since 2026-12-26 up to 1,000 USDC for the
+**The system is on Stellar mainnet since 2026-12-23, open to deposits since 2026-12-26 up to 5,000 USDC for the
 whole vault.** This file says what is deployed, what is
 still missing to open it, and in which order. The testnet system runs the same code end to end (docs/GOVERNANCE.md,
 docs/NAV_PROTECTION.md), with the partner's side of the fund played by the team.
@@ -82,11 +82,12 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
   (`closed.short`).
 - **A request that waits over an hour** (`closed.deposit`, `closed.request`): the two servers below are looked at first.
   `scripts/settle_now.py` settles by hand if they are down.
-- **The signing keys are software keys for now** (`softwareSigners`), weaker than hardware wallets, which replace them before
-  the cap is raised (`scripts/change_signers.py`).
+- **The signers are three hardware wallets since 2026-12-26**, on the owner account ([transaction](https://stellar.expert/explorer/public/tx/baad842107dfd2e44f6d89f5e8f34c72d48bd8311c74ae36a99f9de6a9ef8519)) and the
+  Safe ([transaction](https://etherscan.io/tx/0x15c25c5454dec42eaaa6f75b3247b40ca633f3b46b580b2f717fca9d6e175ae8)). The software keys used for the launch are refused since.
+  `scripts/change_signers.py replace`, `evm/script/ReplaceOwners.s.sol`.
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
 
-To open later: the partner's addresses, `treasury.adapter32` then `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
+To open later: the partner's addresses, `treasury.adapter32` then `UpdatePolicy`, `force_price`, audit fixes, keeper and watchdog
 machines, a small round trip in the fund, then `set_max_cap`.
 
 ## First allocation, 2026-12-26
@@ -117,10 +118,11 @@ way out (`scripts/first_allocation.py`, rehearsed on testnet the same day; every
 
 ## Open with a small cap, 2026-12-26
 
-The owner multisig set the deposit cap to **1,000 USDC for the whole vault**, the team's 160 included (`maxCap` in
+The owner multisig set the deposit cap to 1,000 USDC, then to **5,000 USDC for the whole vault**
+([transaction](https://stellar.expert/explorer/public/tx/d40b1c0c0e3f875a848cb770cd9ab984cb66d5946371fb73b0e8c56e52ada163)), the team's 160 included (`maxCap` in
 `deployments/mainnet.json`). Anyone can deposit under it: the vault has no list of depositors and no limit per person.
 
-- Known and accepted at this size: no external audit, software signing keys, settlement keys on servers. The cap stays small until hardware signers and the audit.
+- Known and accepted at this size: no external audit, settlement keys on servers. The cap stays small until the audit.
 - Settled automatically, usually within half an hour (next section). There is no guaranteed delay. A request can be
   cancelled until a value is proposed.
 - Tried the same day from an ordinary account: [deposit request of 5 USDC](https://stellar.expert/explorer/public/tx/af8dfec6774f0dc382a3b78ef825184e07974c01f8c5a7b0d1a2ea518d2a7057), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/0fa833e35787a7abe2537cfde0452eb45fd747a644b85c34397b134d217f03be), [withdrawal request of 2 agUSD](https://stellar.expert/explorer/public/tx/f95831cd410f7f3b1be23b9892b9a4353f06f7e6c0c2c6d2ae376bb65c006743), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/ffeef763b0ff3c5877321cead4b2b0250359123e0ef52e3791a9c872efeeac15), [uSDC paid out](https://stellar.expert/explorer/public/tx/a3d896bb1a1950d07c79998521e48ccf0970a6670443df5f3bbe5e782cb9eec0).

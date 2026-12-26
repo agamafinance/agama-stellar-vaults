@@ -18,8 +18,7 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
   set_adapter_cap --adapter $ETHERFUSE --cap_bps 2000
 ```
 
-On mainnet, for now, the signers are software keys, weaker than hardware wallets
-([MAINNET.md](MAINNET.md)). Hardware wallets replace them before the cap is raised: `invoke
+On mainnet the signers are three hardware wallets since 2026-12-26 ([MAINNET.md](MAINNET.md)): `invoke
 --build-only` then prints the simulated, unsigned XDR, each signer
 signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them sends it.
 
@@ -75,7 +74,7 @@ applies to the owner too: `force_price` first when the oracle does not show the 
 | `set_guardrails`, `set_guardrails_active` | +100% / −50% a year, active | basis points a year since the last settlement |
 | `set_max_nav_gap_bps` | 50 | 10000 = no cross-check |
 | `set_redeem_cherry_pick` | on | |
-| `set_max_cap` | none on testnet; **1,000 USDC on mainnet**, 0 until 2026-12-26 | 0 closes deposits, exits stay open |
+| `set_max_cap` | none on testnet; **5,000 USDC on mainnet**, 0 until 2026-12-26 | 0 closes deposits, exits stay open |
 | `set_min_deposit`, `set_min_redeem` | 1 USDC, 1 agUSD | not negative; a high `min_redeem` keeps small holders out of redemptions |
 | `set_fee_rates` | every rate 0 | management 5% a year, performance 30%, entry 2%, exit 2%, haircut 2% |
 
