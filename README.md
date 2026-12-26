@@ -3,7 +3,7 @@
 Private credit yield vaults on Stellar, built on standards so they are simple to audit.
 
 > **Status.** Deployed on Stellar mainnet on 2026-12-23, open to deposits since
-> 2026-12-26 up to 1,000 USDC for the whole vault. Not audited yet. It holds
+> 2026-12-26 up to 5,000 USDC for the whole vault. Not audited yet. It holds
 > the team's own USDC, of which about 15 are in Etherfuse CETES ([first allocation](docs/MAINNET.md#first-allocation-2026-12-26)). [Addresses](docs/MAINNET.md) · [App](https://app.agama.finance/stellar) ·
 > [Documentation](https://docs.agama.finance)
 

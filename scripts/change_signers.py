@@ -12,6 +12,9 @@ The accounts, their addresses and the contracts do not change, only who signs. T
 ones by the old ones; the old ones are removed by a transaction the new devices sign. So a device that cannot sign shows
 before the old keys go, and the accounts are never without 2 working signers. Between them, the owner's and the
 settler's transactions must be signed by all three devices.
+
+`replace` does both in one transaction of the old signers: only for addresses known to be able to sign, since nothing
+proves it before the old keys go.
 """
 import argparse
 import json
@@ -20,10 +23,10 @@ import stellar_ms
 
 ROLES = ("owner", "settler")
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-ap.add_argument("cmd", choices=["add", "remove", "check"])
+ap.add_argument("cmd", choices=["add", "remove", "replace", "check"])
 ap.add_argument("--deployment", required=True)
 ap.add_argument("--new", required=True, help="the new signers' addresses, comma-separated")
-ap.add_argument("--sign", help="add: identities of two of the current signers")
+ap.add_argument("--sign", help="add, replace: identities of two of the current signers")
 ap.add_argument("--out", default=".", help="remove: directory for the transactions to sign")
 ap.add_argument("--i-mean-mainnet", action="store_true")
 
@@ -47,22 +50,24 @@ def main():
     known = {d[k] for k in d if isinstance(d[k], str)}
     if len(set(new)) != 3 or any(len(x) != 56 or x[0] != "G" for x in new) or known & set(new):
         raise SystemExit("three different G... addresses, none already used by the system")
-    if net == "mainnet" and a.cmd == "add" and not a.i_mean_mainnet:
+    if net == "mainnet" and a.cmd in ("add", "replace") and not a.i_mean_mainnet:
         raise SystemExit("mainnet: add --i-mean-mainnet")
     for role in (r for r in ROLES if d.get(f"{r}Threshold")):  # a settler that is one key has no signers
         acc, old = d[role], [s for s in d[f"{role}Signers"] if s not in new]
         now = stellar_ms.show(acc, net)
         live = {k for k, w in now["signers"].items() if w}
-        if a.cmd == "add":
-            missing = [s for s in new if s not in live]
-            if not missing:
-                print(f"{role}: already there")
+        if a.cmd in ("add", "replace"):
+            change = [(s, 1) for s in new if s not in live]
+            if a.cmd == "replace":
+                change += [(s, 0) for s in old if s in live]
+            if not change:
+                print(f"{role}: nothing to do")
                 continue
-            tx = options(net, acc, [(s, 1) for s in missing])
+            tx = options(net, acc, change)
             for k in a.sign.split(","):
                 tx = stellar_ms.sh(["stellar", "tx", "sign", "--network", net, "--sign-with-key", k], stdin=tx)
             res = json.loads(stellar_ms.sh(["stellar", "tx", "send", "--network", net], stdin=tx))
-            print(f"{role}: 3 signers added, {res.get('status')} {res.get('tx_hash')}")
+            print(f"{role}: {len(change)} changes, {res.get('status')} {res.get('tx_hash')}")
         elif a.cmd == "remove":
             if not set(new) <= live:
                 raise SystemExit(f"{role}: add the new signers first")
