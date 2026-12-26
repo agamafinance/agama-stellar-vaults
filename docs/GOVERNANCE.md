@@ -18,7 +18,7 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
   set_adapter_cap --adapter $ETHERFUSE --cap_bps 2000
 ```
 
-On mainnet the signers are three hardware wallets since 2026-12-26 ([MAINNET.md](MAINNET.md)): `invoke
+On mainnet the signers are three hardware wallets held by three people since 2026-12-26 ([MAINNET.md](MAINNET.md)): `invoke
 --build-only` then prints the simulated, unsigned XDR, each signer
 signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them sends it.
 
