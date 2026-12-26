@@ -63,9 +63,10 @@ class Position(unittest.TestCase):
         self.assertEqual(k.codes, {"valuation.mismatch"})
 
     def test_a_refused_simulation_is_tried_again_a_sent_one_is_not(self):
-        for err, calls in (("Simulating transaction…\n error: Request rejected `429`", 2),
+        for err, calls in (("Simulating transaction…\n error: Request rejected `429`", 2), ("error: Request rejected `429`", 2),
                            ("Simulating transaction…\nSigning transaction\n error: Request rejected `429`", 1)):
             k = self.check()
+            k.net = "mainnet"
             with mock.patch.object(keeper.Keeper, "call", side_effect=[RuntimeError(err), "ok"]) as sent, \
                     mock.patch("auto.time.sleep"):
                 try:
@@ -73,6 +74,18 @@ class Position(unittest.TestCase):
                 except RuntimeError:
                     pass
             self.assertEqual(sent.call_count, calls)
+            self.assertEqual(k.net, "mainnet")
+
+    def test_a_proposal_that_never_left_is_forgotten(self):
+        for err, kept in (("error: Request rejected `429`", False), ("Signing transaction\n error: Request rejected `429`", True)):
+            k = self.check()
+
+            def fail(self, *a):
+                self.s["proposal"] = {"total": 1}
+                raise RuntimeError(err)
+            with mock.patch.object(keeper.Keeper, "send_proposal", fail), self.assertRaises(RuntimeError):
+                k.send_proposal(1, "why")
+            self.assertEqual(k.s["proposal"] is not None, kept)
 
     def test_a_429_goes_to_another_provider(self):
         bad, good = mock.Mock(returncode=1, stderr="error: Request rejected `429`", stdout=""), mock.Mock(returncode=0, stdout="7")
