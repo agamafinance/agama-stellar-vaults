@@ -25,6 +25,11 @@ BOND_GAP_BPS = 100  # the price is pushed once a day, or when it moved by 50 bps
 BOND_MAX_AGE = 36 * 3600
 
 
+def not_sent(e):
+    """stellar-cli says "Signing transaction" before it sends anything."""
+    return "`429`" in str(e) and not any(s in str(e) for s in ("Signing", "Sending", "submitted"))
+
+
 class Auto(keeper.Keeper):
     def __init__(self, a):
         self.d = d = json.load(open(a.deployment))
@@ -51,17 +56,30 @@ class Auto(keeper.Keeper):
         self.why = "not checked"
 
     def call(self, source, contract, fn, *args, send=True, once=False):
-        """A transaction refused with a 429 while it was only being simulated was not sent: it can be tried again."""
-        for n in range(4):
-            try:
-                return super().call(source, contract, fn, *args, send=send, once=once)
-            except RuntimeError as e:
-                err = str(e)
-                if not once or n == 3 or "`429`" not in err or "Simulating" not in err or any(
-                        s in err for s in ("Signing", "Sending", "Submitting")):
-                    raise
-                self.log("INFO", f"{fn}: the RPC refused the simulation (429), tried again")
-                time.sleep(10 * (n + 1))
+        """A transaction the RPC refused (429) before it was signed was not sent: it is tried again on another provider."""
+        net = self.net
+        try:
+            for n in range(5):
+                try:
+                    return super().call(source, contract, fn, *args, send=send, once=once)
+                except RuntimeError as e:
+                    if not once or n == 4 or not not_sent(e):
+                        raise
+                    self.log("INFO", f"{fn}: refused by the RPC before it was signed (429), tried again elsewhere")
+                    self.net = keeper.elsewhere(["--network", self.net])[1]
+                    time.sleep(4 * (n + 1))
+        finally:
+            self.net = net
+
+    def send_proposal(self, total, why, old=None):
+        """A proposal that never left is forgotten: the next round proposes again instead of waiting for it to land."""
+        before = dict(old) if old else None
+        try:
+            super().send_proposal(total, why, old)
+        except RuntimeError as e:
+            if not_sent(e):
+                self.s["proposal"] = before
+            raise
 
     def position(self):
         """Whether every price in the vault's value can be verified here. Sets `nav`, which the steps wait for."""
