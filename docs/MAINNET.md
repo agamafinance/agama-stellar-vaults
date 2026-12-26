@@ -82,7 +82,7 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
   (`closed.short`).
 - **A request that waits over an hour** (`closed.deposit`, `closed.request`): the two servers below are looked at first.
   `scripts/settle_now.py` settles by hand if they are down.
-- **The signers are three hardware wallets since 2026-12-26**, on the owner account ([transaction](https://stellar.expert/explorer/public/tx/baad842107dfd2e44f6d89f5e8f34c72d48bd8311c74ae36a99f9de6a9ef8519)) and the
+- **The signers are three hardware wallets held by three people since 2026-12-26**, on the owner account ([transaction](https://stellar.expert/explorer/public/tx/baad842107dfd2e44f6d89f5e8f34c72d48bd8311c74ae36a99f9de6a9ef8519)) and the
   Safe ([transaction](https://etherscan.io/tx/0x15c25c5454dec42eaaa6f75b3247b40ca633f3b46b580b2f717fca9d6e175ae8)). The software keys used for the launch are refused since.
   `scripts/change_signers.py replace`, `evm/script/ReplaceOwners.s.sol`.
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
