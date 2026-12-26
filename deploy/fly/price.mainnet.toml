@@ -1,0 +1,25 @@
+# Publishes the CETES price on MAINNET while the vault holds some and the keeper does not run (price.sh).
+#   fly deploy . --config deploy/fly/price.mainnet.toml --dockerfile deploy/fly/Dockerfile --ha=false
+app = "agama-price-mainnet"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[experimental]
+  cmd = ["/app/price.sh"]
+
+[env]
+  DATA = "/data"
+  DEP = "deployments/mainnet.json"
+  INTERVAL = "3600"
+
+[mounts]
+  source = "price_state_mainnet"
+  destination = "/data"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
