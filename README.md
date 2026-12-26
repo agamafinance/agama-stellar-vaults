@@ -2,8 +2,8 @@
 
 Private credit yield vaults on Stellar, built on standards so they are simple to audit.
 
-> **Status.** Deployed on Stellar mainnet on 2026-12-23, closed to outside deposits. Not audited yet, and nothing is
-> invested: the vault holds the team's own USDC. [Addresses](docs/MAINNET.md) · [App](https://app.agama.finance/stellar) ·
+> **Status.** Deployed on Stellar mainnet on 2026-12-23, closed to outside deposits. Not audited yet. It holds
+> the team's own USDC, of which about 15 are in Etherfuse CETES ([first allocation](docs/MAINNET.md#first-allocation-2026-12-26)). [Addresses](docs/MAINNET.md) · [App](https://app.agama.finance/stellar) ·
 > [Documentation](https://docs.agama.finance)
 
 Users deposit USDC and receive **agUSD**, the vault share. agUSD is a **SEP-56** tokenized vault
@@ -18,7 +18,7 @@ flowchart LR
         V["agUSD Vault<br/>SEP-56 + SEP-41<br/>requests settled at a valuation"]
         E["Allocation Engine<br/>reserve floor · caps"]
         PC["Private credit adapter<br/>cap 100%"]
-        EF["Etherfuse adapter<br/>Stablebonds · cap 0%"]
+        EF["Etherfuse adapter<br/>Stablebonds · cap 15%"]
         O["Agama Oracle · SEP-40<br/>fund share + bond feeds"]
         P["Soroswap pool<br/>agUSD / USDC"]
     end
@@ -53,7 +53,7 @@ flowchart LR
 | Allocation Engine | `contracts/allocation-engine` | OZ `Ownable`, `Pausable` |
 | Oracle | `contracts/oracle` | SEP-40, OZ `Ownable` |
 | Private credit adapter | `adapters/private-credit` | `StrategyAdapter`, reads SEP-40 |
-| Etherfuse Stablebond adapter (0% cap) | `adapters/etherfuse` | `StrategyAdapter`, reads SEP-40 |
+| Etherfuse Stablebond adapter (15% cap on mainnet, about 15 USDC invested) | `adapters/etherfuse` | `StrategyAdapter`, reads SEP-40 |
 | Shared interfaces | `crates/agama-interfaces` | SEP-40 types, adapter / engine / vault clients |
 
 - Mainnet, what is deployed and what is left to open it: [`docs/MAINNET.md`](docs/MAINNET.md)

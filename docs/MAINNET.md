@@ -55,7 +55,7 @@ deployer's account, [`GDZRRIDJ…HFFC`](https://stellar.expert/explorer/public/a
 | Allocation engine | [`CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG`](https://stellar.expert/explorer/public/contract/CBDJUOSMMHXS3XK4SXNGVHF6V3FKITLAHWWDRVXKQM4ALFBYYK4HP2EG) |
 | Oracle | [`CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7`](https://stellar.expert/explorer/public/contract/CBZEYENET5OUY2UV4EYGFNDTKUG2BPAWC25EYKDGYOSAIZE4O7GNC2M7) |
 | Private credit adapter | [`CAJDX4B5NR33A73RR5EJCWUX2CFLREJ7ECFZ7RQLOYSHGQK6UFBUYUI3`](https://stellar.expert/explorer/public/contract/CAJDX4B5NR33A73RR5EJCWUX2CFLREJ7ECFZ7RQLOYSHGQK6UFBUYUI3) |
-| Etherfuse adapter (0% cap) | [`CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN`](https://stellar.expert/explorer/public/contract/CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN) |
+| Etherfuse adapter (15% cap) | [`CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN`](https://stellar.expert/explorer/public/contract/CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN) |
 | Soroswap pool | [`CDHHJIN2QU6IH2HJ5UFJ7L2663DXNUZ63Z3EQZIE3ULTIS6PGEVIJRKA`](https://stellar.expert/explorer/public/contract/CDHHJIN2QU6IH2HJ5UFJ7L2663DXNUZ63Z3EQZIE3ULTIS6PGEVIJRKA) |
 | Owner, 2 of 3 | [`GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC`](https://stellar.expert/explorer/public/account/GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC) |
 | Settler, 2 of 3 | [`GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE`](https://stellar.expert/explorer/public/account/GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE) |
@@ -73,7 +73,8 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
 - **Deposits: closed.** The cap is set to the team's deposit before the vault can take any, then to 0; only the owner
   multisig can raise it. The Soroswap pool is public: anyone can buy its few agUSD, then ask the vault for USDC
   (`closed.request`), which the team settles by hand.
-- **No fund price is opened**, so no fund share can be booked. The money stays in the vault and earns nothing. The curator
+- **No fund price is opened**, so no fund share can be booked. Apart from the Etherfuse position
+  below, the money stays in the vault. The curator
   key could still move the USDC to the private-credit adapter (its cap is 100%), and the operator key burn it to our own
   Safe: not a theft, but exits would wait for its return. Both keys are off every machine, and the monitoring reports it
   (`closed.short`).
@@ -81,11 +82,37 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
   `live_valuation`; `python3 scripts/settle_ms.py build exit.xdr --deployment deployments/mainnet.json --mode Redeem
   --exits`; two signers sign it, the second with `--send`; then `redeem` to the holder, by any account.
 - **Signing keys are software keys on one computer** (`softwareSigners`): 2-of-3 in form, one point of failure in fact.
-  Three people with hardware wallets replace them before the vault opens.
+  Three people with hardware wallets replace them before the vault opens (`scripts/change_signers.py`).
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
 
 To open later: the partner's addresses, `treasury.adapter32` then `UpdatePolicy`, `force_price`, hardware signers, audit fixes, keeper and watchdog
 machines, a small round trip in the fund, then `set_max_cap`.
+
+## First allocation, 2026-12-26
+
+20 USDC of the team's own deposit went through the Etherfuse adapter into CETES, and a quarter was sold back to show the
+way out (`scripts/first_allocation.py`, rehearsed on testnet the same day; every transaction is in
+`deployments/mainnet-allocation.log`, times in UTC+1). About 15 USDC stay invested.
+
+| Step | Transaction |
+| --- | --- |
+| Owner, 2 of 3: opens the CETES price | [`aecebd31…`](https://stellar.expert/explorer/public/tx/aecebd3193baa3811c559c579e4b1f2e3dcf416bb63ce75829e93c8133752c7f) |
+| Owner, 2 of 3: cap 0% to 15% | [`a66b93f9…`](https://stellar.expert/explorer/public/tx/a66b93f9da68d5e061f6d6e84a708b10329e2f1ce851208d20352db3b6ff37fb) |
+| Curator: allocates 20 USDC to the adapter | [`08d138c0…`](https://stellar.expert/explorer/public/tx/08d138c0ffbe56420ad1b9283dd504a70eb45d3c9db95ab7ea244006d07d6fd1) |
+| Operator: takes the USDC | [`39201a89…`](https://stellar.expert/explorer/public/tx/39201a898c16e9bce1e877d3485d8e53974603b973c08316e58d4abed5efdd88) |
+| Operator: buys 330.71 CETES on the Stellar exchange | [`61d04fce…`](https://stellar.expert/explorer/public/tx/61d04fce9758e3965cad92b8da17690c53ad41b2d400438e48a7f304ec5821d0) |
+| Operator: delivers them to the adapter | [`b43c1b86…`](https://stellar.expert/explorer/public/tx/b43c1b868592eb254e882d91651b4944bda072e5cbfe9e583068463c6dd2c500) |
+| Operator: takes 82.68 CETES to sell | [`d9c4d10b…`](https://stellar.expert/explorer/public/tx/d9c4d10b2d0c33cc1fe1c3c450e8a30b9db4a174aea3ba2a8864f78cd0854733) |
+| Operator: sells them for 4.9975 USDC | [`ea904e03…`](https://stellar.expert/explorer/public/tx/ea904e03adea4f3800e539d1874576b3385fea12ab2ea574905d926e04c5bea1) |
+| Operator: delivers the USDC | [`3c4c48b8…`](https://stellar.expert/explorer/public/tx/3c4c48b867f86ac8ecf29392b802de0a0a183e8f5ee6b03753b35309031ee1dc) |
+| Curator: returns it to the vault | [`389f5ca4…`](https://stellar.expert/explorer/public/tx/389f5ca44fa3730ad08d765eb308c5b5b3a08eb56ca5c8543e87cf3ce0a93ac6) |
+
+- The adapter checked both fills against the oracle: bought 0.11% above its price, sold 0.06% above it.
+- Limits set by the owner: 15% of the vault at most, 25 USDC at most in the operator's hands, 0.5% of loss budget over 7
+  days (0.1% before, less than the exchange's distance to Etherfuse's price).
+- The bonds were bought on the open market, not through Etherfuse's API, which needs an account with them. CETES follow the
+  Mexican peso, so the vault's value now moves a little both ways. The settled share price moves at the next settlement.
+- `agama-price-mainnet` (`scripts/bond_price.py`) publishes the price once a day: the adapter refuses one older than 3 days.
 
 ## Needed from the partner
 

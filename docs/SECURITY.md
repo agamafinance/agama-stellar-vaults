@@ -685,4 +685,4 @@ reviewers who had not written them. No contract changed: the Wasm on mainnet is 
 - **Battery** rewritten for the current oracle guards and run on a fresh deployment: 199 checks, 0 failed. A refused call is
   now tried from a keystore holding only the caller's key, since stellar-cli signs for any address whose key it finds.
 
-Open: the private-credit adapter's cap is 100% on mainnet while nothing is invested ([MAINNET.md](MAINNET.md)).
+Open: the private-credit adapter's cap is 100% on mainnet while the fund is not open ([MAINNET.md](MAINNET.md)).
