@@ -59,7 +59,8 @@ deployer's account, [`GDZRRIDJ…HFFC`](https://stellar.expert/explorer/public/a
 | Etherfuse adapter (15% cap) | [`CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN`](https://stellar.expert/explorer/public/contract/CBYPWEOTDLFLZNNOMYCRH2DWSGGLX3H2Z52C7O2PWFUWH7MWL4UIXKRN) |
 | Soroswap pool | [`CDHHJIN2QU6IH2HJ5UFJ7L2663DXNUZ63Z3EQZIE3ULTIS6PGEVIJRKA`](https://stellar.expert/explorer/public/contract/CDHHJIN2QU6IH2HJ5UFJ7L2663DXNUZ63Z3EQZIE3ULTIS6PGEVIJRKA) |
 | Owner, 2 of 3 | [`GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC`](https://stellar.expert/explorer/public/account/GCXRDJDDPVYOW5ESTJJRWS42STBNRKDXJYUVWNLJIGECBWHL7PKNCSVC) |
-| Settler, 2 of 3 | [`GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE`](https://stellar.expert/explorer/public/account/GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE) |
+| Settler, one key on its own server | [`GDQG5ZTTOHRBUT7U53A63AJL5QOGEVVNKR2NDAZSQ46AL7MVCNBAWE3C`](https://stellar.expert/explorer/public/account/GDQG5ZTTOHRBUT7U53A63AJL5QOGEVVNKR2NDAZSQ46AL7MVCNBAWE3C) |
+| Settler until 2026-12-26, 2 of 3, no role left | [`GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE`](https://stellar.expert/explorer/public/account/GBCNH5PUGJEGJ4DZU6PA55AONPS3YHYPQ5W6O5GBEXGWXON74GHNUVGE) |
 | Treasury Safe, Ethereum, 2 of 3 | [`0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D`](https://etherscan.io/address/0x576aFC46A2eACfE0D58Cb9C90269Df5aC702564D) |
 
 The system is deployed and used on mainnet with the team's own money and a small cap, while the partner's
@@ -73,17 +74,14 @@ production contracts and the audit are awaited. Contracts are not upgradeable: a
   gives the bot a role that allows nothing. The owners add the policy with `UpdatePolicy` once the addresses are known.
 - **Deposits: closed at launch**, open since (see below). The cap was set to the team's deposit before the vault could take any, then to 0; only the owner
   multisig can raise it. The Soroswap pool is public: anyone can buy its few agUSD, then ask the vault for USDC
-  (`closed.request`), which the team settles by hand.
+  (`closed.request`), which was then settled by hand.
 - **No fund price is opened**, so no fund share can be booked. Apart from the Etherfuse position
   below, the money stays in the vault. The curator
   key could still move the USDC to the private-credit adapter (its cap is 100%), and the operator key burn it to our own
   Safe: not a theft, but exits would wait for its return. Both keys are off every machine, and the monitoring reports it
   (`closed.short`).
-- **Someone deposits or asks for an exit** (`closed.deposit`, `closed.request`): `python3 scripts/settle_now.py
-  --deployment deployments/mainnet.json --manager agm-keeper --sign agm-ms1,agm-ms2`. With hardware wallets, for an
-  exit: the keeper's key calls `propose_valuation` with the vault's
-  `live_valuation`; `python3 scripts/settle_ms.py build exit.xdr --deployment deployments/mainnet.json --mode Redeem
-  --exits`; two signers sign it, the second with `--send`; then `redeem` to the holder, by any account.
+- **A request that waits over an hour** (`closed.deposit`, `closed.request`): the two servers below are looked at first.
+  `scripts/settle_now.py` settles by hand if they are down.
 - **Signing keys are software keys on one computer** (`softwareSigners`): 2-of-3 in form, one point of failure in fact.
   Three people with hardware wallets replace them before the cap is raised (`scripts/change_signers.py`).
 - Monitoring: `deploy/fly/monitor.mainnet.toml` (`scripts/monitor.py`), which holds no key.
@@ -122,13 +120,31 @@ way out (`scripts/first_allocation.py`, rehearsed on testnet the same day; every
 The owner multisig set the deposit cap to **1,000 USDC for the whole vault**, the team's 160 included (`maxCap` in
 `deployments/mainnet.json`). Anyone can deposit under it: the vault has no list of depositors and no limit per person.
 
-- Known and accepted at this size: no external audit, the three signing keys on one team computer, no keeper or watchdog
-  on mainnet. The cap stays small until hardware signers and the audit.
-- Settled by hand: the monitoring alerts when a request waits, two signers settle it (`scripts/settle_now.py`), the holder
-  claims in the app. There is no guaranteed delay. A request can be cancelled until a settlement starts.
+- Known and accepted at this size: no external audit, the three signing keys on one team computer, settlement keys on
+  servers. The cap stays small until hardware signers and the audit.
+- Settled automatically, usually within half an hour (next section). There is no guaranteed delay. A request can be
+  cancelled until a value is proposed.
 - Tried the same day from an ordinary account: [deposit request of 5 USDC](https://stellar.expert/explorer/public/tx/af8dfec6774f0dc382a3b78ef825184e07974c01f8c5a7b0d1a2ea518d2a7057), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/0fa833e35787a7abe2537cfde0452eb45fd747a644b85c34397b134d217f03be), [withdrawal request of 2 agUSD](https://stellar.expert/explorer/public/tx/f95831cd410f7f3b1be23b9892b9a4353f06f7e6c0c2c6d2ae376bb65c006743), [its settlement, signed 2 of 3](https://stellar.expert/explorer/public/tx/ffeef763b0ff3c5877321cead4b2b0250359123e0ef52e3791a9c872efeeac15), [uSDC paid out](https://stellar.expert/explorer/public/tx/a3d896bb1a1950d07c79998521e48ccf0970a6670443df5f3bbe5e782cb9eec0).
   The cap itself: [transaction](https://stellar.expert/explorer/public/tx/465410d31f8307cef4733c70267cbea9dfead5b808587ff66f188927302f94ba).
 - To close again: `set_max_cap` 0 by the owner multisig. Exits stay open.
+
+## Settled automatically, 2026-12-26
+
+People settled the first requests with two signatures of three. With deposits open that made everyone wait for the team, so
+the owner multisig gave the settler's role to a key of its own ([transaction](https://stellar.expert/explorer/public/tx/68b180c4c7da63f2dbd82a3a484b725bb66e609efe4be599ff95b5f0cd9bf379)).
+Two servers run `scripts/auto.py` every five minutes, one key each:
+
+| Server | Key | Does |
+| --- | --- | --- |
+| `agama-keeper-mainnet` | valuation manager | proposes the vault's value when a request has waited ten minutes, delivers what was settled, extends the contracts' storage |
+| `agama-settler-mainnet` | settler | computes the value again, settles it if both agree within 0.1%, else leaves it |
+
+- Both compare the CETES price on chain with Etherfuse's own, and stop past 1% of difference. Both stop if the vault holds
+  shares of the partner's fund, which `keeper.py` will then price.
+- One stolen key settles nothing alone. With both, the contract still refuses a value over 0.5% from its own, and a share
+  price that rises faster than its yearly limit. Neither key can change a setting, move USDC out of the vault or upgrade.
+- The owner stays 2 of 3: caps, limits, roles, pause, prices opened, ownership.
+- They do not sell bonds: if exits ever need more than the vault's free USDC, the curator and the operator act by hand.
 
 ## Needed from the partner
 

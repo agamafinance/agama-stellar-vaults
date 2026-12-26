@@ -45,7 +45,7 @@ flowchart LR
     K -- "fund NAV (Ethereum RPC quorum) · bond price (Etherfuse sources)" --> O
     K -- "propose_valuation · claims · allocate · dispatch · partner orders" --> V
     G -- "checks NAV and Safe = adapter · can freeze" --> O
-    G -- "recomputes each valuation; settles it (mainnet: 2 of 3 signers do)" --> V
+    G -- "recomputes each valuation; settles it" --> V
 ```
 
 | Contract | Path | Standards |
