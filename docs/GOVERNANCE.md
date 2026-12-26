@@ -18,8 +18,8 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
   set_adapter_cap --adapter $ETHERFUSE --cap_bps 2000
 ```
 
-On mainnet, for now, the signers are software keys on one computer ([MAINNET.md](MAINNET.md)): 2 of 3 in
-form, one point of failure in fact. Before the cap is raised they become hardware wallets held by three people: `invoke
+On mainnet, for now, the signers are software keys, weaker than hardware wallets
+([MAINNET.md](MAINNET.md)). Hardware wallets replace them before the cap is raised: `invoke
 --build-only` then prints the simulated, unsigned XDR, each signer
 signs it (`stellar tx sign --sign-with-ledger`, or Stellar Lab) and one of them sends it.
 

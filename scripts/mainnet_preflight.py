@@ -140,7 +140,7 @@ def prepare(check, d):
     check(not set(people) & set(given), "no hot key is a multisig signer")
     multisig(check, d, "owner")
     multisig(check, d, "settler")
-    check(not d.get("softwareSigners"), "the signers are hardware wallets held by three people", "software keys (closed launch)")
+    check(not d.get("softwareSigners"), "the signers are hardware wallets", "software keys (closed launch)")
     balances(check, d)
     if not missing:
         ethereum(check, d)
@@ -182,7 +182,7 @@ def deployed(check, d):
         is_(cid, "guardian", d["guardian"], name=f"{name}: guardian")
     is_(o, "confirmer", d["guardian"], name="oracle: confirmer")
     is_(o, "is_reporter", True, "--reporter", d["reporter"], name="oracle: reporter allowed")
-    check(not d.get("softwareSigners"), "the signers are hardware wallets held by three people", "software keys (closed launch)")
+    check(not d.get("softwareSigners"), "the signers are hardware wallets", "software keys (closed launch)")
     seed = int(view(v, "total_supply") or 0)
     check(seed >= 100 * ONE, f"the vault is seeded ({seed / ONE:,.2f} agUSD)", "100 USDC first")
     price = view(o, "lastprice", "--asset", json.dumps({"Other": d["partner"].get("feedSymbol", "FSHARE")}))
