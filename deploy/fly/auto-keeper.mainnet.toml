@@ -11,7 +11,8 @@ kill_timeout = 120
 [env]
   DATA = "/data"
   DEP = "deployments/mainnet.json"
-  INTERVAL = "300"
+  INTERVAL = "120"
+  PROPOSE_EVERY = "300"
   ROLE = "keeper"
 
 [mounts]

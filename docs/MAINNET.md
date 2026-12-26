@@ -132,17 +132,20 @@ The owner multisig set the deposit cap to **1,000 USDC for the whole vault**, th
 
 People settled the first requests with two signatures of three. With deposits open that made everyone wait for the team, so
 the owner multisig gave the settler's role to a key of its own ([transaction](https://stellar.expert/explorer/public/tx/68b180c4c7da63f2dbd82a3a484b725bb66e609efe4be599ff95b5f0cd9bf379)).
-Two servers run `scripts/auto.py` every five minutes, one key each:
+Two servers run `scripts/auto.py` every two minutes, one key each:
 
 | Server | Key | Does |
 | --- | --- | --- |
-| `agama-keeper-mainnet` | valuation manager | proposes the vault's value when a request has waited ten minutes, delivers what was settled, extends the contracts' storage |
+| `agama-keeper-mainnet` | valuation manager | proposes the vault's value when a request has waited five minutes, delivers what was settled, extends the contracts' storage |
 | `agama-settler-mainnet` | settler | computes the value again, settles it if both agree within 0.1%, else leaves it |
 
 - Both compare the CETES price on chain with Etherfuse's own, and stop past 1% of difference. Both stop if the vault holds
   shares of the partner's fund, which `keeper.py` will then price.
 - One stolen key settles nothing alone. With both, the contract still refuses a value over 0.5% from its own, and a share
   price that rises faster than its yearly limit. Neither key can change a setting, move USDC out of the vault or upgrade.
+- Tried on mainnet the same day, nobody touching anything: a deposit and a withdrawal settled and delivered, the withdrawal
+  in under eight minutes. The first run showed the public RPCs refusing bursts of calls (429): the servers now go from one
+  provider to another.
 - The owner stays 2 of 3: caps, limits, roles, pause, prices opened, ownership.
 - They do not sell bonds: if exits ever need more than the vault's free USDC, the curator and the operator act by hand.
 

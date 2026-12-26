@@ -250,7 +250,7 @@ class Epochs:
             if p.get("replaces") is not None and total != p["total"]:  # settled before our replacement landed
                 p.update(total=p["replaces"], nav_ts=p["old_nav_ts"], seen=True)
             if (p.get("seen") or p.get("replaces") is not None or self.epoch_ids() != p["epochs"]
-                    or total == p["total"]):
+                    or total == p["total"] != p.get("before")):  # the same value again proves nothing
                 self.s["settled"] = {"at": now, "nav_ts": p["nav_ts"], "total": p["total"]}
                 self.s["proposal"] = None
                 self.log("INFO", f"valuation: {p['total'] / ONE:,.2f} USDC settled")
@@ -432,12 +432,12 @@ class Epochs:
         """Sends a proposal, `old` the pending one it replaces. The watchdog can settle `old` meanwhile: then ours is
         an ordinary new proposal if the vault takes it, and nothing to report if it refuses it."""
         vault, now = self.c["vault"], time.time()
-        before = int(self.view(vault, "total_assets")) if old else None
+        before = int(self.view(vault, "total_assets"))
         # saved before sending: a run killed here finds it again and asks the chain instead of proposing twice
         p = self.s["proposal"] = {"total": total, "at": now, "first": old["first"] if old else now,
                                   "again": old["again"] + 1 if old else 0, "mine": True, "epochs": self.epoch_ids(),
                                   "nav_ts": self.nav["ts"] or 0, "seen": False,
-                                  "replaces": old["total"] if old else None, "old_nav_ts": old["nav_ts"] if old else 0}
+                                  "before": before, "replaces": old["total"] if old else None, "old_nav_ts": old["nav_ts"] if old else 0}
         self.proposal_open = True  # whatever the outcome, nothing is invested this round
         self.save()
         try:

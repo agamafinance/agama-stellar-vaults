@@ -62,6 +62,25 @@ class Position(unittest.TestCase):
         k.call.assert_not_called()
         self.assertEqual(k.codes, {"valuation.mismatch"})
 
+    def test_a_refused_simulation_is_tried_again_a_sent_one_is_not(self):
+        for err, calls in (("Simulating transaction…\n error: Request rejected `429`", 2),
+                           ("Simulating transaction…\nSigning transaction\n error: Request rejected `429`", 1)):
+            k = self.check()
+            with mock.patch.object(keeper.Keeper, "call", side_effect=[RuntimeError(err), "ok"]) as sent, \
+                    mock.patch("auto.time.sleep"):
+                try:
+                    k.call("s", "V", "settle", once=True)
+                except RuntimeError:
+                    pass
+            self.assertEqual(sent.call_count, calls)
+
+    def test_a_429_goes_to_another_provider(self):
+        bad, good = mock.Mock(returncode=1, stderr="error: Request rejected `429`", stdout=""), mock.Mock(returncode=0, stdout="7")
+        with mock.patch.dict(os.environ, {"NETWORK_ALT": "mainnet,mainnet-b"}), mock.patch("keeper.time.sleep"), \
+                mock.patch("keeper.subprocess.run", side_effect=[bad, good]) as run:
+            self.assertEqual(keeper.sh(["stellar", "x", "--network", "mainnet", "y"]), "7")
+        self.assertEqual(run.call_args_list[1].args[0][3], "mainnet-b")
+
     def test_refused_once_the_partner_is_live(self):
         with mock.patch("builtins.open", mock.mock_open(read_data=json.dumps({"partner": {"status": "live"}}))):
             with self.assertRaises(SystemExit):

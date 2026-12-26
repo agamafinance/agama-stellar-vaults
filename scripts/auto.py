@@ -50,6 +50,19 @@ class Auto(keeper.Keeper):
             self.s.update(json.load(open(a.state)))
         self.why = "not checked"
 
+    def call(self, source, contract, fn, *args, send=True, once=False):
+        """A transaction refused with a 429 while it was only being simulated was not sent: it can be tried again."""
+        for n in range(4):
+            try:
+                return super().call(source, contract, fn, *args, send=send, once=once)
+            except RuntimeError as e:
+                err = str(e)
+                if not once or n == 3 or "`429`" not in err or "Simulating" not in err or any(
+                        s in err for s in ("Signing", "Sending", "Submitting")):
+                    raise
+                self.log("INFO", f"{fn}: the RPC refused the simulation (429), tried again")
+                time.sleep(10 * (n + 1))
+
     def position(self):
         """Whether every price in the vault's value can be verified here. Sets `nav`, which the steps wait for."""
         self.nav, self.why = None, None
@@ -118,7 +131,7 @@ def main():
     ap.add_argument("--key", required=True, help="stellar-cli identity of the role")
     ap.add_argument("--state", help="JSON file kept between rounds")
     ap.add_argument("--status", help="JSON file for the daily report")
-    ap.add_argument("--propose-every", type=int, default=600, help="seconds a request waits, and between two settlements")
+    ap.add_argument("--propose-every", type=int, default=300, help="seconds a request waits, and between two settlements")
     ap.add_argument("--tolerance-bps", type=float, default=10)
     ap.add_argument("--min-xlm", type=float, default=5)
     ap.add_argument("--dry-run", action="store_true")

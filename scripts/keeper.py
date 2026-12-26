@@ -139,6 +139,18 @@ FSHARE = '{"Other":"FSHARE"}'
 EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
+def elsewhere(args):
+    """The same command on the next of NETWORK_ALT (stellar-cli networks, comma-separated, each on another provider):
+    the public RPCs refuse a burst of calls with a 429."""
+    alt = [n for n in os.environ.get("NETWORK_ALT", "").split(",") if n]
+    args = list(args)
+    if alt and "--network" in args:
+        i = args.index("--network") + 1
+        if args[i] in alt:
+            args[i] = alt[(alt.index(args[i]) + 1) % len(alt)]
+    return args
+
+
 def sh(args, timeout=300, tries=4):
     err = ""
     for attempt in range(tries):
@@ -150,9 +162,12 @@ def sh(args, timeout=300, tries=4):
             return p.stdout.strip()
         # the error is on stderr, or on stdout under --quiet: never report an empty one
         err = (p.stderr.strip() or p.stdout.strip() or f"{args[0]} exited {p.returncode}")[-400:]
-        if not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN",
-                                      "queue full")):
+        refused = "Request rejected `429`" in err
+        if not refused and not any(s in err for s in ("timeout", "Timeout", "502", "503", "connection", "TRY_AGAIN",
+                                                      "queue full")):
             raise RuntimeError(err)
+        if refused:
+            args = elsewhere(args)
         if attempt + 1 < tries:
             time.sleep(4 * (attempt + 1))
     raise RuntimeError(err)
