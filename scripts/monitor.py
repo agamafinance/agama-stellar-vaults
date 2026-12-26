@@ -19,6 +19,7 @@ import stellar_ms
 ONE = 10_000_000
 BOND_LATE = 36 * 3600  # the price is pushed once a day, the adapter refuses it after 3 days
 BOND_NOISE = 100_000  # 0.01 USDC: a price pushed between two reads
+REQUEST_LATE = 3600  # auto.py settles within half an hour
 BLIND = 3  # exit code: something could not be read, so this round vouches for nothing
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--deployment", required=True)
@@ -80,10 +81,10 @@ def judge(d, seen):
             elif seen["now"] - int(seen["bond_price"]["timestamp"]) > BOND_LATE:
                 out.append(("bond.late", f"the bond price is {(seen['now'] - int(seen['bond_price']['timestamp'])) // 3600} h "
                                          "old, refused after 72 h: scripts/bond_price.py does not publish it"))
-        if seen.get("deposits"):
-            out.append(("closed.deposit", f"{seen['deposits'] / ONE:,.2f} USDC of deposits wait: scripts/settle_now.py"))
-        if seen["pending"]:
-            out.append(("closed.request", f"{seen['pending'] / ONE:,.2f} agUSD of redemptions wait: propose, sign, claim"))
+        if seen.get("deposits") and seen["now"] - seen["deposits_since"] > REQUEST_LATE:
+            out.append(("closed.deposit", f"{seen['deposits'] / ONE:,.2f} USDC of deposits wait for over an hour"))
+        if seen["pending"] and seen["now"] - seen["pending_since"] > REQUEST_LATE:
+            out.append(("closed.request", f"{seen['pending'] / ONE:,.2f} agUSD of redemptions wait for over an hour"))
         for role, s in seen["multisig"].items():
             live = {k: w for k, w in s["signers"].items() if w}
             changed(f"{role} signers", live, {k: 1 for k in d[f"{role}Signers"]})
@@ -137,13 +138,25 @@ def read_stellar(a, d):
          "supply": int(view(v, "total_supply")), "pending": int(view(v, "pending_shares")),
          "deposits": int(view(v, "pending_assets")),
          "wasm": {n: retry(wasm, net, cid) for n, cid in c.items()}, "multisig": {}, "xlm": {}}
+    for side, n in (("deposit", "deposits"), ("redeem", "pending")):
+        s[f"{n}_since"] = oldest(view, v, side) if s[n] else 0
     for role in ("owner", "settler", "valuationManager", "reporter", "guardian", "curator", "operator"):
         acc = retry(stellar_ms.account, d[role], net)
         bal = next(float(b["balance"]) for b in acc["balances"] if b["asset_type"] == "native")
         s["xlm"][role] = bal - (2 + acc["subentry_count"]) * 0.5  # less the account's locked reserve
-        if role in ("owner", "settler"):
+        if d.get(f"{role}Threshold"):
             s["multisig"][role] = retry(stellar_ms.show, d[role], net)
     return s
+
+
+def oldest(view, vault, side):
+    """When the first request still listed was made; now if it is gone meanwhile."""
+    first, end = (int(x) for x in view(vault, f"{side}_request_bounds"))
+    for seq in range(first, end):
+        r = view(vault, f"{side}_request_at", "--seq", str(seq))
+        if r:
+            return int(r["requested_at"])
+    return int(time.time())
 
 
 def read_ethereum(d):

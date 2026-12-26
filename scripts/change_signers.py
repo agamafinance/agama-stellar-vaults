@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hands the owner and settler multisigs to new signers, e.g. three hardware wallets (docs/GOVERNANCE.md).
+"""Hands the owner multisig (and the settler's, if it is one) to new signers, e.g. three hardware wallets (docs/GOVERNANCE.md).
 
     D=deployments/mainnet.json
     python3 scripts/change_signers.py add    --deployment $D --new G1,G2,G3 --sign agm-ms1,agm-ms2 --i-mean-mainnet
@@ -49,7 +49,7 @@ def main():
         raise SystemExit("three different G... addresses, none already used by the system")
     if net == "mainnet" and a.cmd == "add" and not a.i_mean_mainnet:
         raise SystemExit("mainnet: add --i-mean-mainnet")
-    for role in ROLES:
+    for role in (r for r in ROLES if d.get(f"{r}Threshold")):  # a settler that is one key has no signers
         acc, old = d[role], [s for s in d[f"{role}Signers"] if s not in new]
         now = stellar_ms.show(acc, net)
         live = {k for k, w in now["signers"].items() if w}
