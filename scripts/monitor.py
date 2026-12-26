@@ -5,7 +5,7 @@
 
 One round compares with the deployment file: owners, roles, every setting, the code of each contract, the bridge's
 recipient, the oracle's feeds (the fund share's is closed), the two Stellar multisigs, and on Ethereum the Safe's owners,
-threshold, modules, guard and nonce. It checks that deposits are closed, that the vault's free USDC and its Stablebonds
+threshold, modules, guard and nonce. It checks that the deposit cap is the recorded one, that the vault's free USDC and its Stablebonds
 make up its value, that the bond price is fresh and that nobody waits for an exit. The keeper and the watchdog replace it once the partner is in production.
 """
 import argparse
@@ -68,8 +68,8 @@ def judge(d, seen):
             changed(what, seen["settings"].get(what), d["settings"].get(what))
         for name, h in seen["wasm"].items():
             changed(f"{name} code", h, d["wasm"][name])
-        if seen["max_cap"] != 0:
-            out.append(("closed.open", f"max_cap is {seen['max_cap'] / ONE:,.2f} USDC: the vault takes deposits"))
+        if seen["max_cap"] != d.get("maxCap", 0):
+            out.append(("closed.open", f"max_cap is {seen['max_cap'] / ONE:,.2f} USDC, expected {d.get('maxCap', 0) / ONE:,.2f}"))
         # live is None when the adapter's price is too old: said below, and nothing to compare with
         if seen["live"] is not None and min(seen["usdc"], seen["liquid"]) + seen["invested"] + BOND_NOISE < seen["live"]:
             out.append(("closed.short", f"the vault holds {seen['usdc'] / ONE:,.7f} USDC ({seen['liquid'] / ONE:,.7f} free) and "
@@ -80,6 +80,8 @@ def judge(d, seen):
             elif seen["now"] - int(seen["bond_price"]["timestamp"]) > BOND_LATE:
                 out.append(("bond.late", f"the bond price is {(seen['now'] - int(seen['bond_price']['timestamp'])) // 3600} h "
                                          "old, refused after 72 h: scripts/bond_price.py does not publish it"))
+        if seen.get("deposits"):
+            out.append(("closed.deposit", f"{seen['deposits'] / ONE:,.2f} USDC of deposits wait: scripts/settle_now.py"))
         if seen["pending"]:
             out.append(("closed.request", f"{seen['pending'] / ONE:,.2f} agUSD of redemptions wait: propose, sign, claim"))
         for role, s in seen["multisig"].items():
@@ -133,6 +135,7 @@ def read_stellar(a, d):
          "invested": value(c["etherfuseAdapter"], "total_value") or 0, "bond_price": price, "now": int(time.time()),
          "liquid": int(view(v, "liquid_assets")), "usdc": int(view(d["usdc"], "balance", "--id", v)), "min_xlm": a.min_xlm,
          "supply": int(view(v, "total_supply")), "pending": int(view(v, "pending_shares")),
+         "deposits": int(view(v, "pending_assets")),
          "wasm": {n: retry(wasm, net, cid) for n, cid in c.items()}, "multisig": {}, "xlm": {}}
     for role in ("owner", "settler", "valuationManager", "reporter", "guardian", "curator", "operator"):
         acc = retry(stellar_ms.account, d[role], net)
@@ -194,7 +197,7 @@ def main():
     if "settings" in s:
         say("INFO", f"monitor: {len(bad)} problem(s); {s['usdc'] / ONE:,.2f} USDC in the vault, "
                     f"{s['invested'] / ONE:,.2f} in bonds, {s['supply'] / ONE:,.2f} agUSD, "
-                    f"deposits {'closed' if not s['max_cap'] else 'OPEN'}, {len(s['settings'])} settings and the Safe checked, "
+                    f"deposits {'closed' if not s['max_cap'] else 'open'}, cap {s['max_cap'] / ONE:,.0f} USDC, {len(s['settings'])} settings and the Safe checked, "
                     f"lowest XLM {min(s['xlm'].values()):,.1f}")
         if a.status:
             with open(a.status, "w") as f:

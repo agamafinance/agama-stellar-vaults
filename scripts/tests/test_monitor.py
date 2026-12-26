@@ -48,7 +48,7 @@ class Judge(unittest.TestCase):
                 ("closed.short", "the vault holds", {"invested": 14 * ONE}),
                 ("bond.late", "the bond price", {"now": 1001 + monitor.BOND_LATE}),
                 ("bond.late", "the bond price", {"now": 1001 + 3 * monitor.BOND_LATE, "live": None, "invested": 0}),
-                ("bond.halted", "the bond feed", {"bond_price": None, "live": None, "invested": 0}), ("closed.request", "", {"pending": ONE}),
+                ("bond.halted", "the bond feed", {"bond_price": None, "live": None, "invested": 0}), ("closed.request", "", {"pending": ONE}), ("closed.deposit", "", {"deposits": ONE}),
                 ("xlm.low", "", {"xlm": {"owner": 1.0}})):
             got = self.found(**over)
             self.assertEqual([c for c, _ in got], [code], over)
