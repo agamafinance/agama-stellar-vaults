@@ -123,8 +123,9 @@ et rachats synchrones (fermés au lancement), les achats et ventes d'agUSD dans 
 
 Une machine arrêtée ou bloquée n'envoie rien elle-même. Sur mainnet, les machines se surveillent donc entre elles par le
 réseau privé de Fly ([`scripts/beat.py`](../scripts/beat.py)) : la surveillance interroge le keeper, le settler et le prix,
-et le keeper interroge la surveillance. Sans tour terminé depuis trop longtemps, et après 20 min de marge pour un
-déploiement, c'est 🔴 `machine.down`.
+toutes les minutes, et le keeper interroge la surveillance toutes les 2 min. Sans réponse, ou sans tour terminé depuis
+trop longtemps, et après 10 min de marge pour un déploiement, c'est 🔴 `machine.down`. « Résolu » part après deux
+réponses correctes de suite.
 
 Si tout Fly tombe, ou si Telegram refuse nos messages, seul un contrôle extérieur peut le dire : la surveillance envoie
 un ping à healthchecks.io (secret `HEALTHCHECK_URL`) après chaque tour complet, et seulement si Telegram répond.

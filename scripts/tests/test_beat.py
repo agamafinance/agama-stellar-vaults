@@ -1,6 +1,8 @@
 """The machines watching each other."""
+import io
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -36,6 +38,30 @@ class Check(unittest.TestCase):
         state = {}
         self.assertEqual(beat.check(PEERS, state, 1200, 0, ask), [])
         self.assertEqual(len(beat.check(PEERS, state, 1200, 1200, ask)), 2)
+
+    def test_the_duration_is_that_of_the_stop(self):
+        stopped, state = 1000, {}
+
+        def ask(host):
+            if now >= stopped:
+                raise OSError
+            return 60
+        for now in range(0, 10_000, 60):  # as the monitor does, every minute
+            down = beat.check(PEERS[:1], state, 600, now, ask)
+            if down:
+                break
+        self.assertLessEqual(now - stopped, 660)
+        self.assertLessEqual(abs((now - state["keeper"]) - (now - stopped)), 60)
+
+    def test_the_command_as_the_scripts_write_it(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(beat, "ask", side_effect=OSError), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            for _ in range(2):
+                with mock.patch.object(sys, "argv", ["beat.py", "check", "--state", os.path.join(tmp, "s.json"), "--quiet",
+                                                     "--grace", "0", "keeper=[::1]:900", "prix=[::1]:7500"]):
+                    self.assertEqual(beat.main(), 0)
+            self.assertIn("[machine.down] keeper", out.getvalue())
+            self.assertIn("[machine.down] prix", out.getvalue())
 
     def test_the_server_answers_the_age(self):
         with mock.patch.object(beat, "PORT", 0), mock.patch.object(beat, "age", return_value=42):
