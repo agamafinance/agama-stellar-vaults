@@ -21,7 +21,7 @@ D = {"network": "mainnet", "owner": "GO", "ownerSigners": ["A", "B", "C"], "owne
      "treasury": {"watched": {"Safe threshold": 2, "Safe nonce": 0}}}
 MS = {"signers": {"A": 1, "B": 1, "C": 1, "GO": 0}, "thresholds": [2, 2, 2]}
 OK = {"settings": copy.deepcopy(D["settings"]), "wasm": {"vault": "1"}, "max_cap": 0, "usdc": 160 * ONE, "liquid": 160 * ONE,
-      "live": 175 * ONE, "invested": 15 * ONE, "bond_price": {"timestamp": 1000}, "now": 2000, "supply": 160 * ONE, "pending": 0, "multisig": {"owner": MS, "settler": MS}, "xlm": {"owner": 5.0},
+      "live": 175 * ONE, "invested": 15 * ONE, "bond_price": {"timestamp": 1000}, "now": 2000, "supply": 160 * ONE, "assets": 160 * ONE, "ttl": {"vault": 2_000_000}, "sequence": {"owner": 7}, "pending": 0, "multisig": {"owner": MS, "settler": MS}, "xlm": {"owner": 5.0},
       "min_xlm": 1.5, "ethereum": {"Safe threshold": 2, "Safe nonce": 0}}
 
 
@@ -56,6 +56,24 @@ class Judge(unittest.TestCase):
             self.assertTrue(got[0][1].startswith(what), got)
             self.assertIn(code, alert.CATALOG)
 
+    def test_against_the_round_before(self):
+        before = {"assets": 160 * ONE, "supply": 160 * ONE, "sequence": {"owner": 7}}
+        self.assertEqual(self.found(before=before), [])
+        self.assertEqual(self.found(before=None), [])
+        self.assertEqual(self.found(before=before, assets=1603 * ONE // 10), [])  # +19 bps
+        for assets in (159 * ONE, 161 * ONE):
+            self.assertEqual([c for c, _ in self.found(before=before, assets=assets)], ["share.moved"])
+        # money in at the same price is not a move
+        self.assertEqual(self.found(before=before, assets=320 * ONE, supply=320 * ONE), [])
+        got = self.found(before=before, sequence={"owner": 9})
+        self.assertEqual(got, [("key.used", "owner: 2 transaction(s) since the last round")])
+
+    def test_expiry_and_app(self):
+        self.assertEqual([c for c, _ in self.found(ttl={"vault": monitor.TTL_LOW - 1})], ["ttl.low"])
+        self.assertEqual([c for c, _ in self.found(app="x: HTTPError 500")], ["app.down"])
+        for c in ("ttl.low", "app.down", "share.moved", "key.used", "machine.down"):
+            self.assertIn(c, alert.CATALOG)
+
     def test_a_recent_request_is_not_an_alert(self):
         self.assertEqual(self.found(pending=ONE, pending_since=1990, deposits=ONE, deposits_since=1990), [])
 
@@ -79,6 +97,7 @@ class Round(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(monitor, "read_stellar", side_effect=stellar), \
                 mock.patch.object(monitor, "read_ethereum", side_effect=ethereum), \
+                mock.patch.object(monitor, "app_down", return_value=None), \
                 mock.patch.object(sys, "argv", ["monitor.py", "--deployment", f.name]), mock.patch.object(sys, "stdout", out):
             return monitor.main(), out.getvalue()
 
