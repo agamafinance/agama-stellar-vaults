@@ -47,7 +47,7 @@ class Catalog(Base):
     def test_every_code_in_the_scripts_is_in_the_catalogue(self):
         used = set()
         for name in ("keeper.py", "epochs.py", "partner_cycle.py", "cctp_relay.py", "../deploy/fly/run.sh",
-                     "../deploy/fly/watch.sh"):
+                     "../deploy/fly/watch.sh", "auto.py", "beat.py"):
             src = open(os.path.join(SCRIPTS, name)).read()
             used |= set(re.findall(r'self\.alert\("([a-z_.]+)"', src))
             used |= set(re.findall(r'ALERT[" ]+f?"?\[([a-z_.]+)\]', src))
