@@ -137,7 +137,7 @@ def big_message(ev, price, net, prefix):
             f"par {short(ev['who'])}\n{REDEEM_NEXT}\n{link}")
 
 
-DEPOSIT_NEXT = "Les agUSD seront remis au prochain règlement (testnet : environ 1 h ; mainnet : à la prochaine NAV du fonds, une fois par semaine)."
+DEPOSIT_NEXT = "Les agUSD seront remis au prochain règlement (testnet : environ 1 h ; mainnet : environ 10 minutes)."
 REDEEM_NEXT = ("Payée aux prochains règlements, les plus anciennes d'abord, avec les USDC disponibles ; le reste au retour "
                "des USDC du fonds.")
 
