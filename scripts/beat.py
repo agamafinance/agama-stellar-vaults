@@ -74,7 +74,8 @@ def main():
     ap.add_argument("cmd", choices=["serve", "done", "check"])
     ap.add_argument("peers", nargs="*", help="name=host:limit_seconds")
     ap.add_argument("--state")
-    ap.add_argument("--grace", type=int, default=1200)
+    ap.add_argument("--grace", type=int, default=600)
+    ap.add_argument("--quiet", action="store_true", help="no line when all is well")
     a = ap.parse_args()
     if a.cmd == "serve":
         Server(("::", PORT), Handler).serve_forever()
@@ -95,7 +96,7 @@ def main():
     down = check(peers, state, a.grace, time.time())
     for name, why in down:
         print(f"{time.strftime('%FT%T', time.gmtime())} ALERT [machine.down] {name}: {why}", flush=True)
-    if not down:
+    if not down and not a.quiet:
         print(f"{time.strftime('%FT%T', time.gmtime())} INFO  machines: {', '.join(p[0] for p in peers)} watched", flush=True)
     with open(a.state + ".tmp", "w") as f:
         json.dump(state, f)

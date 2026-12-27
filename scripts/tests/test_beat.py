@@ -37,6 +37,20 @@ class Check(unittest.TestCase):
         self.assertEqual(beat.check(PEERS, state, 1200, 0, ask), [])
         self.assertEqual(len(beat.check(PEERS, state, 1200, 1200, ask)), 2)
 
+    def test_the_duration_is_that_of_the_stop(self):
+        stopped, state = 1000, {}
+
+        def ask(host):
+            if now >= stopped:
+                raise OSError
+            return 60
+        for now in range(0, 10_000, 60):  # as the monitor does, every minute
+            down = beat.check(PEERS[:1], state, 600, now, ask)
+            if down:
+                break
+        self.assertLessEqual(now - stopped, 660)
+        self.assertLessEqual(abs((now - state["keeper"]) - (now - stopped)), 60)
+
     def test_the_server_answers_the_age(self):
         with mock.patch.object(beat, "PORT", 0), mock.patch.object(beat, "age", return_value=42):
             s = beat.Server(("::1", 0), beat.Handler)
