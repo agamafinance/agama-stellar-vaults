@@ -58,6 +58,7 @@ flowchart LR
 | Shared interfaces | `crates/agama-interfaces` | SEP-40 types, adapter / engine / vault clients |
 
 - Mainnet, what is deployed and what is left to open it: [`docs/MAINNET.md`](docs/MAINNET.md)
+- What not to forget when the contracts are redeployed after the audit: [`docs/REDEPLOY.md`](docs/REDEPLOY.md)
 - How it works: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); the vault's interface: [`docs/ASYNC_VAULT.md`](docs/ASYNC_VAULT.md)
 - Trust model, invariants and open points for the audit: [`docs/SECURITY.md`](docs/SECURITY.md)
 - Owner multisig, guardian, adapter split, price bound and Safe reconciliation: [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md)

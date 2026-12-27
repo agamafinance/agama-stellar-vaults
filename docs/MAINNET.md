@@ -181,6 +181,7 @@ Two servers run `scripts/auto.py` every two minutes, one key each:
 ## Order of operations, for a complete deployment with the partner
 
 The closed launch did steps 1, 3 and 5 with `scripts/launch_closed.py`. The audit's fixes will mean doing it again.
+What the first launch missed, and every place to update: [REDEPLOY.md](REDEPLOY.md).
 
 1. **Treasury.** `OWNERS=<3 hardware wallets> THRESHOLD=2 BOT=<bot> forge script script/DeployTreasury.s.sol
    --rpc-url $MAINNET_RPC --broadcast --private-key <a deployer that only pays gas>`. Copy safe, roles, conditions
