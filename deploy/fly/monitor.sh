@@ -8,6 +8,8 @@ mkdir -p "$DATA"
 export ALERT_STATE="$DATA/alert-state.json" ALERT_PREFIX="${ALERT_PREFIX:-Agama mainnet · surveillance}"
 stellar network add mainnet --rpc-url "${STELLAR_MAINNET_RPC:-https://mainnet.sorobanrpc.com}" \
   --network-passphrase "Public Global Stellar Network ; September 2015" >/dev/null 2>&1
+python3 scripts/beat.py serve &   # the other machines ask it how old the last round is
+PEERS=(keeper=agama-keeper-mainnet.internal:900 settler=agama-settler-mainnet.internal:900 prix=agama-price-mainnet.internal:7500)
 stop=0; trap 'stop=1' TERM INT
 python3 scripts/alert.py info "Surveillance démarrée (un tour toutes les $((INTERVAL / 60)) min)"
 while [ "$stop" = 0 ]; do
@@ -18,8 +20,11 @@ while [ "$stop" = 0 ]; do
   { python3 -u scripts/activity.py --deployment "$DEP" --state "$DATA/activity-state.json" --status "$DATA/status.json" \
     || echo "ALERT [step.exit] activity feed exited $?"; } 2>&1 | python3 -u scripts/alert.py tee activity
   python3 scripts/alert.py summary "$DATA/status.json" >/dev/null
-  # no ping after a round that did not see everything: the outside check then says so if it lasts
-  [ "$seen" = 0 ] && [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
+  { python3 -u scripts/beat.py check --state "$DATA/peers.json" "${PEERS[@]}" \
+    || echo "ALERT [step.exit] machine check exited $?"; } 2>&1 | python3 -u scripts/alert.py tee machines
+  python3 scripts/beat.py done
+  # no ping after a round that did not see everything, nor when Telegram takes no message: the outside check then says so
+  [ "$seen" = 0 ] && python3 scripts/alert.py reachable && [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
     "$HEALTHCHECK_URL" >/dev/null 2>&1
   [ "$stop" = 1 ] && break
   sleep "$INTERVAL" & wait $!
