@@ -134,6 +134,7 @@ ETHERFUSE_COST = "https://api.etherfuse.com/lookup/tokens/cost/{symbol}"
 BOND_SOURCES_MIN = 2      # FX providers that must agree
 BOND_SPREAD_BPS = 50      # each kept source within this of the median
 BOND_SOURCE_MAX_AGE = 1800  # newest provider update older than this: not pushed
+BOND_CLOCK_MARGIN = 60    # price time kept this far behind our clock: the last ledger closed seconds ago (oracle #4004)
 # the SEP-40 feed of the fund share, set from the deployment's partner.feedSymbol
 FSHARE = '{"Other":"FSHARE"}'
 EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -251,7 +252,7 @@ def bond_quote(symbol):
                                         f"median {mid}")
     if now - max(kept) > BOND_SOURCE_MAX_AGE:
         raise BondQuote("bond.stale", f"newest Etherfuse source is {(now - max(kept)) // 60} min old")
-    return round(mid * ONE), min(max(kept), now - 5), len(kept)
+    return round(mid * ONE), min(max(kept), now - BOND_CLOCK_MARGIN), len(kept)
 
 
 class Keeper(epochs.Epochs):
