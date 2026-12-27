@@ -226,6 +226,7 @@ impl AgamaVaultContract {
     ) {
         Vault::set_asset(e, asset);
         Vault::set_decimals_offset(e, 0);
+        storage::set_explorer_metadata(e, Vault::decimals(e), &name, &symbol);
         Base::set_metadata(e, Vault::decimals(e), name, symbol);
         ownable::set_owner(e, &owner);
         check_rates(e, &fee_rates);

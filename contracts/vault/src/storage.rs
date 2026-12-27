@@ -1,7 +1,9 @@
 //! Agama-specific storage. Token balances, allowances, supply, the vault
 //! asset, ownership and the pause flag live in the OpenZeppelin modules.
 
-use soroban_sdk::{contracttype, Address, Env, IntoVal, Map, TryFromVal, Val};
+use soroban_sdk::{
+    contracttype, symbol_short, Address, Env, IntoVal, Map, String, TryFromVal, Val,
+};
 
 use crate::{fees::FeeRates, settlement::Guardrails, State, SyncMode};
 
@@ -424,5 +426,28 @@ pub fn set_operator(e: &Env, controller: &Address, operator: &Address, approved:
         e,
         &DataKey::Operator(controller.clone(), operator.clone()),
         approved.then_some(&true),
+    );
+}
+
+/// The token metadata as the Stellar token SDK stores it.
+#[contracttype]
+#[derive(Clone)]
+pub struct TokenMetadata {
+    pub decimal: u32,
+    pub name: String,
+    pub symbol: String,
+}
+
+/// Copies the metadata under `METADATA`, the key of the Stellar token SDK:
+/// explorers read it there and do not know the OpenZeppelin key. Written once
+/// by the constructor; the views read the OpenZeppelin entry.
+pub fn set_explorer_metadata(e: &Env, decimal: u32, name: &String, symbol: &String) {
+    e.storage().instance().set(
+        &symbol_short!("METADATA"),
+        &TokenMetadata {
+            decimal,
+            name: name.clone(),
+            symbol: symbol.clone(),
+        },
     );
 }
