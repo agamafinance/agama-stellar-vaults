@@ -255,6 +255,22 @@ fn launch_settings() {
     assert_eq!(v.total_assets(), 0);
 }
 
+/// Explorers read the symbol under the key of the Stellar token SDK.
+#[test]
+fn the_metadata_is_also_stored_for_explorers() {
+    let s = setup();
+    let v = &s.vault;
+    let stored: crate::storage::TokenMetadata = s.e.as_contract(&v.address, || {
+        s.e.storage()
+            .instance()
+            .get(&soroban_sdk::symbol_short!("METADATA"))
+            .unwrap()
+    });
+    assert_eq!(stored.symbol, v.symbol());
+    assert_eq!(stored.name, v.name());
+    assert_eq!(stored.decimal, v.decimals());
+}
+
 #[test]
 #[should_panic]
 fn the_constructor_refuses_a_rate_above_its_cap() {
