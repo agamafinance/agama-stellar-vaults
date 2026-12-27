@@ -6,13 +6,16 @@
 One round compares with the deployment file: owners, roles, every setting, the code of each contract, the bridge's
 recipient, the oracle's feeds (the fund share's is closed), the two Stellar multisigs, and on Ethereum the Safe's owners,
 threshold, modules, guard and nonce. It checks that the deposit cap is the recorded one, that the vault's free USDC and its Stablebonds
-make up its value, that the bond price is fresh and that nobody waits for an exit. The keeper and the watchdog replace it once the partner is in production.
+make up its value, that the bond price is fresh and that nobody waits for an exit. Against its previous round, it checks that the
+share price did not jump and that no key the automatic system leaves alone has signed. It also checks that no contract is
+about to expire and that the app answers. The keeper and the watchdog replace it once the partner is in production.
 """
 import argparse
 import json
 import re
 import sys
 import time
+import urllib.request
 
 import stellar_ms
 
@@ -20,6 +23,10 @@ ONE = 10_000_000
 BOND_LATE = 36 * 3600  # the price is pushed once a day, the adapter refuses it after 3 days
 BOND_NOISE = 100_000  # 0.01 USDC: a price pushed between two reads
 REQUEST_LATE = 3600  # auto.py settles within half an hour
+SHARE_JUMP_BPS = 50  # between two rounds; the bonds are capped at 15%, so a 3% day of theirs is under it
+TTL_LOW = 20 * 17_280  # ledgers, about 20 days: the keeper extends well before
+IDLE = ("owner", "guardian", "curator", "operator")  # no machine signs with them while the vault is settled by auto.py
+APP = "https://app.agama.finance/stellar/agUSD"
 BLIND = 3  # exit code: something could not be read, so this round vouches for nothing
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--deployment", required=True)
@@ -92,6 +99,19 @@ def judge(d, seen):
         low = [f"{r} {b:,.1f}" for r, b in seen["xlm"].items() if b < seen["min_xlm"]]
         if low:
             out.append(("xlm.low", f"spendable XLM: {', '.join(low)}"))
+        old = seen.get("before") or {}
+        if old.get("supply") and old.get("assets") and seen["supply"]:
+            was, now = old["assets"] / old["supply"], seen["assets"] / seen["supply"]
+            if abs(now / was - 1) * 10_000 > SHARE_JUMP_BPS:
+                out.append(("share.moved", f"agUSD: {was:.6f} -> {now:.6f} USDC ({(now / was - 1) * 10_000:+.0f} bps) since the last round"))
+        for role, n in (old.get("sequence") or {}).items():
+            if seen["sequence"].get(role, n) != n:
+                out.append(("key.used", f"{role}: {seen['sequence'][role] - n} transaction(s) since the last round"))
+        short = [f"{n} {left / 17_280:.0f} days" for n, left in seen["ttl"].items() if left < TTL_LOW]
+        if short:
+            out.append(("ttl.low", f"live for: {', '.join(short)}"))
+    if seen.get("app"):
+        out.append(("app.down", seen["app"]))
     for what, got in seen.get("ethereum", {}).items():
         changed(what, got, d["treasury"]["watched"].get(what))
     return out
@@ -137,13 +157,19 @@ def read_stellar(a, d):
          "liquid": int(view(v, "liquid_assets")), "usdc": int(view(d["usdc"], "balance", "--id", v)), "min_xlm": a.min_xlm,
          "supply": int(view(v, "total_supply")), "pending": int(view(v, "pending_shares")),
          "deposits": int(view(v, "pending_assets")),
-         "wasm": {n: retry(wasm, net, cid) for n, cid in c.items()}, "multisig": {}, "xlm": {}}
+         "assets": int(view(v, "total_assets")), "wasm": {}, "ttl": {}, "multisig": {}, "xlm": {}, "sequence": {}}
+    for n, cid in c.items():
+        s["wasm"][n], s["ttl"][n] = retry(instance, net, cid)
+    for h in set(s["wasm"].values()):
+        s["ttl"][f"code {h[:8]}"] = retry(ttl_left, ["contract-code", "--network", net, "--wasm-hash", h])[1]
     for side, n in (("deposit", "deposits"), ("redeem", "pending")):
         s[f"{n}_since"] = oldest(view, v, side) if s[n] else 0
     for role in ("owner", "settler", "valuationManager", "reporter", "guardian", "curator", "operator"):
         acc = retry(stellar_ms.account, d[role], net)
         bal = next(float(b["balance"]) for b in acc["balances"] if b["asset_type"] == "native")
         s["xlm"][role] = bal - (2 + acc["subentry_count"]) * 0.5  # less the account's locked reserve
+        if role in IDLE:
+            s["sequence"][role] = int(acc["sequence"])
         if d.get(f"{role}Threshold"):
             s["multisig"][role] = retry(stellar_ms.show, d[role], net)
     return s
@@ -177,10 +203,39 @@ def read_ethereum(d):
             "Roles owner": f"0x{pf.words(t['roles'], '0x8da5cb5b')[0]:040x}", "Roles members": addresses(t["roles"], page)}
 
 
-def wasm(net, cid):
-    out = stellar_ms.sh(["stellar", "ledger", "entry", "fetch", "contract-data", "--network", net, "--contract", cid,
-                         "--instance"])
-    return re.search(r'"wasm":\s*"([0-9a-f]{64})"', out).group(1)
+def ttl_left(args):
+    """A ledger entry as the CLI prints it, and the ledgers left before it is archived."""
+    out = stellar_ms.sh(["stellar", "ledger", "entry", "fetch", *args])
+    r = json.loads(out)
+    return out, r["entries"][0]["liveUntilLedgerSeq"] - r["latestLedger"]
+
+
+def instance(net, cid):
+    out, left = ttl_left(["contract-data", "--network", net, "--contract", cid, "--instance"])
+    return re.search(r'"wasm":\s*"([0-9a-f]{64})"', out).group(1), left
+
+
+def app_down(url=APP):
+    """Why the vault's page does not open, or None. Three tries, 20 s apart."""
+    for n in range(3):
+        if n:
+            time.sleep(20)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "agama-monitor"}), timeout=20) as r:
+                if b"agUSD" in r.read():
+                    return None
+                why = "opens without its content"
+        except Exception as e:
+            why = f"{type(e).__name__} {getattr(e, 'code', '')}".rstrip()
+    return f"{url}: {why}"
+
+
+def previous(path):
+    try:
+        with open(path) as f:
+            return json.load(f).get("raw")
+    except (OSError, TypeError, ValueError):
+        return None
 
 
 def main():
@@ -204,6 +259,9 @@ def main():
             blind += 1
             say("ALERT", f"[health.error] monitor, {side} not read: "
                          f"{(str(e).strip().splitlines() or [type(e).__name__])[-1][-300:]}")
+    s["before"] = previous(a.status)
+    if d["network"] == "mainnet":
+        s["app"] = app_down()
     bad = judge(d, s)
     for code, msg in bad:
         say("ALERT", f"[{code}] {msg}")
@@ -215,7 +273,8 @@ def main():
         if a.status:
             with open(a.status, "w") as f:
                 json.dump({"time": int(time.time()), "total": (s["live"] or s["usdc"]) / ONE, "liquid": s["usdc"] / ONE,
-                           "supply": s["supply"] / ONE, "xlm": s["xlm"]}, f)
+                           "supply": s["supply"] / ONE, "xlm": s["xlm"],
+                           "raw": {k: s[k] for k in ("assets", "supply", "sequence")}}, f)
     return BLIND if blind else 0
 
 

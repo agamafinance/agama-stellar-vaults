@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && stellar --version && cast --version
 
 WORKDIR /app
-COPY scripts/keeper.py scripts/bond_price.py scripts/auto.py scripts/epochs.py scripts/settle_ms.py scripts/cctp_relay.py scripts/partner_cycle.py scripts/alert.py scripts/activity.py scripts/stellar_ms.py scripts/mainnet_preflight.py scripts/monitor.py scripts/
+COPY scripts/keeper.py scripts/bond_price.py scripts/auto.py scripts/epochs.py scripts/settle_ms.py scripts/cctp_relay.py scripts/partner_cycle.py scripts/alert.py scripts/activity.py scripts/stellar_ms.py scripts/mainnet_preflight.py scripts/monitor.py scripts/beat.py scripts/
 # testnet-app.json, and mainnet.json: DEP picks one
 COPY deployments/*.json deployments/
 COPY deploy/fly/run.sh deploy/fly/watch.sh deploy/fly/monitor.sh deploy/fly/price.sh deploy/fly/auto.sh /app/

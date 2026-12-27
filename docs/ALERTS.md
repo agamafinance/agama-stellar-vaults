@@ -11,6 +11,9 @@ comment les lire. Le code est dans [`scripts/alert.py`](../scripts/alert.py) et 
 | Keeper | `agama-keeper-testnet` | publie le prix, propose les valorisations, remet les agUSD et les USDC réglés, envoie et rapatrie l'argent (toutes les 15 min) | `Agama testnet · keeper` |
 | Watchdog | `agama-guardian-testnet` | surveille et gèle si besoin (clé du guardian), vérifie et règle les valorisations (clé du settler) (toutes les 5 min) | `Agama testnet · watchdog` |
 | Surveillance mainnet | `agama-monitor-mainnet` | tant que le vault mainnet est fermé : vérifie propriétaires, rôles, code, plafond, USDC et multisigs, sans aucune clé (toutes les 15 min) | `Agama mainnet · surveillance` |
+| Keeper mainnet | `agama-keeper-mainnet` | propose la valeur du vault et livre les demandes réglées, surveille la machine de surveillance (toutes les 2 min) | `Agama mainnet · keeper` |
+| Settler mainnet | `agama-settler-mainnet` | recalcule la valeur et la règle si elle concorde (toutes les 2 min) | `Agama mainnet · settler` |
+| Prix mainnet | `agama-price-mainnet` | publie le prix des CETES (toutes les heures) | `Agama mainnet · prix` |
 
 Sur testnet, le keeper et le watchdog regardent en partie les mêmes choses (concordance du Safe, prix). C'est voulu : si le keeper
 est compromis ou arrêté, le watchdog voit encore le problème et peut geler.
@@ -115,6 +118,16 @@ Ce qui n'y figure pas : la remise des agUSD et des USDC réglés (déjà compté
 et rachats synchrones (fermés au lancement), les achats et ventes d'agUSD dans la pool agUSD/USDC (ce ne sont pas des
 événements du vault) et les transferts d'agUSD entre personnes. Les seuils se changent sans redéployer le code :
 `fly secrets set ACTIVITY_BIG_USDC=5000 -a agama-keeper-testnet`.
+
+## Une machine arrêtée
+
+Une machine arrêtée ou bloquée n'envoie rien elle-même. Sur mainnet, les machines se surveillent donc entre elles par le
+réseau privé de Fly ([`scripts/beat.py`](../scripts/beat.py)) : la surveillance interroge le keeper, le settler et le prix,
+et le keeper interroge la surveillance. Sans tour terminé depuis trop longtemps, et après 20 min de marge pour un
+déploiement, c'est 🔴 `machine.down`.
+
+Si tout Fly tombe, ou si Telegram refuse nos messages, seul un contrôle extérieur peut le dire : la surveillance envoie
+un ping à healthchecks.io (secret `HEALTHCHECK_URL`) après chaque tour complet, et seulement si Telegram répond.
 
 ## Ce qui ne déclenche pas d'alerte, et pourquoi
 
@@ -228,6 +241,11 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `bond.gap` | URGENT | Le prix de l'obligation sur Stellar n'est pas celui d'Etherfuse | Vérifier l'app Fly agama-price-mainnet. Si son prix est faux, sa clé est compromise : le multisig la retire. |
 | `bond.config` | À surveiller | Le flux de l'obligation attend une confirmation | Le multisig règle set_guard avec confirm à false. |
 | `keeper.down` | URGENT | Le keeper semble arrêté | fly status puis fly logs sur l'app du keeper ; redémarrer la machine. |
+| `machine.down` | URGENT | Une machine mainnet est arrêtée ou bloquée | fly status puis fly logs sur l'app nommée dans le détail ; redémarrer la machine. |
+| `app.down` | À surveiller | L'app ne répond plus | Ouvrir https://app.agama.finance/stellar ; si elle est cassée, regarder le dernier déploiement Vercel. |
+| `share.moved` | URGENT | Le prix de l'agUSD a fait un saut | Regarder le dernier règlement et le prix des obligations. Si rien ne l'explique, le multisig met en pause. |
+| `key.used` | URGENT | Une clé qui ne doit pas servir a signé | Si personne de l'équipe ne l'a fait, la clé est compromise : pause par le multisig, puis changer la clé. |
+| `ttl.low` | URGENT | Un contrat va bientôt expirer sur Stellar | Le prolonger à la main (stellar contract extend), puis lire les logs du keeper. |
 | `config.secret` | URGENT | Un secret manque : la machine ne tourne pas | fly secrets set sur l'application concernée, puis redémarrer. |
 | `config.deployment` | URGENT | Fichier de déploiement incomplet | Corriger deployments/*.json et redéployer la machine. |
 | `xlm.low` | À surveiller | Un compte de service manque de XLM | Envoyer des XLM au compte nommé dans le détail. |
@@ -249,10 +267,10 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `claim.failed` | À surveiller | Des versements aux déposants échouent | Lire le détail : souvent un compte sans trustline USDC, à prévenir. Il peut réclamer lui-même plus tard. |
 | `closed.changed` | URGENT | Un réglage du système mainnet a changé | Si personne de l'équipe ne l'a fait, une clé est compromise : pause par le multisig, puis changer les clés. |
 | `closed.open` | URGENT | Le plafond des dépôts a changé | Si personne de l'équipe ne l'a fait, le multisig remet set_max_cap à la valeur prévue. |
-| `closed.deposit` | À surveiller | Un dépôt attend sur mainnet | Plus d'une heure d'attente : vérifier les apps Fly agama-keeper-mainnet et agama-settler-mainnet. |
+| `closed.deposit` | À surveiller | Un dépôt attend sur mainnet | Vérifier les apps Fly agama-keeper-mainnet et agama-settler-mainnet. |
 | `closed.short` | URGENT | Le vault détient moins que sa valeur | Le multisig met en pause, puis chercher la transaction qui a sorti les USDC. |
 | `closed.paused` | À surveiller | Un contrat mainnet est en pause | Vérifier que c'est voulu ; sinon le multisig relance avec unpause. |
-| `closed.request` | À surveiller | Un retrait attend sur mainnet | Plus d'une heure d'attente : vérifier les USDC libres du vault, puis les apps Fly agama-keeper-mainnet et agama-settler-mainnet. |
+| `closed.request` | À surveiller | Un retrait attend sur mainnet | Vérifier les USDC libres du vault, puis les apps Fly agama-keeper-mainnet et agama-settler-mainnet. |
 | `health.error` | À surveiller | Un contrôle de santé a échoué | Lire le détail ; souvent un RPC. |
 | `partner.allowance` | À surveiller | Plafond journalier du Safe atteint | Rien, sauf si des rachats attendent. |
 | `partner.subscribe` | À surveiller | L'achat de parts chez le partenaire a échoué | Lire le détail si ça se répète. |
@@ -265,13 +283,5 @@ classée » (à ajouter ici). Un test vérifie que chaque code utilisé est dans
 | `step.exit` | À surveiller | Une étape s'est arrêtée en erreur | Regarder les logs Fly ; la boucle relance au tour suivant. |
 | `freeze.dry` | Info | Gel simulé (dry-run) | Rien. |
 | `unknown` | À surveiller | Alerte non classée | Lire le détail. |
-
-## Tester
-
-```sh
-python3 -m unittest discover -s scripts/tests      # la logique (niveaux, rappels, résolu, rapport, activité)
-ALERT_TELEGRAM_TOKEN=... ALERT_TELEGRAM_CHAT=... ALERT_STATE=/tmp/a.json \
-  python3 scripts/alert.py alert "[keeper.down] test"   # un vrai message dans le groupe
-```
 
 La table ci-dessus se régénère avec `python3 scripts/alert.py catalog`.

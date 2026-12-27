@@ -5,6 +5,7 @@
     alert.py info "text"               # a silent information message (start-up)
     alert.py alert "[code] text"       # one alert outside a step (missing secret at start-up)
     alert.py summary STATUS.json       # the daily report, at most once per ALERT_HEARTBEAT_SECS
+    alert.py reachable                 # exit code 0 when Telegram would take a message
     alert.py catalog                   # the catalogue as a Markdown table (docs/ALERTS.md)
 
 Every ALERT line carries a code: `ALERT [recon.gap] details`. The catalogue below turns the code into a
@@ -171,6 +172,23 @@ CATALOG = {
     "keeper.down": (URGENT, "Le keeper semble arrêté",
                     "Aucun prix publié depuis plus de 3 h : le keeper ne tourne plus ou ne peut plus publier.",
                     "fly status puis fly logs sur l'app du keeper ; redémarrer la machine.", True),
+    "machine.down": (URGENT, "Une machine mainnet est arrêtée ou bloquée",
+                     "Elle ne répond plus, ou ne termine plus ses tours : ce qu'elle fait d'habitude ne se fait plus.",
+                     "fly status puis fly logs sur l'app nommée dans le détail ; redémarrer la machine.", True),
+    "app.down": (WATCH, "L'app ne répond plus", "La page du vault ne s'ouvre pas, vue depuis nos serveurs.",
+                 "Ouvrir https://app.agama.finance/stellar ; si elle est cassée, regarder le dernier déploiement Vercel.", True),
+    "share.moved": (URGENT, "Le prix de l'agUSD a fait un saut",
+                    "Il a bougé de plus de 0,5 % entre deux tours, bien plus qu'un rendement normal.",
+                    "Regarder le dernier règlement et le prix des obligations. Si rien ne l'explique, le multisig met en "
+                    "pause.", False),
+    "key.used": (URGENT, "Une clé qui ne doit pas servir a signé",
+                 "Le multisig, le guardian, le curator ou l'operator a envoyé une transaction. Le système automatique ne "
+                 "les utilise pas.",
+                 "Si personne de l'équipe ne l'a fait, la clé est compromise : pause par le multisig, puis changer la clé.",
+                 False),
+    "ttl.low": (URGENT, "Un contrat va bientôt expirer sur Stellar",
+                "Passé ce délai il est archivé et ne répond plus tant qu'il n'est pas restauré. Le keeper aurait dû le "
+                "prolonger.", "Le prolonger à la main (stellar contract extend), puis lire les logs du keeper.", True),
     "config.secret": (URGENT, "Un secret manque : la machine ne tourne pas",
                       "Une clé attendue n'est pas configurée sur Fly.",
                       "fly secrets set sur l'application concernée, puis redémarrer.", False),
@@ -375,12 +393,26 @@ def post(text, silent=False):
                        "disable_notification": silent}).encode()
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", body,
                                  {"Content-Type": "application/json"})
+    for wait in (2, 5, None):  # a one-off alert that is not sent now is never sent
+        try:
+            urllib.request.urlopen(req, timeout=10).read()
+            return True
+        except Exception as e:  # the sink failing must never stop the keeper
+            code = getattr(e, "code", "")
+            print(f"WARN  telegram send failed: {type(e).__name__} {code}".rstrip(), flush=True)
+            if wait is None or code in (400, 401, 403, 404):  # refused: asking again changes nothing
+                return False
+            time.sleep(wait)
+
+
+def reachable():
+    """Whether Telegram takes our token and still knows the chat, without sending anything."""
+    token, chat = env("ALERT_TELEGRAM_TOKEN"), env("ALERT_TELEGRAM_CHAT")
     try:
-        urllib.request.urlopen(req, timeout=10).read()
-        return True
-    except Exception as e:  # the sink failing must never stop the keeper
-        code = getattr(e, "code", "")
-        print(f"WARN  telegram send failed: {type(e).__name__} {code}".rstrip(), flush=True)
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getChat?chat_id={chat}", timeout=10) as r:
+            return bool(token and chat and json.load(r).get("ok"))
+    except Exception as e:
+        print(f"WARN  telegram not reachable: {type(e).__name__} {getattr(e, 'code', '')}".rstrip(), flush=True)
         return False
 
 
@@ -446,7 +478,7 @@ def key(code, detail):
     m = SIGN_FILE.match(detail) if code in ("settle.sign", "settle.dont_sign") else None
     if m:
         return f"{code}:{m.group(0)}"
-    if code == "closed.changed":  # one per thing changed: a second change must not pass for a reminder of the first
+    if code in ("closed.changed", "machine.down", "key.used"):  # one per thing changed: a second change must not pass for a reminder of the first
         return f"{code}:{detail.split(': ')[0]}"
     return code if code != "unknown" else "unknown:" + re.sub(r"\d+([.,]\d+)*", "#", detail)[:120]
 
@@ -629,6 +661,8 @@ def main():
         print(alert(sys.argv[2], source="startup"))
     elif cmd == "summary" and len(sys.argv) > 2:
         print(summary(sys.argv[2]))
+    elif cmd == "reachable":
+        sys.exit(0 if reachable() else 1)
     elif cmd == "catalog":
         print(catalog_md())
     else:

@@ -13,10 +13,12 @@ if [ -z "${AGV_REPORTER_TOML:-}" ]; then
   sleep 600; exit 1
 fi
 printf '%s\n' "$AGV_REPORTER_TOML" > "$ID/reporter.toml" && chmod 600 "$ID/reporter.toml"
+python3 scripts/beat.py serve &   # the other machines ask it how old the last round is
 stop=0; trap 'stop=1' TERM INT
 while [ "$stop" = 0 ]; do
   { python3 -u scripts/bond_price.py --deployment "$DEP" --reporter reporter --refresh "${REFRESH:-86400}" \
       --move-bps "${MOVE_BPS:-50}" || echo "ALERT [step.exit] bond price exited $?"; } 2>&1 | python3 -u scripts/alert.py tee price
+  python3 scripts/beat.py done
   [ "$stop" = 1 ] && break
   sleep "$INTERVAL" & wait $!
 done
