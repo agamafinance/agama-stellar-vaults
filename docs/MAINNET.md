@@ -38,7 +38,8 @@ The code paths for mainnet:
 - `PARTNER_RPCS` (keeper, relay, cycle) and `WATCH_RPCS` (watchdog) as Fly secrets: paid providers carry keys in
   their URLs and never go in the repository.
 
-- Settlements signed by people: the vault's settler is a 2-of-3 multisig account, the watchdog verifies and prepares
+- Settlements signed by people, when the settler is a 2-of-3 account (until 2026-12-26; one key on a server since, see
+  "Settled automatically"): the watchdog verifies and prepares
   (`scripts/settle_ms.py`, docs/RUNBOOK.md section 6). One settlement a week, at the fund's NAV, plus one when
   redemptions' USDC has come back.
 - `scripts/mainnet_preflight.py prepare`, then `deployed`: GO or NO-GO for opening, once the partner's addresses are known

@@ -420,10 +420,11 @@ Specified in [ASYNC_VAULT.md](ASYNC_VAULT.md); the code is `scripts/epochs.py`. 
 - **Fresh valuation.** With a lifespan above 0, the vault refuses a proposal until the settled valuation expires. The
   watchdog calls `expire_total_assets` when a new valuation is due; without `SETTLER_KEY`, `valuation.held` says so.
 
-### Settlements signed by people (mainnet)
+### Settlements signed by people (optional)
 
-The mainnet settler is a 2-of-3 multisig account (`settlerSigners`, `settlerThreshold` in the deployment file), separate
-from the owner multisig. With `settlerThreshold` set, the watchdog holds no settler key: it verifies a proposal as
+Not used on mainnet since 2026-12-26: a server settles there with its own key ([MAINNET.md](MAINNET.md), "Settled
+automatically"). The owner can name a 2-of-3 account as settler again (`settlerSigners`, `settlerThreshold` in the
+deployment file), separate from the owner multisig. With `settlerThreshold` set, the watchdog holds no settler key: it verifies a proposal as
 above, then prepares the `settle` transaction and sends it as a file on Telegram (`settle.sign`).
 
 1. First signer, on their own computer with this repository and stellar-cli:
