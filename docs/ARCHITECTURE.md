@@ -208,7 +208,7 @@ before. A valuation reads one storage entry more than `lastprice` (the unlock st
 | Operator | private credit adapter | dispatch, confirm subscriptions, receive / settle redemptions |
 | Reporter | oracle | push prices within the deviation bound |
 | Valuation manager (keeper) | vault | propose a valuation, within the cross-check and the guardrails |
-| Settler (testnet: the watchdog; mainnet: a 2-of-3 multisig) | vault | settle the proposed valuation, choose the redemptions paid, expire a fresh valuation |
+| Settler (testnet: the watchdog; mainnet: one key on its own server) | vault | settle the proposed valuation, choose the redemptions paid, expire a fresh valuation |
 | Anyone | vault | request, and claim for a controller to that controller |
 
 ## Keeper

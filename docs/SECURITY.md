@@ -36,7 +36,7 @@ The vault's interface and rules are in [ASYNC_VAULT.md](ASYNC_VAULT.md).
   adapter operator and force an oracle price. A compromised owner can redirect capital via a malicious adapter.
 - **Valuation manager** (keeper key) proposes the valuation. Alone it can freeze requests and block settlements by
   proposing wrong numbers, never settle one. A frozen request cannot be cancelled until a settlement.
-- **Settler** (testnet: the watchdog's key; mainnet: a 2-of-3 multisig that signs what the watchdog verified) settles the proposed number or nothing. Alone it can refuse to settle, and choose which
+- **Settler** (testnet: the watchdog's key; mainnet: one key on its own server, which computes the value again) settles the proposed number or nothing. Alone it can refuse to settle, and choose which
   redemptions are paid and in what order.
 - **Both together** can bias a settlement by at most `max_nav_gap_bps` from the live valuation, within the guardrails.
   Repeated, the bias does not add up: each proposal is compared with the live valuation, not with the last one.

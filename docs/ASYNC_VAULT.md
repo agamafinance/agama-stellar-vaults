@@ -44,8 +44,8 @@ final; change them here first.
    controller or its operator.
 3. **Roles on separate infrastructure.** Valuation manager = the keeper's key (Fly `fra`); settler = a new key run by
    the watchdog (Fly `lhr`, its own RPC quorum), which re-computes the valuation from the partner's on-chain NAV before
-   settling. On mainnet the settler is a 2-of-3 multisig: the watchdog verifies and prepares, two people sign, as Lagoon's
-   curator Safe does. The owner multisig can take either role at any time.
+   settling. On mainnet the settler is one key on its own server since 2026-12-26 ([MAINNET.md](MAINNET.md)). It can also be a 2-of-3
+   account: the watchdog then verifies and prepares, two people sign, as Lagoon's curator Safe does. The owner multisig can take either role at any time.
 
 ## Rules from the review against the reference (2026-12-22)
 

@@ -2,7 +2,7 @@
 
 Scope: the Soroban contracts in `agamafinance/agama-stellar-vaults` (vault, allocation engine, oracle with the
 `FSHARE` and bond feeds, the partner private-credit adapter with its Circle CCTP V2 route, the Etherfuse adapter,
-registered at a 0% cap, shared interfaces) and the off-chain
+capped at 15% on mainnet, shared interfaces) and the off-chain
 keeper (`scripts/keeper.py`); the app's CCTP bridge (user USDC into Stellar) is covered where it meets Circle's
 contracts. Version: the asynchronous vault (`docs/ASYNC_VAULT.md`, twentieth pass of `docs/SECURITY.md`), 2026-12-22, on
 top of the eighth-pass model of the other contracts. Network: Stellar testnet, and
@@ -13,7 +13,8 @@ implemented (with code pointer) · ❌ open · ☑️ accepted risk.
 
 Agama issues **agUSD**, a SEP-56 tokenized vault share on Stellar backed by USDC. Deposited USDC is routed,
 through an allocation engine with hard caps, to the partner's **fund share** (tokenized private credit, an ERC-4626 fund
-share on Ethereum), 100% of the book today. USDC leaves Stellar through **Circle CCTP V2** (burn on Stellar,
+share on Ethereum), and on mainnet up to 15% to CETES bonds through the Etherfuse adapter. The partner's fund is not in
+production yet: on mainnet nothing is invested in it. USDC leaves Stellar through **Circle CCTP V2** (burn on Stellar,
 standard finality 2000, zero fee, minted on Ethereum to a fixed Agama Safe) and comes back the same way, minted
 straight to the adapter contract. The share price (`total_assets / total_supply`) follows the fund share price
 relayed to an Agama SEP-40 oracle, with each rise released over 7 days.
@@ -21,7 +22,7 @@ relayed to an Agama SEP-40 oracle, with each rise released over 7 days.
 | Component | Lines | Role | Key controls |
 | --- | --- | --- | --- |
 | Vault (`contracts/vault`) | 3,156 | agUSD, SEP-56 and SEP-41; deposits and redemptions are requests (`request_deposit`, `request_redeem`) settled at a proposed valuation (`propose_valuation`, `settle`) and claimed (`deposit`, `mint`, `redeem`, `withdraw`); synchronous operations off by default; closing | OpenZeppelin Stellar 0.8 vault math with virtual offset; seed deposit; stored `total_assets`; proposal and settlement by two keys; cross-check against the live valuation (50 bps) at both steps; guardrails on the share price; pending, reserved and liquid USDC counted apart; one open request per controller; redemptions paid by picks, whole or in part, with no transfer inside the settlement; fee caps, exit rate only down; engine swap only while paused; pause stops everything, claims included |
-| Allocation engine (`contracts/allocation-engine`) | 544 | Moves liquid USDC between the vault and up to 10 adapters (two today, one of them at a 0% cap) | Curator-only `allocate` / `deallocate`; adapter, originator and jurisdiction caps (bps); reserve floor on free liquidity; `release` can never touch pending deposits, `reserved_assets` or USDC the redemption requests need; pause stops `allocate` only; every owner setter evented |
+| Allocation engine (`contracts/allocation-engine`) | 544 | Moves liquid USDC between the vault and up to 10 adapters (two today) | Curator-only `allocate` / `deallocate`; adapter, originator and jurisdiction caps (bps); reserve floor on free liquidity; `release` can never touch pending deposits, `reserved_assets` or USDC the redemption requests need; pause stops `allocate` only; every owner setter evented |
 | Oracle (`contracts/oracle`) | 1,172 | SEP-40 push oracle, two feeds (`Other("FSHARE")` and the CETES bond), plus `unlocked_price` | Allow-listed reporters; first price is the owner's; `resolution` > 0 (`InvalidResolution`, 4010); push bounded by `max_deviation_bps` (30 bps for FSHARE, two-day windows) against the current and previous window anchors; a push past the bound halts the feed (reads `None`) until the owner's `force_price`; rises released linearly over `unlock_secs` (7 days for FSHARE, at most 30), falls at once, and a forced price follows the same rules; timestamps strictly increasing and not in the future; 32-entry history; at most 16 feeds; every setter evented |
 | private-credit adapter (`adapters/private-credit`) | 1,211 | Holds idle USDC, `dispatch`es it through CCTP `deposit_for_burn`, books `in_transit` and fund share `units`, takes proceeds back with `receive_redemption` (CCTP mint to the adapter itself); values `idle + in_transit + units × unlocked price` | Operator-only flows; bridge route fixed by the owner (`set_bridge`, fee ceiling 0, finality 1000/2000, non-zero recipient); `dispatch` refused while the vault is paused (6017) and keeps idle what redemption requests need; fills within `max_slippage_bps` (≤ 5%, deployed 100) of the raw oracle price and within a 7-day loss budget (10 bps of value by default, at most 100) that also charges the previous window and is measured on the value when the window's first loss was charged; proceeds that cannot be booked are held unbooked, outside `total_value`; price refused past `max_age` (at most 15 days); write-offs, `hold_received` and `release_unbooked` only with the vault paused; decimals cached |
 | Interfaces (`crates/agama-interfaces`) | 183 | SEP-40, `UnlockedPrice`, `StrategyAdapter`, engine and vault clients, `value_of` | Checked arithmetic (`None` on overflow) |
@@ -35,8 +36,8 @@ return), booked on-chain with `confirm_subscription`, `receive_redemption`, `boo
 no-bridge path `settle_redemption`, `cancel_transit`. **Reporter** (the keeper's reporter key): pushes prices.
 **Valuation manager**
 (`agv-keeper`, the keeper): proposes the valuation, claims for the controllers, pays for TTL extensions. **Settler**
-(testnet: `agv-settler`, the watchdog's key, on another machine; mainnet: a 2-of-3 multisig that signs what the
-watchdog verified): settles the proposed number, picks the redemptions paid.
+(testnet: `agv-settler`, the watchdog's key, on another machine; mainnet: one key on its own server since
+2026-12-26, which computes the value again): settles the proposed number, picks the redemptions paid.
 **Anyone**: request, claim for a controller to that controller. `renounce_ownership` is disabled on all five contracts.
 
 ### Data flow
