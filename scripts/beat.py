@@ -76,7 +76,7 @@ def main():
     ap.add_argument("--state")
     ap.add_argument("--grace", type=int, default=600)
     ap.add_argument("--quiet", action="store_true", help="no line when all is well")
-    a = ap.parse_args()
+    a = ap.parse_intermixed_args()  # options may come between the command and the machines
     if a.cmd == "serve":
         Server(("::", PORT), Handler).serve_forever()
     if a.cmd == "done":
