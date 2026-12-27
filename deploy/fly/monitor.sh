@@ -19,9 +19,9 @@ while [ "$stop" = 0 ]; do
     | python3 -u scripts/alert.py tee monitor
   { python3 -u scripts/activity.py --deployment "$DEP" --state "$DATA/activity-state.json" --status "$DATA/status.json" \
     || echo "ALERT [step.exit] activity feed exited $?"; } 2>&1 | python3 -u scripts/alert.py tee activity
-  python3 scripts/alert.py summary "$DATA/status.json" >/dev/null
   { python3 -u scripts/beat.py check --state "$DATA/peers.json" "${PEERS[@]}" \
     || echo "ALERT [step.exit] machine check exited $?"; } 2>&1 | python3 -u scripts/alert.py tee machines
+  python3 scripts/alert.py summary "$DATA/status.json" >/dev/null   # last: it lists what every check found
   python3 scripts/beat.py done
   # no ping after a round that did not see everything, nor when Telegram takes no message: the outside check then says so
   [ "$seen" = 0 ] && python3 scripts/alert.py reachable && [ -n "${HEALTHCHECK_URL:-}" ] && python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10)' \
