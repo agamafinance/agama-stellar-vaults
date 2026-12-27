@@ -208,8 +208,8 @@ per FX provider, and RedStone push feeds), and the team trusts it. A feed's guar
 Both keep the rest: the window bound (300 bps for the bond, which moves with the peso) and the halt past it, the
 source-age and interval rules, the adapter's `max_age`. Turning a feed trusted clears what waited for the
 confirmer. The keeper's `bond_relay` pushes the median of Etherfuse's FX providers (at least two within 50 bps of it,
-the newest under 30 minutes old), at a 1 bp move or the 2-hourly refresh. Etherfuse stays at 0% of the capital until
-the multisig decides otherwise.
+the newest under 30 minutes old), at a 1 bp move or the 2-hourly refresh. Etherfuse is at 0% of
+the capital on testnet, and capped at 15% on mainnet since 2026-12-26, where the price is pushed once a day or at a 0.5% move.
 
 ## Open
 

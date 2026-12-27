@@ -157,7 +157,7 @@ Every entry point was measured against mainnet's per-transaction limits (protoco
   instance, and the keeper extends every contract instance daily.
 
 Scope: Agama allocates 100% to fund share. The Etherfuse Stablebond adapter was removed here and restored on
-2026-12-18 at a 0% cap (for Stellar-side partners; only the multisig owner raises it), see [GOVERNANCE.md](GOVERNANCE.md).
+2026-12-18 at a 0% cap (for Stellar-side partners; only the multisig owner raises it: 15% on mainnet since 2026-12-26), see [GOVERNANCE.md](GOVERNANCE.md).
 
 ## Sixth pass (known-vulnerability sweep, STRIDE rewrite)
 

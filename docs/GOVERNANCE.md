@@ -96,7 +96,7 @@ other four rates can go up later, within their caps.
 ## Split between adapters
 
 The engine caps each adapter at a share of total assets (`cap_bps`). Deployed: the private-credit adapter at 100%,
-the Etherfuse Stablebond adapter at 0%, reserve floor 0. Only the owner changes a cap:
+the Etherfuse Stablebond adapter at 0% on testnet and 15% on mainnet, reserve floor 0. Only the owner changes a cap:
 
 ```sh
 python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 --id $ENGINE -- \
@@ -106,13 +106,14 @@ python3 scripts/stellar_ms.py invoke --account agv-owner --sign agv-ms1,agv-ms2 
 Lowering a cap blocks new money; what the adapter holds still comes back (`deallocate`). Before raising the
 Etherfuse cap the owner opens its bond feed (`force_price`): an empty adapter needs no price, a funded one does.
 
-**The Etherfuse cap stays at 0% for now.** The adapter has the private-credit protections (loss budget on every fill,
+**The Etherfuse cap is 15% on mainnet since 2026-12-26, 0% on testnet.** The adapter has the private-credit protections (loss budget on every fill,
 no dispatch while paused or of what redemption requests need, `recognise_bonds` only while paused), its own operator key on testnet (on
-mainnet it shares the private-credit operator until its cap is raised) and a 300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
+mainnet it shares the private-credit operator) and a 300 bps bound on its bond feed (priced in USD, moved by the peso). Its operator custody is capped too:
 `set_max_transit`, 0 by default. Its price is trusted (no confirmer, docs/NAV_PROTECTION.md): the keeper relays
 Etherfuse's own price (`bond_relay`) once the feed is open, bounded and refused when stale; a stale bond price stops
-the whole vault once the adapter holds bonds. Opening it, by the multisig: `force_price` on the bond feed,
-`set_max_transit`, then `set_adapter_cap`.
+the whole vault once the adapter holds bonds. The multisig opened it on mainnet that way: `force_price` on the bond feed,
+`set_max_transit`, then `set_adapter_cap` ([MAINNET.md](MAINNET.md), "First allocation"). There the price is pushed once a
+day or at a 0.5% move (`scripts/bond_price.py`).
 
 ## Price bound
 
